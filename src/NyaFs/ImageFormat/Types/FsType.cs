@@ -25,6 +25,11 @@ namespace NyaFs.ImageFormat.Types
         EroFs,
         Udf,
         Yaffs2,
-        Jffs2
+        Jffs2,
+        Jffs,
+        Yaffs,
+        Xfs,
+        Minix,
+        Ntfs
     }
 }

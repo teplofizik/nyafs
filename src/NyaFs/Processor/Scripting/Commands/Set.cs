@@ -42,10 +42,10 @@ namespace NyaFs.Processor.Scripting.Commands
                         return false;
                     }
 
-                    var AllowedParams = new string[] { "os", "arch", "type", "name", "load", "entry", "compression", "filesystem", "cramfs.endian", "squashfs.compression", "ubifs.compression", "f2fs.compression", "f2fs.compression.cluster", "fat.type", "size", "erofs.fragments", "erofs.tail-fragments", "erofs.shared-xattrs", "erofs.compression-level", "erofs.xattr-prefix", "udf.vat", "udf.sparable", "jffs2.compression", "jffs2.pagesize", "jffs2.eraseblock" };
+                    var AllowedParams = new string[] { "os", "arch", "type", "name", "load", "entry", "compression", "filesystem", "cramfs.endian", "squashfs.compression", "ubifs.compression", "f2fs.compression", "f2fs.compression.cluster", "fat.type", "size", "erofs.fragments", "erofs.tail-fragments", "erofs.shared-xattrs", "erofs.compression-level", "erofs.xattr-prefix", "udf.vat", "udf.sparable", "jffs2.compression", "jffs2.pagesize", "jffs2.eraseblock", "jffs.pagesize", "jffs.eraseblock" };
                     if (!AllowedParams.Contains(Args[1]) && !Args[1].Contains("."))
                     {
-                        Log.Error(0, "Invalid parameter name. Must be one of: os, arch, type, name, load, entry, compression, filesystem, cramfs.endian, squashfs.compression, ubifs.compression, f2fs.compression, f2fs.compression.cluster, size, udf.vat, udf.sparable, jffs2.compression, jffs2.pagesize, jffs2.eraseblock");
+                        Log.Error(0, "Invalid parameter name. Must be one of: os, arch, type, name, load, entry, compression, filesystem, cramfs.endian, squashfs.compression, ubifs.compression, f2fs.compression, f2fs.compression.cluster, size, udf.vat, udf.sparable, jffs2.compression, jffs2.pagesize, jffs2.eraseblock, jffs.pagesize, jffs.eraseblock");
                         return false;
                     }
                 }
@@ -420,6 +420,29 @@ namespace NyaFs.Processor.Scripting.Commands
                                 default: return new ScriptStepResult(ScriptStepStatus.Error, $"Unknown JFFS2 compression: {Value}!");
                             }
                             return new ScriptStepResult(ScriptStepStatus.Ok, $"Set JFFS2 compression: {Value}!");
+                        }
+                    case "jffs.pagesize":
+                    case "jffs.eraseblock":
+                        {
+                            if (Type != "ramfs")
+                                return new ScriptStepResult(ScriptStepStatus.Error, "Cannot set JFFS geometry to non-ramfs image!");
+
+                            var Fs = Processor.GetFs();
+                            if (Fs == null)
+                                return new ScriptStepResult(ScriptStepStatus.Error, "Filesystem is not loaded");
+
+                            try
+                            {
+                                int Size = (int)ParseSize(Value);
+                                if (Size <= 0) throw new ArgumentException();
+                                if (Param == "jffs.pagesize") Fs.JffsPageSize = Size;
+                                else Fs.JffsEraseBlockSize = Size;
+                                return new ScriptStepResult(ScriptStepStatus.Ok, $"Set JFFS {Param}: {Size}!");
+                            }
+                            catch
+                            {
+                                return new ScriptStepResult(ScriptStepStatus.Error, $"Invalid JFFS geometry: {Value}!");
+                            }
                         }
                     case "jffs2.pagesize":
                     case "jffs2.eraseblock":

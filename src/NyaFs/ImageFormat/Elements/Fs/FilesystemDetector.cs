@@ -101,6 +101,11 @@ namespace NyaFs.ImageFormat.Elements.Fs
                 case Types.FsType.Udf: return "UDF";
                 case Types.FsType.Yaffs2: return "YAFFS2";
                 case Types.FsType.Jffs2: return "JFFS2";
+                case Types.FsType.Jffs: return "JFFS";
+                case Types.FsType.Yaffs: return "YAFFS";
+                case Types.FsType.Xfs: return "XFS";
+                case Types.FsType.Minix: return "Minix";
+                case Types.FsType.Ntfs: return "NTFS";
                 default: return "Unknown";
             }
         }

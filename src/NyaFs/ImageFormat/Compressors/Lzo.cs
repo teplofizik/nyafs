@@ -104,6 +104,10 @@ namespace NyaFs.ImageFormat.Compressors
         {
             private readonly byte[] CorrectMagic = new byte[] { 0x89, 0x4C, 0x5A, 0x4F, 0x00, 0x0D, 0x0A, 0x1A, 0x0A };
 
+            // Some camera vendors keep the lzop header layout but change the first
+            // four magic bytes (e.g. Ingenic LSC cameras use 93 4A 5A 00).
+            private readonly byte[] VendorMagic = new byte[] { 0x93, 0x4A, 0x5A, 0x00, 0x00, 0x0D, 0x0A, 0x1A, 0x0A };
+
             public LzoHeader(byte[] Raw) : base(Raw)
             {
 
@@ -303,12 +307,17 @@ namespace NyaFs.ImageFormat.Compressors
             {
                 get
                 {
-                    for(int i = 0; i < CorrectMagic.Length; i++)
+                    var Raw = Magic;
+                    var Correct = true;
+                    var Vendor = true;
+                    for (int i = 0; i < CorrectMagic.Length; i++)
                     {
-                        if (Magic[i] != CorrectMagic[i])
-                            return false;
+                        if (Raw[i] != CorrectMagic[i])
+                            Correct = false;
+                        if (Raw[i] != VendorMagic[i])
+                            Vendor = false;
                     }
-                    return true;
+                    return Correct || Vendor;
                 }
             }
 

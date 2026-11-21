@@ -42,7 +42,12 @@ namespace NyaFs.ImageFormat.Plugins
             new EroFsFilesystemPlugin(),
             new UdfFilesystemPlugin(),
             new Yaffs2FilesystemPlugin(),
-            new Jffs2FilesystemPlugin()
+            new Jffs2FilesystemPlugin(),
+            new YaffsFilesystemPlugin(),
+            new JffsFilesystemPlugin(),
+            new XfsFilesystemPlugin(),
+            new MinixFilesystemPlugin(),
+            new NtfsFilesystemPlugin()
         };
 
         public static readonly Base.KernelPlugin[] Kernels = new Base.KernelPlugin[]

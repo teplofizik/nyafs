@@ -25,6 +25,13 @@ namespace NyaFs.ImageFormat
         private bool PlanKernelBound;
         private bool PlanDtbBound;
 
+        // The blob keeps a single element per kind. Reusing it is only safe when the
+        // plan contains exactly one node of that kind; otherwise every node must be
+        // re-loaded on its own (e.g. a flash/disk layout with several filesystems).
+        private int PlanFsCount;
+        private int PlanKernelCount;
+        private int PlanDtbCount;
+
         private const int MaxDepth = 32;
 
         public ImagePipeline(Processor.Scripting.ScriptPlugins Plugins, BaseImageBlob Blob)
@@ -80,6 +87,9 @@ namespace NyaFs.ImageFormat
                 PlanFsBound = false;
                 PlanKernelBound = false;
                 PlanDtbBound = false;
+                PlanFsCount = CountKind(Plan.Root, ImageKind.Filesystem);
+                PlanKernelCount = CountKind(Plan.Root, ImageKind.Kernel);
+                PlanDtbCount = CountKind(Plan.Root, ImageKind.Devtree);
                 LoadPlanObjects(Plan.Root);
                 Blob.BuildPlan = Plan;
             }
@@ -87,6 +97,18 @@ namespace NyaFs.ImageFormat
             {
                 Blob.BuildPlan = null;
             }
+        }
+
+        private static int CountKind(ImageBuildNode Node, ImageKind Kind)
+        {
+            if (Node == null)
+                return 0;
+
+            var Result = (Node.Kind == Kind) ? 1 : 0;
+            foreach (var Child in Node.Children)
+                Result += CountKind(Child, Kind);
+
+            return Result;
         }
 
         private void LoadPlanObjects(ImageBuildNode Node)
@@ -100,19 +122,19 @@ namespace NyaFs.ImageFormat
             if ((Node.Raw == null) || (Node.Kind == ImageKind.Unknown))
                 return;
 
-            if ((Node.Kind == ImageKind.Filesystem) && !PlanFsBound && (Blob.GetFilesystem(0) != null))
+            if ((Node.Kind == ImageKind.Filesystem) && (PlanFsCount == 1) && !PlanFsBound && (Blob.GetFilesystem(0) != null))
             {
                 Node.Fs = Blob.GetFilesystem(0);
                 PlanFsBound = true;
                 return;
             }
-            if ((Node.Kind == ImageKind.Kernel) && !PlanKernelBound && (Blob.GetKernel(0) != null))
+            if ((Node.Kind == ImageKind.Kernel) && (PlanKernelCount == 1) && !PlanKernelBound && (Blob.GetKernel(0) != null))
             {
                 Node.Kernel = Blob.GetKernel(0);
                 PlanKernelBound = true;
                 return;
             }
-            if ((Node.Kind == ImageKind.Devtree) && !PlanDtbBound && (Blob.GetDevTree(0) != null))
+            if ((Node.Kind == ImageKind.Devtree) && (PlanDtbCount == 1) && !PlanDtbBound && (Blob.GetDevTree(0) != null))
             {
                 Node.Dtb = Blob.GetDevTree(0);
                 PlanDtbBound = true;

@@ -275,6 +275,10 @@ namespace NyaFs.ImageFormat.Composite
                 case "ubifs":
                 case "jffs2":
                 case "yaffs2":
+                case "jffs":
+                case "jffs1":
+                case "yaffs":
+                case "yaffs1":
                     return 0xFF;
                 default:
                     return 0x00;

@@ -100,6 +100,14 @@ namespace NyaFs.ImageFormat.Composite
                 case "jffs2.erase-block":
                     return SetJffs2Geometry(Fs, Value, false, out Error);
 
+                case "jffs.pagesize":
+                case "jffs.page-size":
+                    return SetJffsGeometry(Fs, Value, true, out Error);
+
+                case "jffs.eraseblock":
+                case "jffs.erase-block":
+                    return SetJffsGeometry(Fs, Value, false, out Error);
+
                 case "fat.type":
                     return SetFatType(Fs, Value, out Error);
 
@@ -249,12 +257,16 @@ namespace NyaFs.ImageFormat.Composite
                 case "page-size":
                     if (Fmt == "jffs2")
                         return SetJffs2Geometry(Fs, Value, true, out Error);
+                    if ((Fmt == "jffs") || (Fmt == "jffs1"))
+                        return SetJffsGeometry(Fs, Value, true, out Error);
                     break;
 
                 case "eraseblock":
                 case "erase-block":
                     if (Fmt == "jffs2")
                         return SetJffs2Geometry(Fs, Value, false, out Error);
+                    if ((Fmt == "jffs") || (Fmt == "jffs1"))
+                        return SetJffsGeometry(Fs, Value, false, out Error);
                     break;
             }
 
@@ -369,6 +381,21 @@ namespace NyaFs.ImageFormat.Composite
 
             if (Page) Fs.Jffs2PageSize = (int)Size.Value;
             else Fs.Jffs2EraseBlockSize = (int)Size.Value;
+            return true;
+        }
+
+        private static bool SetJffsGeometry(LinuxFilesystem Fs, string Value, bool Page, out string Error)
+        {
+            Error = null;
+            var Size = PlanDocument.ParseSize(Value, out var Auto);
+            if (Auto || !Size.HasValue || (Size.Value <= 0) || (Size.Value > Int32.MaxValue))
+            {
+                Error = $"Invalid jffs {(Page ? "page" : "eraseblock")} size '{Value}'";
+                return false;
+            }
+
+            if (Page) Fs.JffsPageSize = (int)Size.Value;
+            else Fs.JffsEraseBlockSize = (int)Size.Value;
             return true;
         }
 

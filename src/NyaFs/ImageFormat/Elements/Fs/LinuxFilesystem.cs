@@ -83,6 +83,12 @@ namespace NyaFs.ImageFormat.Elements.Fs
         /// <summary>JFFS2 erase-block size used for image padding.</summary>
         public int Jffs2EraseBlockSize = 0x10000;
 
+        /// <summary>JFFS (v1) max data node size.</summary>
+        public int JffsPageSize = 4096;
+
+        /// <summary>JFFS (v1) erase-block size used for image padding.</summary>
+        public int JffsEraseBlockSize = 0x10000;
+
         /// <summary>Write UDF with a sparable partition map.</summary>
         public bool UdfSparable = false;
 

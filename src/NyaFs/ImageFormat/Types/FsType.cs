@@ -30,6 +30,7 @@ namespace NyaFs.ImageFormat.Types
         Yaffs,
         Xfs,
         Minix,
-        Ntfs
+        Ntfs,
+        Hfs
     }
 }

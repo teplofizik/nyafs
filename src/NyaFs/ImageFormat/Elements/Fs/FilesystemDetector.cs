@@ -106,6 +106,7 @@ namespace NyaFs.ImageFormat.Elements.Fs
                 case Types.FsType.Xfs: return "XFS";
                 case Types.FsType.Minix: return "Minix";
                 case Types.FsType.Ntfs: return "NTFS";
+                case Types.FsType.Hfs: return "HFS";
                 default: return "Unknown";
             }
         }

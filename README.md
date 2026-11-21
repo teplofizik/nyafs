@@ -6,7 +6,7 @@ firmware images (kernel, ramfs/rootfs, device tree and composite containers).
 ## Features
 
 - Filesystems: CPIO, TAR, EXT2/3/4, SquashFS, CramFS (LE/BE), ROMFS, FAT12/16/32,
-  F2FS, UBIFS, JFFS/JFFS2, YAFFS/YAFFS2, XFS/Minix/NTFS (read-only),
+  F2FS, UBIFS, JFFS/JFFS2, YAFFS/YAFFS2, XFS/Minix/NTFS/HFS (read-only),
   LittleFS/SPIFFS (plugins).
 - Image formats: raw/compressed kernels (including bare arm64/riscv `Image`),
   FIT, Android and all legacy uImage types, device trees, vendor containers.

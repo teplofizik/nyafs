@@ -18,6 +18,7 @@ namespace NyaFs.ImageFormat.Plugins.ImagePlugins.CompositeImagePlugins
 
         public override bool SupportWrite => true;
         public override bool SupportLayout => true;
+        public override bool SupportChildDrop => true;
 
         public override bool DetectImage(ImageData Image)
         {

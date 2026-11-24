@@ -33,6 +33,12 @@ namespace NyaFs.ImageFormat
         public readonly List<ImageHash> Hashes = new List<ImageHash>();
         public bool Dirty;
 
+        /// <summary>Can a child element be removed and this container rebuilt without it.</summary>
+        public bool DropChildren = false;
+
+        /// <summary>This element was dropped from its parent and must not be written.</summary>
+        public bool Removed = false;
+
         // ---- layout slot (declarative build) ----
 
         /// <summary>Offset inside the parent container, null when auto-placed.</summary>
@@ -86,6 +92,8 @@ namespace NyaFs.ImageFormat
         {
             if (Node == null)
                 return null;
+            if (Node.Removed)
+                return null;
             if (Node.Kind == Kind)
                 return Node;
 
@@ -117,36 +125,38 @@ namespace NyaFs.ImageFormat
             return Found;
         }
 
-        public ImageBuildNode Find(string Path)
+        public ImageBuildNode Find(string Path, bool IncludeRemoved = false)
         {
             var Target = (Path ?? "").Trim('/');
-            var Exact = Find(Root, Target);
+            var Exact = Find(Root, Target, IncludeRemoved);
             if (Exact != null)
                 return Exact;
 
-            return FindAlias(Root, Target.Split(new[] { '/' }, StringSplitOptions.RemoveEmptyEntries), 0);
+            return FindAlias(Root, Target.Split(new[] { '/' }, StringSplitOptions.RemoveEmptyEntries), 0, IncludeRemoved);
         }
 
-        private static ImageBuildNode FindAlias(ImageBuildNode Node, string[] Parts, int Index)
+        private static ImageBuildNode FindAlias(ImageBuildNode Node, string[] Parts, int Index, bool IncludeRemoved)
         {
             if (Node == null)
+                return null;
+            if (!IncludeRemoved && Node.Removed)
                 return null;
             if (Index >= Parts.Length)
                 return Node;
 
             var Head = Parts[Index];
             if (Head == "all")
-                return FindAlias(Node, Parts, Index + 1);
+                return FindAlias(Node, Parts, Index + 1, IncludeRemoved);
 
             if ((Head == Node.Format) || (Head == Node.Container))
-                return FindAlias(Node, Parts, Index + 1);
+                return FindAlias(Node, Parts, Index + 1, IncludeRemoved);
 
             foreach (var Child in Node.Children)
             {
                 if (!AliasMatches(Child, Head))
                     continue;
 
-                var Res = FindAlias(Child, Parts, Index + 1);
+                var Res = FindAlias(Child, Parts, Index + 1, IncludeRemoved);
                 if (Res != null)
                     return Res;
             }
@@ -174,16 +184,18 @@ namespace NyaFs.ImageFormat
             }
         }
 
-        private static ImageBuildNode Find(ImageBuildNode Node, string Target)
+        private static ImageBuildNode Find(ImageBuildNode Node, string Target, bool IncludeRemoved)
         {
             if (Node == null)
+                return null;
+            if (!IncludeRemoved && Node.Removed)
                 return null;
             if ((Target.Length == 0) || (Node.Path == Target))
                 return Node;
 
             foreach (var Child in Node.Children)
             {
-                var Res = Find(Child, Target);
+                var Res = Find(Child, Target, IncludeRemoved);
                 if (Res != null)
                     return Res;
             }
@@ -200,6 +212,59 @@ namespace NyaFs.ImageFormat
             foreach (var Node in Chain)
                 Node.Dirty = true;
             return true;
+        }
+
+        /// <summary>Parent of the node, or null for the root / an unknown node.</summary>
+        public ImageBuildNode ParentOf(ImageBuildNode Target)
+        {
+            if ((Target == null) || (Target == Root))
+                return null;
+
+            var Chain = new List<ImageBuildNode>();
+            if (!FindChainRef(Root, Target, Chain) || (Chain.Count < 2))
+                return null;
+
+            return Chain[Chain.Count - 2];
+        }
+
+        /// <summary>
+        /// Mark an element as dropped. The element stays in the tree (so writers can
+        /// distinguish "not specified" from "removed") but is skipped on write, and the
+        /// whole ancestor chain is marked dirty.
+        /// </summary>
+        public bool Remove(ImageBuildNode Target)
+        {
+            if ((Target == null) || (Target == Root))
+                return false;
+
+            var Chain = new List<ImageBuildNode>();
+            if (!FindChainRef(Root, Target, Chain))
+                return false;
+
+            Target.Removed = true;
+            foreach (var Node in Chain)
+                Node.Dirty = true;
+
+            return true;
+        }
+
+        private static bool FindChainRef(ImageBuildNode Node, ImageBuildNode Target, List<ImageBuildNode> Chain)
+        {
+            if (Node == null)
+                return false;
+
+            Chain.Add(Node);
+            if (ReferenceEquals(Node, Target))
+                return true;
+
+            foreach (var Child in Node.Children)
+            {
+                if (FindChainRef(Child, Target, Chain))
+                    return true;
+            }
+
+            Chain.RemoveAt(Chain.Count - 1);
+            return false;
         }
 
         public void MarkAllDirty() => MarkAll(Root);
@@ -255,6 +320,7 @@ namespace NyaFs.ImageFormat
                 Raw = Source.Raw,
                 DefaultConfiguration = Source.DefaultConfiguration,
                 Description = Source.Description,
+                DropChildren = Source.DropChildren,
                 Offset = (Source.Offset >= 0) ? Source.Offset : (long?)null,
                 Size = (Source.Size > 0) ? Source.Size : (long?)null
             };

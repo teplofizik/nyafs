@@ -47,6 +47,8 @@ namespace NyaFs.ImageFormat.Plugins.ImagePlugins.CompositeImagePlugins
 
         public override bool PreserveUnknownChildren => true;
 
+        public override bool SupportChildDrop => true;
+
         public override ContainedImage[] GetImages(ImageData Image)
         {
             var Fit = ReadFit(Image);

@@ -17,6 +17,9 @@ firmware images (kernel, ramfs/rootfs, device tree and composite containers).
 - `.nyapkg` packages with TAR/PAX xattrs, arch/os filtering, dependency/
   conflict/provides metadata, creation from a filesystem subtree or local
   directory, and gzip/zstd compression.
+- Build-plan repacking for loaded containers: `drop` removes an element and
+  rebuilds the container without it (disk/NAND/SPI slots are blanked, `0x00`
+  or erased `0xFF`).
 - Plugin architecture for filesystems, compressors, images and commands,
   including optional remote transports (SSH/SCP/SFTP/FTP) and services
   (SFTP/NFS/TFTP servers).

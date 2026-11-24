@@ -136,6 +136,7 @@ namespace NyaFs.ImageFormat
                 Node.Kind = ImageKind.Unknown;
                 Node.Format = Image.Format;
                 Node.Container = Image.Format;
+                Node.DropChildren = Image.CanDropChildren(Data);
 
                 foreach (var Option in Image.ReadOptions(Data))
                     Node.Options[Option.Key] = Option.Value;

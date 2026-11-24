@@ -56,6 +56,8 @@ namespace NyaFs.Processor.Scripting.Commands
                 var Info = $"{Node.Kind}/{Node.Format ?? "?"}";
                 if (Node.Compression != ImageFormat.Types.CompressionType.IH_COMP_NONE)
                     Info += $" comp={Node.Compression}";
+                if (Node.Children.Count > 0)
+                    Info += Node.DropChildren ? " drop=yes" : " drop=no";
 
                 Log.Write(0, $"{Pad}{Label}  [{Info}] {Node.Size} bytes");
 

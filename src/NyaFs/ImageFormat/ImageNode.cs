@@ -80,6 +80,9 @@ namespace NyaFs.ImageFormat
         /// <summary>Nested elements (for composite containers).</summary>
         public readonly List<ImageNode> Children = new List<ImageNode>();
 
+        /// <summary>Can a child element be removed and this container rebuilt without it.</summary>
+        public bool DropChildren = false;
+
         public bool IsContainer => Children.Count > 0;
 
         public override string ToString() => $"{Path} [{Kind}/{Format ?? "?"}] {Size} bytes, comp {Compression}";

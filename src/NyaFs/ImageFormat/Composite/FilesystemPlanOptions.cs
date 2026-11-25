@@ -79,6 +79,9 @@ namespace NyaFs.ImageFormat.Composite
                 case "squashfs.compression":
                     return SetSquashFs(Fs, Value, out Error);
 
+                case "squashfs.block-size":
+                    return SetSquashFsBlockSize(Fs, Value, out Error);
+
                 case "ubifs.compression":
                     return SetUbifs(Fs, Value, out Error);
 
@@ -175,6 +178,11 @@ namespace NyaFs.ImageFormat.Composite
                 case "type":
                     if (Fmt == "fat")
                         return SetFatType(Fs, Value, out Error);
+                    break;
+
+                case "block-size":
+                    if (Fmt == "squashfs")
+                        return SetSquashFsBlockSize(Fs, Value, out Error);
                     break;
 
                 case "vat":
@@ -295,11 +303,27 @@ namespace NyaFs.ImageFormat.Composite
                 case "gzip": Fs.SquashFsCompression = SqCompressionType.Gzip; return true;
                 case "lzma": Fs.SquashFsCompression = SqCompressionType.Lzma; return true;
                 case "lz4": Fs.SquashFsCompression = SqCompressionType.Lz4; return true;
+                case "xz": Fs.SquashFsCompression = SqCompressionType.Xz; return true;
                 case "zstd": Fs.SquashFsCompression = SqCompressionType.Zstd; return true;
             }
 
-            Error = $"Unknown squashfs compression '{Value}' (gzip, lzma, lz4, zstd)";
+            Error = $"Unknown squashfs compression '{Value}' (gzip, lzma, lz4, xz, zstd)";
             return false;
+        }
+
+        private static bool SetSquashFsBlockSize(LinuxFilesystem Fs, string Value, out string Error)
+        {
+            Error = null;
+            var Size = PlanDocument.ParseSize(Value, out var Auto);
+            if (Auto || !Size.HasValue || (Size.Value < 4096) || (Size.Value > 1048576) ||
+                ((Size.Value & (Size.Value - 1)) != 0))
+            {
+                Error = "squashfs block size must be a power of two between 4K and 1M";
+                return false;
+            }
+
+            Fs.SquashFsBlockSize = (uint)Size.Value;
+            return true;
         }
 
         private static bool SetUbifs(LinuxFilesystem Fs, string Value, out string Error)

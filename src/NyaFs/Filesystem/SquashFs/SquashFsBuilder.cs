@@ -1,7 +1,6 @@
 using NyaFs.Filesystem.Universal;
 using NyaFs.ImageFormat.Types;
 using NyaIO.Data;
-using SharpCompress.Common;
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -65,10 +64,29 @@ namespace NyaFs.Filesystem.SquashFs
 
         private bool DebugBuilder = false;
 
-        public SquashFsBuilder(Types.SqCompressionType Type)
+        public SquashFsBuilder(Types.SqCompressionType Type) : this(Type, 0x20000)
+        {
+
+        }
+
+        public SquashFsBuilder(Types.SqCompressionType Type, uint BlockSize)
         {
             Superblock.Flags |= Types.SqSuperblockFlags.UNCOMPRESSED_INODES;
+            SetBlockSize(BlockSize);
             InitCompressor(Type);
+        }
+
+        private void SetBlockSize(uint BlockSize)
+        {
+            if ((BlockSize < 4096) || (BlockSize > 1048576) || ((BlockSize & (BlockSize - 1)) != 0))
+                throw new ArgumentException($"SquashFS block size must be a power of two between 4 KiB and 1 MiB, got {BlockSize}");
+
+            Superblock.BlockSize = BlockSize;
+
+            uint Log = 0;
+            while ((1u << (int)Log) < BlockSize)
+                Log++;
+            Superblock.BlockLog = Log;
         }
 
         private void InitCompressor(Types.SqCompressionType Type)

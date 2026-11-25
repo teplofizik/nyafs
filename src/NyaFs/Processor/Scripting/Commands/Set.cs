@@ -42,10 +42,10 @@ namespace NyaFs.Processor.Scripting.Commands
                         return false;
                     }
 
-                    var AllowedParams = new string[] { "os", "arch", "type", "name", "load", "entry", "compression", "filesystem", "cramfs.endian", "squashfs.compression", "ubifs.compression", "f2fs.compression", "f2fs.compression.cluster", "fat.type", "size", "erofs.fragments", "erofs.tail-fragments", "erofs.shared-xattrs", "erofs.compression-level", "erofs.xattr-prefix", "udf.vat", "udf.sparable", "jffs2.compression", "jffs2.pagesize", "jffs2.eraseblock", "jffs.pagesize", "jffs.eraseblock" };
+                    var AllowedParams = new string[] { "os", "arch", "type", "name", "load", "entry", "compression", "filesystem", "cramfs.endian", "squashfs.compression", "squashfs.block-size", "ubifs.compression", "f2fs.compression", "f2fs.compression.cluster", "fat.type", "size", "erofs.fragments", "erofs.tail-fragments", "erofs.shared-xattrs", "erofs.compression-level", "erofs.xattr-prefix", "udf.vat", "udf.sparable", "jffs2.compression", "jffs2.pagesize", "jffs2.eraseblock", "jffs.pagesize", "jffs.eraseblock" };
                     if (!AllowedParams.Contains(Args[1]) && !Args[1].Contains("."))
                     {
-                        Log.Error(0, "Invalid parameter name. Must be one of: os, arch, type, name, load, entry, compression, filesystem, cramfs.endian, squashfs.compression, ubifs.compression, f2fs.compression, f2fs.compression.cluster, size, udf.vat, udf.sparable, jffs2.compression, jffs2.pagesize, jffs2.eraseblock, jffs.pagesize, jffs.eraseblock");
+                        Log.Error(0, "Invalid parameter name. Must be one of: os, arch, type, name, load, entry, compression, filesystem, cramfs.endian, squashfs.compression, squashfs.block-size, ubifs.compression, f2fs.compression, f2fs.compression.cluster, size, udf.vat, udf.sparable, jffs2.compression, jffs2.pagesize, jffs2.eraseblock, jffs.pagesize, jffs.eraseblock");
                         return false;
                     }
                 }
@@ -341,6 +341,29 @@ namespace NyaFs.Processor.Scripting.Commands
                             catch (Exception)
                             {
                                 return new ScriptStepResult(ScriptStepStatus.Error, $"Unknown compression: {Value}!");
+                            }
+                        }
+                    case "squashfs.block-size":
+                        {
+                            if (Type != "ramfs")
+                                return new ScriptStepResult(ScriptStepStatus.Error, "Cannot set squashfs block size to non-ramfs image!");
+
+                            try
+                            {
+                                long Size = ParseSize(Value);
+                                if ((Size < 4096) || (Size > 1048576) || ((Size & (Size - 1)) != 0))
+                                    return new ScriptStepResult(ScriptStepStatus.Error, "Block size must be a power of two between 4K and 1M");
+
+                                var Fs = Processor.GetFs();
+                                if (Fs == null)
+                                    return new ScriptStepResult(ScriptStepStatus.Error, "Filesystem is not loaded");
+
+                                Fs.SquashFsBlockSize = (uint)Size;
+                                return new ScriptStepResult(ScriptStepStatus.Ok, $"Set squashfs block size: {Size}!");
+                            }
+                            catch (Exception)
+                            {
+                                return new ScriptStepResult(ScriptStepStatus.Error, $"Invalid block size: {Value}!");
                             }
                         }
                     case "ubifs.compression":
@@ -683,7 +706,7 @@ namespace NyaFs.Processor.Scripting.Commands
                     case "gzip": return Filesystem.SquashFs.Types.SqCompressionType.Gzip;
                     case "lzma": return Filesystem.SquashFs.Types.SqCompressionType.Lzma;
                     case "lz4": return Filesystem.SquashFs.Types.SqCompressionType.Lz4;
-                    //case "xz": return Filesystem.SquashFs.Types.SqCompressionType.Xz;
+                    case "xz": return Filesystem.SquashFs.Types.SqCompressionType.Xz;
                     //case "lzo": return Filesystem.SquashFs.Types.SqCompressionType.Lzo;
                     case "zstd": return Filesystem.SquashFs.Types.SqCompressionType.Zstd;
                     default:

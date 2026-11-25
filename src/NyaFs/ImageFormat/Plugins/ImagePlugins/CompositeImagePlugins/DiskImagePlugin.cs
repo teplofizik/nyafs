@@ -16,6 +16,10 @@ namespace NyaFs.ImageFormat.Plugins.ImagePlugins.CompositeImagePlugins
         }
 
         public override bool SupportWrite => true;
+        public override bool PreserveUnknownChildren => true;
+
+        // A dropped partition keeps its table entry but is blanked (0x00).
+        public override bool SupportChildDrop => true;
 
         public override bool DetectImage(ImageData Image)
         {

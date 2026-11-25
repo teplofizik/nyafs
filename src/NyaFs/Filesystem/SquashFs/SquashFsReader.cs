@@ -1,5 +1,4 @@
 ﻿using NyaFs.Filesystem.Universal;
-using SharpCompress.Common;
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -24,6 +23,8 @@ namespace NyaFs.Filesystem.SquashFs
         bool DebugReader = false;
 
         public Types.SqCompressionType Compression => Superblock.CompressionId;
+
+        public uint BlockSize => Superblock.BlockSize;
 
         public SquashFsReader(byte[] Data) : base(Data)
         {

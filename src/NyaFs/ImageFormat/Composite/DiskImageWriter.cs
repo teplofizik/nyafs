@@ -41,6 +41,16 @@ namespace NyaFs.ImageFormat.Composite
                     if (Child == null)
                         continue;
 
+                    if (Child.Removed)
+                    {
+                        // Dropped partition: keep the table entry/slot, blank the data area.
+                        var Start = (int)Math.Min(Partition.Offset, Result.Length);
+                        var Length = (int)Math.Min(Partition.Size, Result.Length - Start);
+                        if (Length > 0)
+                            Array.Clear(Result, Start, Length);
+                        continue;
+                    }
+
                     var Data = GetChildData(Child);
                     if (Data == null)
                         continue;

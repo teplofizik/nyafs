@@ -39,11 +39,13 @@ namespace NyaFs.Processor.Scripting.Commands
                 if (Filename == null)
                     return new ScriptStepResult(ScriptStepStatus.Error, $"{Path} not found!");
 
-                var Data = System.IO.File.ReadAllBytes(Filename);
+                var Data = ImageData.OpenFile(Filename);
                 var Inspector = new ImageInspector(Processor.Plugins);
                 var Root = Inspector.Inspect(System.IO.Path.GetFileName(Filename), Data, Filename);
 
                 Dump(Root, 0);
+
+                Data.Dispose();
 
                 return new ScriptStepResult(ScriptStepStatus.Ok, "Image inspected.");
             }

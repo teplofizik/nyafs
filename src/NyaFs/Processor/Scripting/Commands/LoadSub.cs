@@ -43,7 +43,7 @@ namespace NyaFs.Processor.Scripting.Commands
                 if (Filename == null)
                     return new ScriptStepResult(ScriptStepStatus.Error, $"{Path} not found!");
 
-                var Data = System.IO.File.ReadAllBytes(Filename);
+                var Data = ImageData.OpenFile(Filename);
 
                 var Inspector = new ImageInspector(Processor.Plugins);
                 var Located = Inspector.Locate(Data, SubPath);
@@ -51,7 +51,10 @@ namespace NyaFs.Processor.Scripting.Commands
                     return new ScriptStepResult(ScriptStepStatus.Error, $"Sub-image '{SubPath}' is not found in {Path}!");
 
                 var Pipeline = new ImagePipeline(Processor.Plugins, Processor.GetBlob());
-                if (Pipeline.Load(Located.Content, Located.Kind, Located.Format, Located.Info))
+                var Loaded = Pipeline.Load(Located.Data, Located.Kind, Located.Format, Located.Info);
+                Data.Dispose();
+
+                if (Loaded)
                     return new ScriptStepResult(ScriptStepStatus.Ok, $"Sub-image '{SubPath}' is loaded.");
                 else
                     return new ScriptStepResult(ScriptStepStatus.Error, $"Cannot load sub-image '{SubPath}'.");

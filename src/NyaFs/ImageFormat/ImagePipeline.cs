@@ -46,43 +46,66 @@ namespace NyaFs.ImageFormat
         }
 
         public bool Load(byte[] Raw) =>
-            Load(Raw, null, null);
+            Load(new ImageData(Raw), null);
 
-        public bool Load(byte[] Raw, string SourceName, string ForceFormat = null)
+        public bool Load(byte[] Raw, string SourceName, string ForceFormat = null) =>
+            Load(new ImageData(Raw, SourceName), ForceFormat);
+
+        public bool Load(ImageData Data, string ForceFormat = null)
         {
-            var Ok = LoadElement(new ImageData(Raw, SourceName), "image", ImageKind.Unknown,
-                null, null, 0, ForceFormat);
+            var Ok = LoadElement(Data, "image", ImageKind.Unknown, null,
+                null, 0, ForceFormat);
             if (Ok)
-                CapturePlan(Raw, SourceName, ForceFormat);
+                CapturePlan(Data, ForceFormat);
             return Ok;
         }
 
         public bool Load(byte[] Raw, ImageKind HintKind, string HintFormat,
-            string SourceName = null, bool ForceFormat = false)
+            string SourceName = null, bool ForceFormat = false) =>
+            Load(new ImageData(Raw, SourceName), HintKind, HintFormat, ForceFormat);
+
+        public bool Load(ImageData Data, ImageKind HintKind, string HintFormat,
+            bool ForceFormat = false)
         {
-            var Ok = LoadElement(new ImageData(Raw, SourceName), "sub", HintKind, HintFormat,
+            var Ok = LoadElement(Data, "sub", HintKind, HintFormat,
                 null, 0, ForceFormat ? HintFormat : null);
             if (Ok)
-                CapturePlan(Raw, SourceName, ForceFormat ? HintFormat : null);
+                CapturePlan(Data, ForceFormat ? HintFormat : null);
             return Ok;
         }
 
-        public bool Load(byte[] Raw, ImageKind HintKind, string HintFormat, ImageInfo Info)
+        public bool Load(byte[] Raw, ImageKind HintKind, string HintFormat, ImageInfo Info) =>
+            Load(new ImageData(Raw), HintKind, HintFormat, Info);
+
+        public bool Load(ImageData Data, ImageKind HintKind, string HintFormat, ImageInfo Info)
         {
-            var Ok = LoadElement(new ImageData(Raw), "sub", HintKind, HintFormat, Info, 0);
+            var Ok = LoadElement(Data, "sub", HintKind, HintFormat, Info, 0);
             if (Ok)
-                CapturePlan(Raw, null, null);
+                CapturePlan(Data, null);
             return Ok;
         }
 
         public bool LoadInto(byte[] Raw, ImageKind HintKind, string HintFormat, ImageInfo Info) =>
-            LoadElement(new ImageData(Raw), "plan", HintKind, HintFormat, Info, 0);
+            LoadInto(new ImageData(Raw), HintKind, HintFormat, Info);
 
-        private void CapturePlan(byte[] Raw, string SourceName, string ForceFormat)
+        public bool LoadInto(ImageData Data, ImageKind HintKind, string HintFormat, ImageInfo Info) =>
+            LoadElement(Data, "plan", HintKind, HintFormat, Info, 0);
+
+        private void CapturePlan(ImageData Data, string ForceFormat)
         {
             try
             {
-                var Tree = new ImageInspector(Plugins).Inspect("image", Raw, SourceName, ForceFormat);
+                var Tree = new ImageInspector(Plugins).Inspect("image", Data, Data.SourceName, ForceFormat);
+
+                // A plan keeps byte[] payloads per node; only build it when the whole
+                // image could be materialized (otherwise loading/editing is still fine,
+                // but a byte-identical rebuild is not supported).
+                if (Tree.Raw == null)
+                {
+                    Blob.BuildPlan = null;
+                    return;
+                }
+
                 var Plan = ImageBuildPlan.From(Tree);
                 PlanFsBound = false;
                 PlanKernelBound = false;
@@ -206,15 +229,29 @@ namespace NyaFs.ImageFormat
             return false;
         }
 
+        private bool LooksRecognized(ImageData Data)
+        {
+            if (Data == null)
+                return false;
+
+            if (Plugins.DetectComposite(Data) != null)
+                return true;
+
+            return Plugins.DetectImage(Data).IsKnown;
+        }
+
         private bool LoadElement(ImageData Data, string Container, ImageKind HintKind, string HintFormat,
             ImageInfo HintInfo, int Depth, string ForceFormat = null)
         {
             if (Depth > MaxDepth)
                 return false;
 
+            if (Data == null)
+                return false;
+
             // 1) Compression: unpack and re-run detection on the payload.
             var Compressor = Plugins.DetectCompressor(Data);
-            if (Compressor != null)
+            if ((Compressor != null) && Data.CanMaterialize)
             {
                 byte[] Unpacked = null;
                 try { Unpacked = Compressor.Decompress(Data.ReadArray(0, Data.Length)); } catch { }
@@ -226,12 +263,26 @@ namespace NyaFs.ImageFormat
                 }
             }
 
-            var Raw = Data.ReadArray(0, Data.Length);
+            // Kernel/DTB readers still take a byte[]; filesystem readers get the range view.
+            byte[] Raw = null;
+            bool RawTried = false;
+            byte[] GetRaw()
+            {
+                if (RawTried)
+                    return Raw;
+                RawTried = true;
+                if (!Data.CanMaterialize)
+                    return null;
+                try { Raw = Data.Raw; } catch { Raw = null; }
+                return Raw;
+            }
 
             // 2) Composite containers.
             foreach (var Image in Plugins.GetImages())
             {
-                if (!ShouldTry(Image, Data, ForceFormat))
+                bool ShouldLoad;
+                try { ShouldLoad = ShouldTry(Image, Data, ForceFormat); } catch { ShouldLoad = false; }
+                if (!ShouldLoad)
                     continue;
 
                 bool Any = false;
@@ -245,15 +296,29 @@ namespace NyaFs.ImageFormat
                     if (Contained.Primary && (Blob.PrimaryFsName == null))
                         Blob.PrimaryFsName = Contained.Name;
 
-                    if (((Contained.Kind == ImageKind.Unknown) || Contained.External) && (Contained.Content != null))
+                    if (((Contained.Kind == ImageKind.Unknown) || Contained.External) && (Contained.Open() != null))
                     {
                         Blob.Elements.Add(new LoadedElement(ImageKind.Unknown, Contained.Format, Contained.Compression, Container, Image.Name + "/" + Contained.Name));
-                        if (LoadElement(new ImageData(Contained.Content, Contained.Name), Container + "/" + Image.Name + "/" + Contained.Name, Contained.Kind, Contained.Format, Contained.Info, Depth + 1))
+
+                        var Child = Contained.Open();
+
+                        // Some MBR images have a stale LBA field while the CHS start still
+                        // points at the real partition; fall back to it when the declared
+                        // offset holds nothing recognizable.
+                        if ((Contained.Kind == ImageKind.Unknown) && (Contained.AltOffset >= 0) &&
+                            !LooksRecognized(Child))
+                        {
+                            var Alt = Data.Window(Contained.AltOffset, Contained.Size);
+                            if (LooksRecognized(Alt))
+                                Child = Alt;
+                        }
+
+                        if (LoadElement(Child, Container + "/" + Image.Name + "/" + Contained.Name, Contained.Kind, Contained.Format, Contained.Info, Depth + 1))
                             Any = true;
                     }
                 }
 
-                var KernelReader = Image.GetKernelReader(Raw);
+                var KernelReader = Image.GetKernelReader(GetRaw());
                 if (KernelReader != null)
                 {
                     var Dst = GetKernel();
@@ -265,7 +330,7 @@ namespace NyaFs.ImageFormat
                     }
                 }
 
-                var FsReader = Image.GetFilesystemReader(Raw);
+                var FsReader = Image.GetFilesystemReader(GetRaw());
                 if (FsReader != null)
                 {
                     var Dst = GetFs();
@@ -277,7 +342,7 @@ namespace NyaFs.ImageFormat
                     }
                 }
 
-                var DtbReader = Image.GetDtbReader(Raw);
+                var DtbReader = Image.GetDtbReader(GetRaw());
                 if (DtbReader != null)
                 {
                     var Dst = GetDtb();
@@ -299,10 +364,12 @@ namespace NyaFs.ImageFormat
             // 3) Kernel.
             foreach (var KernelPlugin in Plugins.GetKernels())
             {
-                if (!KernelPlugin.DetectKernel(Data))
+                bool Detected;
+                try { Detected = KernelPlugin.DetectKernel(Data); } catch { Detected = false; }
+                if (!Detected)
                     continue;
 
-                var Reader = KernelPlugin.GetKernelReader(Raw);
+                var Reader = KernelPlugin.GetKernelReader(GetRaw());
                 if (Reader != null)
                 {
                     var Dst = GetKernel();
@@ -320,10 +387,13 @@ namespace NyaFs.ImageFormat
             // 4) Filesystem.
             foreach (var FsPlugin in Plugins.GetFilesystems())
             {
-                if (!FsPlugin.DetectFilesystem(Data))
+                bool Detected;
+                try { Detected = FsPlugin.DetectFilesystem(Data); } catch { Detected = false; }
+                if (!Detected)
                     continue;
 
-                var Reader = FsPlugin.GetFilesystemReader(Raw);
+                Elements.Fs.Reader.Reader Reader = null;
+                try { Reader = FsPlugin.GetFilesystemReader(Data); } catch { Reader = null; }
                 if (Reader != null)
                 {
                     var Dst = GetFs();
@@ -341,10 +411,12 @@ namespace NyaFs.ImageFormat
             // 5) Device tree.
             foreach (var DtbPlugin in Plugins.GetDtbs())
             {
-                if (!DtbPlugin.DetectDevtree(Data))
+                bool Detected;
+                try { Detected = DtbPlugin.DetectDevtree(Data); } catch { Detected = false; }
+                if (!Detected)
                     continue;
 
-                var Reader = DtbPlugin.GetDevtreeReader(Raw);
+                var Reader = DtbPlugin.GetDevtreeReader(GetRaw());
                 if (Reader != null)
                 {
                     var Dst = GetDtb();
@@ -366,7 +438,7 @@ namespace NyaFs.ImageFormat
                 var Plugin = ((HintFormat != null) ? Plugins.GetKernelByFormat(HintFormat) : null)
                           ?? Plugins.GetKernelByFormat("raw");
 
-                var Reader = Plugin?.GetKernelReader(Raw);
+                var Reader = Plugin?.GetKernelReader(GetRaw());
                 if (Reader != null)
                 {
                     var Dst = GetKernel();
@@ -385,7 +457,8 @@ namespace NyaFs.ImageFormat
             {
                 var Plugin = (HintFormat != null) ? Plugins.ResolveFilesystem(HintFormat) : null;
 
-                var Reader = Plugin?.GetFilesystemReader(Raw);
+                Elements.Fs.Reader.Reader Reader = null;
+                try { Reader = Plugin?.GetFilesystemReader(Data); } catch { Reader = null; }
                 if (Reader != null)
                 {
                     var Dst = GetFs();
@@ -405,7 +478,7 @@ namespace NyaFs.ImageFormat
                 var Plugin = ((HintFormat != null) ? Plugins.GetDtbByFormat(HintFormat) : null)
                           ?? Plugins.GetDtbByFormat("dtb");
 
-                var Reader = Plugin?.GetDevtreeReader(Raw);
+                var Reader = Plugin?.GetDevtreeReader(GetRaw());
                 if (Reader != null)
                 {
                     var Dst = GetDtb();

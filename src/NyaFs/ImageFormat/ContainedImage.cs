@@ -18,6 +18,14 @@ namespace NyaFs.ImageFormat
         public readonly long Offset;
         public readonly long Size;
         public readonly byte[] Content;
+
+        /// <summary>Range view of the payload (used instead of <see cref="Content"/> for large images).</summary>
+        public readonly ImageData ContentData;
+
+        /// <summary>Alternative payload start (bytes) to try when <see cref="Offset"/> does not
+        /// point at a recognizable image, e.g. an MBR partition whose CHS and LBA fields disagree.</summary>
+        public readonly long AltOffset;
+
         public readonly ImageInfo Info;
         public readonly string Description;
         public readonly ImageHash[] Hashes;
@@ -26,7 +34,7 @@ namespace NyaFs.ImageFormat
         /// <summary>Primary element of its kind (e.g. the main filesystem) for default editing.</summary>
         public readonly bool Primary;
 
-        public ContainedImage(string Name, ImageKind Kind, string Format, long Offset, long Size, byte[] Content, CompressionType Compression = CompressionType.IH_COMP_NONE, ImageInfo Info = null, string Description = null, ImageHash[] Hashes = null, bool External = false, bool Primary = false)
+        public ContainedImage(string Name, ImageKind Kind, string Format, long Offset, long Size, byte[] Content, CompressionType Compression = CompressionType.IH_COMP_NONE, ImageInfo Info = null, string Description = null, ImageHash[] Hashes = null, bool External = false, bool Primary = false, ImageData ContentData = null, long AltOffset = -1)
         {
             this.Name = Name;
             this.Kind = Kind;
@@ -34,6 +42,8 @@ namespace NyaFs.ImageFormat
             this.Offset = Offset;
             this.Size = Size;
             this.Content = Content;
+            this.ContentData = ContentData;
+            this.AltOffset = AltOffset;
             this.Compression = Compression;
             this.Info = Info;
             this.Description = Description;
@@ -41,6 +51,9 @@ namespace NyaFs.ImageFormat
             this.External = External;
             this.Primary = Primary;
         }
+
+        /// <summary>Range view of the payload, materializing a legacy byte[] payload if needed.</summary>
+        public ImageData Open() => ContentData ?? ((Content != null) ? new ImageData(Content, Name) : null);
 
         public override string ToString() => $"{Name}: {Kind}/{Format ?? "?"} ({Size} bytes)";
     }

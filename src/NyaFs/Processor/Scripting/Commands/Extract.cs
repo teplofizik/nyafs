@@ -46,7 +46,7 @@ namespace NyaFs.Processor.Scripting.Commands
                 if (Filename == null)
                     return new ScriptStepResult(ScriptStepStatus.Error, $"{Path} not found!");
 
-                var Data = System.IO.File.ReadAllBytes(Filename);
+                var Data = ImageData.OpenFile(Filename);
 
                 var Inspector = new ImageInspector(Processor.Plugins);
                 var Located = Inspector.Locate(Data, SubPath);
@@ -55,14 +55,26 @@ namespace NyaFs.Processor.Scripting.Commands
 
                 try
                 {
-                    System.IO.File.WriteAllBytes(OutPath, Located.Content);
+                    if (Located.Data != null)
+                    {
+                        using (var Output = System.IO.File.Create(OutPath))
+                            Located.Data.CopyTo(Output);
+                    }
+                    else
+                    {
+                        System.IO.File.WriteAllBytes(OutPath, Located.Content);
+                    }
                 }
                 catch (Exception E)
                 {
                     return new ScriptStepResult(ScriptStepStatus.Error, $"Cannot write {OutPath}: {E.Message}");
                 }
+                finally
+                {
+                    Data.Dispose();
+                }
 
-                return new ScriptStepResult(ScriptStepStatus.Ok, $"Sub-image '{SubPath}' ({Located.Content.Length} bytes) is extracted to {OutPath}.");
+                return new ScriptStepResult(ScriptStepStatus.Ok, $"Sub-image '{SubPath}' ({Located.Length} bytes) is extracted to {OutPath}.");
             }
         }
     }

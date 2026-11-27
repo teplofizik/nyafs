@@ -79,6 +79,103 @@ namespace NyaFs.Filesystem.Universal
 
         public void Dispose() { Stream.Flush(); }
     }
+    /// <summary>
+    /// Read-only, 64-bit random access over a region of an existing file (memory-mapped).
+    /// Used to load images larger than a byte[] can hold without materializing them.
+    /// </summary>
+    public sealed class ReadOnlyFileStore : IRandomAccessStore
+    {
+        private readonly FileStream Stream;
+        private readonly System.IO.MemoryMappedFiles.MemoryMappedFile Map;
+        private readonly System.IO.MemoryMappedFiles.MemoryMappedViewAccessor View;
+        private readonly long BaseOffset;
+        private readonly long LengthValue;
+
+        public ReadOnlyFileStore(string Filename) : this(Filename, 0, -1) { }
+
+        public ReadOnlyFileStore(string Filename, long Offset, long Length)
+        {
+            if (!File.Exists(Filename))
+                throw new FileNotFoundException("Image file not found", Filename);
+            if (Offset < 0)
+                throw new ArgumentOutOfRangeException(nameof(Offset));
+
+            Stream = new FileStream(Filename, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            if (Offset > Stream.Length)
+                throw new ArgumentOutOfRangeException(nameof(Offset));
+
+            BaseOffset = Offset;
+            var Available = Stream.Length - Offset;
+            LengthValue = (Length < 0) ? Available : Math.Min(Length, Available);
+
+            Map = System.IO.MemoryMappedFiles.MemoryMappedFile.CreateFromFile(
+                Stream, null, 0, System.IO.MemoryMappedFiles.MemoryMappedFileAccess.Read,
+                System.IO.HandleInheritability.None, true);
+            View = Map.CreateViewAccessor(0, 0, System.IO.MemoryMappedFiles.MemoryMappedFileAccess.Read);
+        }
+
+        public long Length => LengthValue;
+
+        public void Read(long Offset, byte[] Buffer, int BufferOffset, int Count)
+        {
+            if ((Offset < 0) || (Offset + Count > LengthValue))
+                throw new ArgumentOutOfRangeException(nameof(Offset));
+
+            View.ReadArray(BaseOffset + Offset, Buffer, BufferOffset, Count);
+        }
+
+        public void Write(long Offset, byte[] Buffer, int BufferOffset, int Count) =>
+            throw new NotSupportedException("Read-only store");
+
+        public void Dispose()
+        {
+            View.Dispose();
+            Map.Dispose();
+            Stream.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// Offset/length window over another store (read/write operations are forwarded).
+    /// </summary>
+    public sealed class WindowStore : IRandomAccessStore
+    {
+        private readonly IRandomAccessStore Base;
+        private readonly long BaseOffset;
+        private readonly long LengthValue;
+
+        public WindowStore(IRandomAccessStore Base, long Offset, long Length = -1)
+        {
+            this.Base = Base ?? throw new ArgumentNullException(nameof(Base));
+            if (Offset < 0)
+                throw new ArgumentOutOfRangeException(nameof(Offset));
+
+            BaseOffset = Offset;
+            var Available = Base.Length - Offset;
+            LengthValue = (Length < 0) ? Available : Math.Min(Length, Available);
+        }
+
+        public long Length => LengthValue;
+
+        public void Read(long Offset, byte[] Buffer, int BufferOffset, int Count)
+        {
+            if ((Offset < 0) || (Offset + Count > LengthValue))
+                throw new ArgumentOutOfRangeException(nameof(Offset));
+
+            Base.Read(BaseOffset + Offset, Buffer, BufferOffset, Count);
+        }
+
+        public void Write(long Offset, byte[] Buffer, int BufferOffset, int Count)
+        {
+            if ((Offset < 0) || (Offset + Count > LengthValue))
+                throw new ArgumentOutOfRangeException(nameof(Offset));
+
+            Base.Write(BaseOffset + Offset, Buffer, BufferOffset, Count);
+        }
+
+        public void Dispose() { }
+    }
+
     public sealed class FileStore : IRandomAccessStore
     {
         private readonly FileStream Stream;
@@ -119,3 +216,5 @@ namespace NyaFs.Filesystem.Universal
         public void Dispose() => Stream.Dispose();
     }
 }
+
+

@@ -11,6 +11,8 @@ namespace NyaFs.Filesystem.Ext2
     {
         public Ext2FsReader(byte[] Data) : base(Data) { }
 
+        public Ext2FsReader(IRandomAccessStore Store) : base(Store) { }
+
         public Ext2FsReader(string Filename) : this(System.IO.File.ReadAllBytes(Filename)) { }
 
         private uint GetNodeSize(Types.ExtINode N)

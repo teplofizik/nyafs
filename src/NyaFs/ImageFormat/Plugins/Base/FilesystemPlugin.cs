@@ -180,6 +180,14 @@ namespace NyaFs.ImageFormat.Plugins.Base
         public virtual Elements.Fs.Reader.Reader GetFilesystemReader(byte[] Data) => null;
 
         /// <summary>
+        /// Get reader from a range view. The default materializes the bytes and calls the
+        /// legacy entry point; plugins that can work over a random-access store (ext2/3/4)
+        /// override this to support images larger than a byte[].
+        /// </summary>
+        public virtual Elements.Fs.Reader.Reader GetFilesystemReader(ImageData Data) =>
+            GetFilesystemReader(Data.Raw);
+
+        /// <summary>
         /// Get writer
         /// </summary>
         /// <returns></returns>

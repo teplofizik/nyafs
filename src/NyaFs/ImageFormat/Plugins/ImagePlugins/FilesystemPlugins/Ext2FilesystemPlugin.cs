@@ -28,6 +28,9 @@ namespace NyaFs.ImageFormat.Plugins.ImagePlugins.FilesystemPlugins
         public override Elements.Fs.Reader.Reader GetFilesystemReader(byte[] Data) => 
             new Elements.Fs.Reader.BaseFsReader(Types.FsType.Ext2, new Filesystem.Ext2.Ext2FsReader(Data));
 
+        public override Elements.Fs.Reader.Reader GetFilesystemReader(ImageData Data) =>
+            new Elements.Fs.Reader.BaseFsReader(Types.FsType.Ext2, new Filesystem.Ext2.Ext2FsReader(Data.ToStore()));
+
         /// <summary>
         /// Get writer
         /// </summary>

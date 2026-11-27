@@ -12,6 +12,8 @@ namespace NyaFs.Filesystem.Ext2
     {
         public Ext3FsReader(byte[] Data) : base(Data) { }
 
+        public Ext3FsReader(Filesystem.Universal.IRandomAccessStore Store) : base(Store) { }
+
         public Ext3FsReader(string Filename) : this(System.IO.File.ReadAllBytes(Filename)) { }
     }
 }

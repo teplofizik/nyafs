@@ -40,8 +40,10 @@ namespace NyaFs.ImageFormat.Plugins
         public CompressionType DetectCompression(ImageData Data)
         {
             foreach (var C in Compressors)
-                if (C.DetectCompressor(Data))
-                    return C.Compression;
+            {
+                try { if (C.DetectCompressor(Data)) return C.Compression; }
+                catch { }
+            }
 
             return CompressionType.IH_COMP_NONE;
         }
@@ -49,8 +51,12 @@ namespace NyaFs.ImageFormat.Plugins
         public CompositeImagePlugin DetectComposite(ImageData Data)
         {
             foreach (var I in Images)
-                if (I.DetectImage(Data))
-                    return I;
+            {
+                // A plugin that cannot inspect a range view (e.g. it needs the whole byte[])
+                // must not break detection of the rest.
+                try { if (I.DetectImage(Data)) return I; }
+                catch { }
+            }
 
             return null;
         }
@@ -58,8 +64,10 @@ namespace NyaFs.ImageFormat.Plugins
         public CompressorPlugin DetectCompressor(ImageData Data)
         {
             foreach (var C in Compressors)
-                if (C.DetectCompressor(Data))
-                    return C;
+            {
+                try { if (C.DetectCompressor(Data)) return C; }
+                catch { }
+            }
 
             return null;
         }
@@ -67,16 +75,22 @@ namespace NyaFs.ImageFormat.Plugins
         public DetectedImage DetectImage(ImageData Data)
         {
             foreach (var K in Kernels)
-                if (K.DetectKernel(Data))
-                    return new DetectedImage(K.Kind, K.Format);
+            {
+                try { if (K.DetectKernel(Data)) return new DetectedImage(K.Kind, K.Format); }
+                catch { }
+            }
 
             foreach (var F in Filesystems)
-                if (F.DetectFilesystem(Data))
-                    return new DetectedImage(F.Kind, F.Format);
+            {
+                try { if (F.DetectFilesystem(Data)) return new DetectedImage(F.Kind, F.Format); }
+                catch { }
+            }
 
             foreach (var D in Dtbs)
-                if (D.DetectDevtree(Data))
-                    return new DetectedImage(D.Kind, D.Format);
+            {
+                try { if (D.DetectDevtree(Data)) return new DetectedImage(D.Kind, D.Format); }
+                catch { }
+            }
 
             return DetectedImage.Unknown;
         }

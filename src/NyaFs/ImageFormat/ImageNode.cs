@@ -56,8 +56,12 @@ namespace NyaFs.ImageFormat
         /// <summary>Offset of this element inside its parent container (logical bytes), -1 if unknown.</summary>
         public long Offset = -1;
 
-        /// <summary>Raw bytes of this element as loaded (before transparent decompression).</summary>
+        /// <summary>Raw bytes of this element as loaded (before transparent decompression).
+        /// Null when the element is too large for a byte[] (see <see cref="Source"/>).</summary>
         public byte[] Raw = null;
+
+        /// <summary>Range view of this element when it cannot be materialized as a byte[].</summary>
+        public ImageData Source = null;
 
         /// <summary>Container metadata, when declared by FIT or another container.</summary>
         public Types.ImageInfo Info = null;

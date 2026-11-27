@@ -29,10 +29,13 @@ namespace NyaFs.ImageFormat
             this.Plugins = Plugins;
         }
 
-        public ImageNode Inspect(string Name, byte[] Raw, string SourceName = null, string ForceFormat = null)
+        public ImageNode Inspect(string Name, byte[] Raw, string SourceName = null, string ForceFormat = null) =>
+            Inspect(Name, new ImageData(Raw, SourceName), SourceName, ForceFormat);
+
+        public ImageNode Inspect(string Name, ImageData Data, string SourceName = null, string ForceFormat = null)
         {
             var Root = new ImageNode { Name = Name, Path = "" };
-            Build(Root, new ImageData(Raw, SourceName), Raw.Length, ImageKind.Unknown, null, null, 0, ForceFormat);
+            Build(Root, Data, Data.Length, ImageKind.Unknown, null, null, 0, ForceFormat);
             return Root;
         }
 
@@ -40,22 +43,28 @@ namespace NyaFs.ImageFormat
         /// Locate a sub-image by its stable path (as printed by <see cref="Inspect"/>).
         /// Empty path (or ".") means the whole image.
         /// </summary>
-        public LocatedImage Locate(byte[] Raw, string SubPath)
+        public LocatedImage Locate(byte[] Raw, string SubPath) =>
+            Locate(new ImageData(Raw), SubPath);
+
+        public LocatedImage Locate(ImageData Data, string SubPath)
         {
             var Target = (SubPath ?? "").Trim('/');
             if (Target == ".") Target = "";
 
-            return LocateNode(new ImageData(Raw), Target, ImageKind.Unknown, null, null);
+            return LocateNode(Data, Target, ImageKind.Unknown, null, null);
         }
+
+        private static byte[] Materialize(ImageData Data) =>
+            (Data == null) || !Data.CanMaterialize ? null : Data.Raw;
 
         private LocatedImage LocateNode(ImageData Data, string Target, ImageKind HintKind, string HintFormat, Types.ImageInfo HintInfo)
         {
             if (Target.Length == 0)
-                return new LocatedImage(Data.ReadArray(0, Data.Length), HintKind, HintFormat, CompressionType.IH_COMP_NONE, HintInfo);
+                return new LocatedImage(Data, Materialize(Data), HintKind, HintFormat, CompressionType.IH_COMP_NONE, HintInfo);
 
             // Compression is transparent: unpack and search inside.
             var Compressor = Plugins.DetectCompressor(Data);
-            if (Compressor != null)
+            if ((Compressor != null) && Data.CanMaterialize)
             {
                 byte[] Unpacked = null;
                 try { Unpacked = Compressor.Decompress(Data.ReadArray(0, Data.Length)); } catch { }
@@ -64,7 +73,7 @@ namespace NyaFs.ImageFormat
                 {
                     var Res = LocateNode(new ImageData(Unpacked), Target, HintKind, HintFormat, HintInfo);
                     if (Res != null)
-                        return new LocatedImage(Res.Content, Res.Kind, Res.Format,
+                        return new LocatedImage(Res.Data, Res.Content, Res.Kind, Res.Format,
                             (Res.Compression == CompressionType.IH_COMP_NONE) ? Compressor.Compression : Res.Compression, Res.Info);
                 }
             }
@@ -72,7 +81,9 @@ namespace NyaFs.ImageFormat
             // Composite container: match the first path segment.
             foreach (var Image in Plugins.GetImages())
             {
-                if (!Image.DetectImage(Data))
+                bool Detected;
+                try { Detected = Image.DetectImage(Data); } catch { Detected = false; }
+                if (!Detected)
                     continue;
 
                 var Idx = Target.IndexOf('/');
@@ -88,10 +99,11 @@ namespace NyaFs.ImageFormat
                     if (!Matches(CI, Unique(CI.Name, Used), Head, Image.Format))
                         continue;
 
-                    if (CI.Content == null)
+                    var Child = SelectChild(Data, CI);
+                    if (Child == null)
                         return null;
 
-                    return LocateNode(new ImageData(CI.Content), Rest, CI.Kind, CI.Format, CI.Info);
+                    return LocateNode(Child, Rest, CI.Kind, CI.Format, CI.Info);
                 }
 
                 return null;
@@ -100,21 +112,56 @@ namespace NyaFs.ImageFormat
             return null;
         }
 
+        /// <summary>Child range view, falling back to the MBR CHS-derived start when needed.</summary>
+        private ImageData SelectChild(ImageData Data, ContainedImage CI)
+        {
+            var Child = CI.Open();
+            if (Child == null)
+                return null;
+
+            if ((CI.Kind == ImageKind.Unknown) && (CI.AltOffset >= 0) && !LooksRecognized(Child))
+            {
+                var Alt = Data.Window(CI.AltOffset, CI.Size);
+                if (LooksRecognized(Alt))
+                    return Alt;
+            }
+
+            return Child;
+        }
+
+        private bool LooksRecognized(ImageData Data)
+        {
+            if (Data == null)
+                return false;
+
+            if (Plugins.DetectComposite(Data) != null)
+                return true;
+
+            return Plugins.DetectImage(Data).IsKnown;
+        }
+
         private void Build(ImageNode Node, ImageData Data, long Size, ImageKind HintKind, string HintFormat,
             Types.ImageInfo HintInfo, int Depth, string ForceFormat = null)
         {
             Node.Size = Size;
-            if (Node.Raw == null)
-                Node.Raw = Data.ReadArray(0, Data.Length);
             if (Node.Info == null)
                 Node.Info = HintInfo;
+
+            if ((Node.Raw == null) && (Node.Source == null))
+            {
+                // Keep small payloads as byte[] (used by plans); huge ones stay views.
+                if (Data.CanMaterialize)
+                    Node.Raw = Data.Raw;
+                else
+                    Node.Source = Data;
+            }
 
             if (Depth > MaxDepth)
                 return;
 
             // Compression is packaging: unpack transparently and keep the same path.
             var Compressor = Plugins.DetectCompressor(Data);
-            if (Compressor != null)
+            if ((Compressor != null) && Data.CanMaterialize)
             {
                 byte[] Unpacked = null;
                 try { Unpacked = Compressor.Decompress(Data.ReadArray(0, Data.Length)); } catch { }
@@ -130,7 +177,9 @@ namespace NyaFs.ImageFormat
             // Composite container.
             foreach (var Image in Plugins.GetImages())
             {
-                if (!ImagePipeline.ShouldTry(Image, Data, ForceFormat))
+                bool ShouldLoad;
+                try { ShouldLoad = ImagePipeline.ShouldTry(Image, Data, ForceFormat); } catch { ShouldLoad = false; }
+                if (!ShouldLoad)
                     continue;
 
                 Node.Kind = ImageKind.Unknown;
@@ -148,6 +197,7 @@ namespace NyaFs.ImageFormat
                 var Contained = Image.GetImages(Data);
                 foreach (var CI in Contained)
                 {
+                    var ChildData = SelectChild(Data, CI);
                     var Child = new ImageNode
                     {
                         Name = Unique(CI.Name, Used),
@@ -161,9 +211,9 @@ namespace NyaFs.ImageFormat
                     Child.Path = (Node.Path.Length == 0) ? Child.Name : Node.Path + "/" + Child.Name;
                     Child.Hashes.AddRange(CI.Hashes ?? new ImageHash[0]);
 
-                    var ChildSize = (CI.Size >= 0) ? CI.Size : (CI.Content?.Length ?? 0);
-                    if (CI.Content != null)
-                        Build(Child, new ImageData(CI.Content, CI.Name), ChildSize, CI.Kind, CI.Format, CI.Info, Depth + 1);
+                    var ChildSize = (CI.Size >= 0) ? CI.Size : (ChildData?.Length ?? 0);
+                    if (ChildData != null)
+                        Build(Child, ChildData, ChildSize, CI.Kind, CI.Format, CI.Info, Depth + 1);
                     else
                     {
                         Child.Kind = CI.Kind;
@@ -223,12 +273,18 @@ namespace NyaFs.ImageFormat
                     break;
             }
 
-            if ((Image.Content != null) && (Image.Kind == ImageKind.Unknown))
+            if ((Image.Kind == ImageKind.Unknown) && (Image.Open() != null))
             {
                 foreach (var Plugin in Plugins.GetImages())
                 {
-                    if ((Plugin.Format == Head) && Plugin.DetectImage(new ImageData(Image.Content)))
-                        return true;
+                    if (Plugin.Format != Head)
+                        continue;
+                    try
+                    {
+                        if (Plugin.DetectImage(Image.Open()))
+                            return true;
+                    }
+                    catch { }
                 }
             }
 

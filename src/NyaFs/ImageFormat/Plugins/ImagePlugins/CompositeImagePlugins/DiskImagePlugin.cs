@@ -25,34 +25,56 @@ namespace NyaFs.ImageFormat.Plugins.ImagePlugins.CompositeImagePlugins
         {
             if (Image.Length < DiskImage.SectorSize)
                 return false;
-            return DiskImage.TryParse(Image.ReadArray(0, Image.Length), out _);
+            return DiskImage.TryParse(Image, out _);
         }
 
         public override ContainedImage[] GetImages(ImageData Image)
         {
-            var Raw = Image.ReadArray(0, Image.Length);
-            if (!DiskImage.TryParse(Raw, out var Disk))
+            if (!DiskImage.TryParse(Image, out var Disk))
                 return new ContainedImage[0];
+
+            // Small/memory-backed images keep returning a plain byte[] payload (legacy
+            // behaviour); larger ones expose a range view so nothing is copied.
+            var Raw = Image.RawOrNull;
 
             var Result = new List<ContainedImage>();
             foreach (var Partition in Disk.Partitions)
             {
-                var Content = Partition.Read(Raw);
-                if (Content == null)
-                    continue;
-
                 // Truncated SD images may end before the declared partition slot.
                 // Keep the slot visible but do not feed partial filesystem data.
-                var Truncated = (Partition.Offset + Partition.Size) > Raw.Length;
-                Result.Add(new ContainedImage(Partition.Name, ImageKind.Unknown,
-                    Truncated ? "truncated" : null,
-                    Partition.Offset, Partition.Size, Truncated ? null : Content));
+                var Truncated = (Partition.Offset + Partition.Size) > Image.Length;
+                var Alt = ((Partition.ChsStartLba > 0) && (Partition.ChsStartLba != Partition.StartLba))
+                    ? Partition.ChsStartLba * DiskImage.SectorSize
+                    : -1;
+
+                if (Raw != null)
+                {
+                    var Content = Partition.Read(Raw);
+                    if (Content == null)
+                        continue;
+
+                    Result.Add(new ContainedImage(Partition.Name, ImageKind.Unknown,
+                        Truncated ? "truncated" : null,
+                        Partition.Offset, Partition.Size, Truncated ? null : Content,
+                        AltOffset: Alt));
+                }
+                else
+                {
+                    var View = Partition.Open(Image);
+                    if (View == null)
+                        continue;
+
+                    Result.Add(new ContainedImage(Partition.Name, ImageKind.Unknown,
+                        Truncated ? "truncated" : null,
+                        Partition.Offset, Partition.Size, null,
+                        ContentData: Truncated ? null : View, AltOffset: Alt));
+                }
             }
             return Result.ToArray();
         }
 
         public override string ReadDescription(ImageData Image) =>
-            DiskImage.TryParse(Image.ReadArray(0, Image.Length), out var Disk)
+            DiskImage.TryParse(Image, out var Disk)
                 ? (Disk.IsGpt ? "GPT disk image" : "MBR disk image")
                 : null;
 

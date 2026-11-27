@@ -122,6 +122,18 @@ namespace NyaFs.ImageFormat
             if ((Node.Raw == null) || (Node.Kind == ImageKind.Unknown))
                 return;
 
+            // The container's primary filesystem is the same object as the blob FS:
+            // default edits (no `use`) then target this plan node, while secondary
+            // filesystems are loaded separately and selected with `use`.
+            if ((Node.Kind == ImageKind.Filesystem) && (Blob.GetFilesystem(0) != null) &&
+                !string.IsNullOrEmpty(Blob.PrimaryFsName) &&
+                string.Equals(Node.Name, Blob.PrimaryFsName, StringComparison.Ordinal))
+            {
+                Node.Fs = Blob.GetFilesystem(0);
+                PlanFsBound = true;
+                return;
+            }
+
             if ((Node.Kind == ImageKind.Filesystem) && (PlanFsCount == 1) && !PlanFsBound && (Blob.GetFilesystem(0) != null))
             {
                 Node.Fs = Blob.GetFilesystem(0);
@@ -143,8 +155,15 @@ namespace NyaFs.ImageFormat
 
             var Temp = new BaseImageBlob();
             var Pipeline = new ImagePipeline(Plugins, Temp);
-            if (!Pipeline.LoadInto(Node.Raw, Node.Kind, Node.Format, Node.Info))
+            try
+            {
+                if (!Pipeline.LoadInto(Node.Raw, Node.Kind, Node.Format, Node.Info))
+                    return;
+            }
+            catch
+            {
                 return;
+            }
 
             Node.Fs = Temp.GetFilesystem(0);
             Node.Kernel = Temp.GetKernel(0);
@@ -223,6 +242,9 @@ namespace NyaFs.ImageFormat
                 // Re-run the pipeline on elements whose type is not declared in the container.
                 foreach (var Contained in Image.GetImages(Data))
                 {
+                    if (Contained.Primary && (Blob.PrimaryFsName == null))
+                        Blob.PrimaryFsName = Contained.Name;
+
                     if (((Contained.Kind == ImageKind.Unknown) || Contained.External) && (Contained.Content != null))
                     {
                         Blob.Elements.Add(new LoadedElement(ImageKind.Unknown, Contained.Format, Contained.Compression, Container, Image.Name + "/" + Contained.Name));

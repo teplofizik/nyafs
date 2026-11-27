@@ -35,6 +35,8 @@ namespace NyaFs.Keys
         public KeyUsage Usage = KeyUsage.Sign;
         public string Algorithm = "";
         public string Fingerprint = "";
+        public string Hash = "SHA256";
+        public string Padding = "";
         public byte[] Certificate = null;
         public byte[] PublicKey = null;
         public byte[] ProtectedPrivate = null;
@@ -136,6 +138,8 @@ namespace NyaFs.Keys
                     "usage=" + Record.Usage,
                     "algorithm=" + (Record.Algorithm ?? ""),
                     "fingerprint=" + (Record.Fingerprint ?? ""),
+                    "hash=" + (Record.Hash ?? ""),
+                    "padding=" + (Record.Padding ?? ""),
                     "certificate=" + ToBase64(Record.Certificate),
                     "public=" + ToBase64(Record.PublicKey),
                     "private=" + ToBase64(Record.ProtectedPrivate),
@@ -231,6 +235,8 @@ namespace NyaFs.Keys
                 Usage = Usage,
                 Algorithm = Fields.TryGetValue("algorithm", out var A) ? A : "",
                 Fingerprint = Fields.TryGetValue("fingerprint", out var F) ? F : "",
+                Hash = Fields.TryGetValue("hash", out var H) && !String.IsNullOrWhiteSpace(H) ? H : "SHA256",
+                Padding = Fields.TryGetValue("padding", out var Pd) ? Pd : "",
                 Certificate = FromBase64(Fields.TryGetValue("certificate", out var C) ? C : ""),
                 PublicKey = FromBase64(Fields.TryGetValue("public", out var P) ? P : ""),
                 ProtectedPrivate = FromBase64(Fields.TryGetValue("private", out var Pr) ? Pr : ""),

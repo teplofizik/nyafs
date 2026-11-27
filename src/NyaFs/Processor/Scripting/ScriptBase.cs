@@ -38,6 +38,7 @@ namespace NyaFs.Processor.Scripting
             Add(new Commands.Echo());
 
             Add(new Commands.Load());
+            Add(new Commands.Archive());
             Add(new Commands.LoadP());
             Add(new Commands.LoadSub());
             Add(new Commands.Use());

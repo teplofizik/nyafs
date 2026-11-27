@@ -77,6 +77,13 @@ namespace NyaFs.ImageFormat
         /// </summary>
         public ImageBuildPlan BuildPlan { get; set; }
 
+        /// <summary>
+        /// Name of the primary filesystem element loaded into the blob (the default
+        /// element for editing without `use`). Set by the container plugin's
+        /// <see cref="ContainedImage.Primary"/> flag.
+        /// </summary>
+        public string PrimaryFsName { get; set; }
+
         private readonly Dictionary<string, string> PluginOptions = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
         public void SetContainerOption(string Format, string Name, string Value) =>

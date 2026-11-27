@@ -4,6 +4,15 @@ using System.Text;
 
 namespace NyaFs.Filesystem.Universal
 {
+    /// <summary>
+    /// Optional reader capability: reports whether every data chunk could actually be
+    /// decoded. A reader that skips unsupported compression/corrupt data returns false.
+    /// </summary>
+    public interface IReadCompleteness
+    {
+        bool IsComplete { get; }
+    }
+
     public interface IFilesystemReader
     {
         /// <summary>

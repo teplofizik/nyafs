@@ -38,6 +38,10 @@ namespace NyaFs.Processor
             Plugins.KeyStore = KeyStore;
             LoadInternalPlugins();
 
+            // Publish the session registry only once the built-in plugins are registered:
+            // an empty ambient registry would make legacy static detection fail.
+            ImageFormat.Plugins.PluginHost.SetCurrent(Plugins);
+
             var Loaded = new HashSet<string>();
             foreach (string Dir in PluginsDirs)
             {
@@ -92,9 +96,87 @@ namespace NyaFs.Processor
             ActiveNode = null;
         }
 
+        /// <summary>
+        /// Does the plan node carry the given kind? Used to pick a sensible default
+        /// element per kind (first filesystem/kernel/devtree) when no node is selected.
+        /// </summary>
+        private static bool HasElement(ImageFormat.ImageBuildNode Node, ImageFormat.ImageKind Kind)
+        {
+            if (Node == null)
+                return false;
+
+            switch (Kind)
+            {
+                case ImageFormat.ImageKind.Filesystem: return Node.Fs != null;
+                case ImageFormat.ImageKind.Kernel: return Node.Kernel != null;
+                case ImageFormat.ImageKind.Devtree: return Node.Dtb != null;
+                default: return false;
+            }
+        }
+
+        private static ImageFormat.ImageBuildNode FindFirstElement(ImageFormat.ImageBuildNode Node, ImageFormat.ImageKind Kind)
+        {
+            if (Node == null)
+                return null;
+
+            if ((Node.Kind == Kind) && HasElement(Node, Kind))
+                return Node;
+
+            foreach (var Child in Node.Children)
+            {
+                var Res = FindFirstElement(Child, Kind);
+                if (Res != null)
+                    return Res;
+            }
+
+            return null;
+        }
+
+        private object GetBlobElement(ImageFormat.ImageKind Kind)
+        {
+            switch (Kind)
+            {
+                case ImageFormat.ImageKind.Filesystem: return Blob.GetFilesystem(0);
+                case ImageFormat.ImageKind.Kernel: return Blob.GetKernel(0);
+                case ImageFormat.ImageKind.Devtree: return Blob.GetDevTree(0);
+                default: return null;
+            }
+        }
+
+        private static object GetNodeElement(ImageFormat.ImageBuildNode Node, ImageFormat.ImageKind Kind)
+        {
+            switch (Kind)
+            {
+                case ImageFormat.ImageKind.Filesystem: return Node.Fs;
+                case ImageFormat.ImageKind.Kernel: return Node.Kernel;
+                case ImageFormat.ImageKind.Devtree: return Node.Dtb;
+                default: return null;
+            }
+        }
+
+        private static ImageFormat.ImageBuildNode FindElementNode(ImageFormat.ImageBuildNode Node, ImageFormat.ImageKind Kind, object Element)
+        {
+            if ((Node == null) || (Element == null))
+                return null;
+
+            if ((Node.Kind == Kind) && ReferenceEquals(GetNodeElement(Node, Kind), Element))
+                return Node;
+
+            foreach (var Child in Node.Children)
+            {
+                var Res = FindElementNode(Child, Kind, Element);
+                if (Res != null)
+                    return Res;
+            }
+
+            return null;
+        }
+
         public LinuxKernel GetKernel(bool CreateIfNotExists = false)
         {
-            var Res = (ActiveNode?.Kernel) ?? Blob.GetKernel(0);
+            var Res = ActiveNode?.Kernel ?? Blob.GetKernel(0);
+            if (Res == null)
+                Res = FindFirstElement(Blob.BuildPlan?.Root, ImageFormat.ImageKind.Kernel)?.Kernel;
 
             if ((Res == null) && CreateIfNotExists)
             {
@@ -109,7 +191,9 @@ namespace NyaFs.Processor
 
         public LinuxFilesystem GetFs(bool CreateIfNotExists = false)
         {
-            var Res = (ActiveNode?.Fs) ?? Blob.GetFilesystem(0);
+            var Res = ActiveNode?.Fs ?? Blob.GetFilesystem(0);
+            if (Res == null)
+                Res = FindFirstElement(Blob.BuildPlan?.Root, ImageFormat.ImageKind.Filesystem)?.Fs;
 
             if ((Res == null) && CreateIfNotExists)
             {
@@ -124,7 +208,9 @@ namespace NyaFs.Processor
 
         public DeviceTree GetDevTree(bool CreateIfNotExists = false)
         {
-            var Res = (ActiveNode?.Dtb) ?? Blob.GetDevTree(0);
+            var Res = ActiveNode?.Dtb ?? Blob.GetDevTree(0);
+            if (Res == null)
+                Res = FindFirstElement(Blob.BuildPlan?.Root, ImageFormat.ImageKind.Devtree)?.Dtb;
 
             if((Res == null) && CreateIfNotExists)
             {
@@ -139,8 +225,19 @@ namespace NyaFs.Processor
 
         public ImageFormat.BaseImageBlob GetBlob() => Blob;
 
+        private Keys.IKeyStore KeyStoreValue = new Keys.FileKeyStore();
+
         /// <summary>User/profile key store shared by security-aware plugins.</summary>
-        public Keys.IKeyStore KeyStore = new Keys.FileKeyStore();
+        public Keys.IKeyStore KeyStore
+        {
+            get => KeyStoreValue;
+            set
+            {
+                KeyStoreValue = value ?? new Keys.FileKeyStore();
+                if (Plugins != null)
+                    Plugins.KeyStore = KeyStoreValue;
+            }
+        }
 
         /// <summary>Currently selected plan node for use/import and editing.</summary>
         public ImageFormat.ImageBuildNode ActiveNode { get; set; }
@@ -158,9 +255,11 @@ namespace NyaFs.Processor
                         continue;
 
                     var Res = Step.Exec(this);
-                    if ((Res.Status != ScriptStepStatus.Error) && IsMutating(Step.Name))
+                    var MutatesFilesystem = IsFilesystemCommand(Step.Name) || Step.MutatesFilesystem;
+
+                    if ((Res.Status != ScriptStepStatus.Error) && (MutatesFilesystem || IsMutating(Step.Name)))
                     {
-                        if (IsFilesystemCommand(Step.Name))
+                        if (MutatesFilesystem)
                             MarkDirty(ImageFormat.ImageKind.Filesystem);
                         else
                             MarkDirty();
@@ -182,11 +281,17 @@ namespace NyaFs.Processor
             if (Blob.BuildPlan == null)
                 return;
 
-            // When an element of the plan is selected, only its branch is dirty;
-            // otherwise keep the legacy behaviour (mark every element of the kind).
-            if ((ActiveNode != null) && Blob.BuildPlan.MarkDirty(ActiveNode.Path))
+            // A selected element of this kind wins. Otherwise mark the plan node that
+            // currently backs the blob element (the primary/default), so editing without
+            // an explicit `use` updates exactly that branch.
+            if ((ActiveNode != null) && HasElement(ActiveNode, Kind) && Blob.BuildPlan.MarkDirty(ActiveNode.Path))
                 return;
 
+            var Primary = FindElementNode(Blob.BuildPlan.Root, Kind, GetBlobElement(Kind));
+            if ((Primary != null) && Blob.BuildPlan.MarkDirty(Primary.Path))
+                return;
+
+            // No element of this kind is bound to the blob: keep the legacy behaviour.
             Blob.BuildPlan.MarkDirty(Kind);
         }
 
@@ -292,6 +397,7 @@ namespace NyaFs.Processor
             PluginList.AddRange(ImageFormat.Plugins.BuiltinPlugins.Kernels);
             PluginList.AddRange(ImageFormat.Plugins.BuiltinPlugins.Dtbs);
             PluginList.AddRange(ImageFormat.Plugins.BuiltinPlugins.Compressors);
+            PluginList.AddRange(ImageFormat.Plugins.BuiltinPlugins.Archives);
 
             ProcessPluginList(PluginList.ToArray());
         }

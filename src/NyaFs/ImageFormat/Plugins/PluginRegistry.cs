@@ -1,5 +1,6 @@
 using NyaFs.ImageFormat;
 using NyaFs.ImageFormat.Plugins.Base;
+using NyaFs.Archives;
 using NyaFs.ImageFormat.Types;
 using NyaFs.Keys;
 using System;
@@ -25,6 +26,7 @@ namespace NyaFs.ImageFormat.Plugins
         private readonly List<DevtreePlugin> Dtbs = new List<DevtreePlugin>();
         private readonly List<ServicePlugin> Services = new List<ServicePlugin>();
         private readonly List<RemoteFilesystemPlugin> Remotes = new List<RemoteFilesystemPlugin>();
+        private readonly List<ArchivePlugin> Archives = new List<ArchivePlugin>();
 
         public CompositeImagePlugin[] GetImages() => Images.ToArray();
         public KernelPlugin[] GetKernels() => Kernels.ToArray();
@@ -33,6 +35,7 @@ namespace NyaFs.ImageFormat.Plugins
         public CompressorPlugin[] GetCompressors() => Compressors.ToArray();
         public RemoteFilesystemPlugin[] GetRemotes() => Remotes.ToArray();
         public ServicePlugin[] GetServices() => Services.ToArray();
+        public ArchivePlugin[] GetArchives() => Archives.ToArray();
 
         public CompressionType DetectCompression(ImageData Data)
         {
@@ -184,6 +187,51 @@ namespace NyaFs.ImageFormat.Plugins
             return null;
         }
 
+        public ArchivePlugin DetectArchive(ImageData Data)
+        {
+            foreach (var Archive in Archives)
+            {
+                try
+                {
+                    if (Archive.DetectArchive(Data))
+                        return Archive;
+                }
+                catch
+                {
+                    // A malformed archive must not break detection.
+                }
+            }
+
+            return null;
+        }
+
+        public ArchivePlugin ResolveArchive(string NameOrFormat)
+        {
+            if (String.IsNullOrEmpty(NameOrFormat))
+                return null;
+
+            return Archives.Find(S => String.Equals(S.Format, NameOrFormat, StringComparison.OrdinalIgnoreCase))
+                ?? Archives.Find(S => String.Equals(S.Name, NameOrFormat, StringComparison.OrdinalIgnoreCase))
+                ?? Archives.Find(S => S.Aliases.Any(A => String.Equals(A, NameOrFormat, StringComparison.OrdinalIgnoreCase)));
+        }
+
+        public ArchivePlugin ResolveArchiveByExtension(string SourceName)
+        {
+            if (String.IsNullOrEmpty(SourceName))
+                return null;
+
+            foreach (var Archive in Archives)
+            {
+                foreach (var Extension in Archive.Extensions)
+                {
+                    if (SourceName.EndsWith(Extension, StringComparison.OrdinalIgnoreCase))
+                        return Archive;
+                }
+            }
+
+            return null;
+        }
+
         public RemoteFilesystemPlugin GetRemote(string Protocol)
         {
             if (string.IsNullOrEmpty(Protocol))
@@ -235,6 +283,9 @@ namespace NyaFs.ImageFormat.Plugins
             var Remote = Plugin as RemoteFilesystemPlugin;
             if (Remote != null) { Insert(Remotes, Remote); return true; }
 
+            var Archive = Plugin as ArchivePlugin;
+            if (Archive != null) { Insert(Archives, Archive); return true; }
+
             var Image = Plugin as CompositeImagePlugin;
             if (Image != null) { Insert(Images, Image); return true; }
 
@@ -262,3 +313,4 @@ namespace NyaFs.ImageFormat.Plugins
         }
     }
 }
+

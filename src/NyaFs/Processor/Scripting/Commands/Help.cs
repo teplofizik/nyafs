@@ -82,6 +82,19 @@ namespace NyaFs.Processor.Scripting.Commands
                         return new ScriptStepResult(ScriptStepStatus.Ok, null);
                     }
 
+                    var ArchivePlugin = Processor.Plugins.ResolveArchive(Topic);
+                    if (ArchivePlugin != null)
+                    {
+                        Log.Write(0, $"{ArchivePlugin.Format} ({ArchivePlugin.Name}) [archive]:");
+                        if (ArchivePlugin.Aliases.Length > 0)
+                            Log.Write(0, "  aliases: " + String.Join(", ", ArchivePlugin.Aliases));
+                        if (ArchivePlugin.Extensions.Length > 0)
+                            Log.Write(0, "  extensions: " + String.Join(", ", ArchivePlugin.Extensions));
+                        if (!String.IsNullOrEmpty(ArchivePlugin.Description))
+                            Log.Write(0, "  " + ArchivePlugin.Description);
+                        return new ScriptStepResult(ScriptStepStatus.Ok, null);
+                    }
+
                     return new ScriptStepResult(ScriptStepStatus.Error, $"Unknown command or image plugin: {Topic}");
                 }
 
@@ -130,7 +143,18 @@ namespace NyaFs.Processor.Scripting.Commands
                 }
 
                 Log.Write(0, "");
-                Log.Write(0, "Use: help <command>, help <filesystem-format>, help <kernel-format>, help <devtree-format> or help <container-format>");
+                Log.Write(0, "Archive formats:");
+                foreach (var Plugin in Processor.Plugins.GetArchives().OrderBy(P => P.Format))
+                {
+                    var Meta = new List<string>();
+                    if (Plugin.Aliases.Length > 0) Meta.Add("aliases: " + String.Join(", ", Plugin.Aliases));
+                    if (Plugin.Extensions.Length > 0) Meta.Add("ext: " + String.Join(", ", Plugin.Extensions));
+                    var Suffix = (Meta.Count > 0) ? " [" + String.Join("; ", Meta) + "]" : "";
+                    Log.Write(0, $"  {Plugin.Format} ({Plugin.Name}){Suffix}");
+                }
+
+                Log.Write(0, "");
+                Log.Write(0, "Use: help <command>, help <filesystem-format>, help <kernel-format>, help <devtree-format>, help <container-format> or help <archive-format>");
                 return new ScriptStepResult(ScriptStepStatus.Ok, null);
             }
 

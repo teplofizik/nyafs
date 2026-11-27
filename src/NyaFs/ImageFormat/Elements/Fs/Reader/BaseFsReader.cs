@@ -52,6 +52,7 @@ namespace NyaFs.ImageFormat.Elements.Fs.Reader
             Dst.FilesystemType = FsType;
             Dst.FsSize = FsSize;
             Dst.UbiFsRaw = SourceRaw;
+            Dst.ReadComplete = !(FsReader is Filesystem.Universal.IReadCompleteness Completeness) || Completeness.IsComplete;
 
             if (FsReader is Filesystem.CramFs.ICramFsEndian Endian)
             {

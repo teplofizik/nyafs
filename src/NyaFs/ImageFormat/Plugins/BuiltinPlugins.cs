@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Text;
+using NyaFs.Archives;
 using NyaFs.ImageFormat.Plugins.CompressorPlugins;
 using NyaFs.ImageFormat.Plugins.ImagePlugins.FilesystemPlugins;
 using NyaFs.ImageFormat.Plugins.ImagePlugins.KernelPlugins;
@@ -73,6 +74,12 @@ namespace NyaFs.ImageFormat.Plugins
             new LzoCompressorPlugin(),
             new XzCompressorPlugin(),
             new ZStdCompressorPlugin()
+        };
+
+        public static readonly ArchivePlugin[] Archives = new ArchivePlugin[]
+        {
+            new ZipArchivePlugin(),
+            new TarArchivePlugin()
         };
     }
 }

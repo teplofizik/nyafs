@@ -26,6 +26,12 @@ namespace NyaFs.Processor.Scripting
             throw new NotImplementedException("There is need to implement script step getter");
         }
 
+        /// <summary>
+        /// Command changes the loaded filesystem. Used to mark build-plan nodes dirty,
+        /// so plugin commands do not have to be known by the core.
+        /// </summary>
+        public virtual bool MutatesFilesystem => false;
+
         public virtual int[] MaskedArgs => new int[] { };
 
         public ScriptArgs GetArgs(string[] Args)

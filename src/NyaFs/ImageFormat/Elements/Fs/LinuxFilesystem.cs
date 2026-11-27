@@ -128,6 +128,12 @@ namespace NyaFs.ImageFormat.Elements.Fs
         public long FsSize = 0;
 
         /// <summary>
+        /// False when the reader had to skip data it could not decode (for example an
+        /// unknown JFFS2 compression id). Writers should not silently rebuild such an image.
+        /// </summary>
+        public bool ReadComplete = true;
+
+        /// <summary>
         /// Image information, arch or supported os
         /// </summary>
         public Types.ImageInfo Info = new Types.ImageInfo();

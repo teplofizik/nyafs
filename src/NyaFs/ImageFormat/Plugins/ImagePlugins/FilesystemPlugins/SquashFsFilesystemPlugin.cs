@@ -26,7 +26,7 @@ namespace NyaFs.ImageFormat.Plugins.ImagePlugins.FilesystemPlugins
         /// </summary>
         /// <returns></returns>
         public override Elements.Fs.Reader.Reader GetFilesystemReader(byte[] Data) =>
-            new Elements.Fs.Reader.BaseFsReader(Types.FsType.SquashFs, new Filesystem.SquashFs.SquashFsReader(Data));
+            new Elements.Fs.Reader.SquashFsReader(Data);
 
         /// <summary>
         /// Get writer

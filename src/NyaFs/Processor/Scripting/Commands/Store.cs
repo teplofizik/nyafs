@@ -9,7 +9,7 @@ namespace NyaFs.Processor.Scripting.Commands
         public Store() : base("store")
         {
             AddConfig(new Configs.ImageScriptArgsConfig(0, "kernel",
-                new string[] { "raw", "gz", "gzip", "lzma", "lz4", "bz2", "bzip2", "legacy", "image" }));
+                new string[] { "raw", "gz", "gzip", "lzma", "lz4", "bz2", "bzip2", "legacy", "image", "config", "config.gz", "initramfs" }));
 
             AddConfig(new Configs.ImageScriptArgsConfig(1, "ramfs",
                 new string[] { "cpio", "tar", "gz", "gzip", "lzma", "lz4", "bz2", "bzip2", "xz", "zstd", "legacy", "ext2", "squashfs", "cramfs", "romfs",
@@ -331,6 +331,32 @@ namespace NyaFs.Processor.Scripting.Commands
                     return new ScriptStepResult(ScriptStepStatus.Error, $"Kernel is not loaded!");
 
                 ImageFormat.Helper.LogHelper.KernelInfo(Kernel);
+
+                if ((Format == "config") || (Format == "config.gz"))
+                {
+                    var Details = Kernel.Details;
+                    if ((Details == null) || !Details.HasConfig)
+                        return new ScriptStepResult(ScriptStepStatus.Error,
+                            "Kernel has no embedded config (CONFIG_IKCONFIG is disabled).");
+
+                    if (Format == "config")
+                        System.IO.File.WriteAllText(Path, Details.Config, new System.Text.UTF8Encoding(false));
+                    else
+                        System.IO.File.WriteAllBytes(Path, Details.ConfigGz);
+
+                    return new ScriptStepResult(ScriptStepStatus.Ok, $"Kernel config is stored to file {Path} as {Format}.");
+                }
+
+                if (Format == "initramfs")
+                {
+                    var Details = Kernel.Details;
+                    if ((Details == null) || !Details.HasInitramfs)
+                        return new ScriptStepResult(ScriptStepStatus.Error, "Kernel has no embedded initramfs.");
+
+                    System.IO.File.WriteAllBytes(Path, Details.Initramfs);
+                    return new ScriptStepResult(ScriptStepStatus.Ok,
+                        $"Kernel initramfs is stored to file {Path} as cpio.");
+                }
 
                 if (Format == "cimg")
                 {

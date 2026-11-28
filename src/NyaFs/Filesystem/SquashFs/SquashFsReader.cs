@@ -82,31 +82,23 @@ namespace NyaFs.Filesystem.SquashFs
 
         private void ReadFragmentTable()
         {
-            var FragmentBlocksCount = (Superblock.FragmentEntryCount + 511) / 512;
+            var Remaining = (int)Superblock.FragmentEntryCount;
+            var FragmentBlocksCount = (Remaining + 511) / 512;
             var Entries = new List<Types.SqFragmentBlockEntry>();
-            //int id = 0;
 
+            // The pointer table holds one u64 per 512-entry metadata block; each
+            // metadata block carries up to 512 fragment entries (8192 bytes).
             for (int i = 0; i < FragmentBlocksCount; i++)
             {
                 var Offset = Convert.ToInt64(Superblock.FragmentTableStart) + 0x08 * i;
                 var Address = (long)ReadUInt64(Offset);
-                var B = ReadMetadata(Address, 0, Superblock.FragmentEntryCount * 0x10);
+                var Count = Math.Min(Remaining, 512);
+                var B = ReadMetadata(Address, 0, Count * 0x10);
 
-                for (int e = 0; e < Superblock.FragmentEntryCount; e++)
-                {
-                    var Entry = new Types.SqFragmentBlockEntry(B, e * 0x10);
+                for (int e = 0; e < Count; e++)
+                    Entries.Add(new Types.SqFragmentBlockEntry(B, e * 0x10));
 
-                    Entries.Add(Entry);
-
-                    var FragData = ReadArray(Convert.ToInt64(Entry.Start), Entry.Size);
-                    var UncompressedData = Entry.IsCompressed ? Comp.Decompress(FragData) : FragData;
-
-                    //var FN = $"fragments/fragment_{FragData.Length:x06}_readed.bin";
-                    //if(!System.IO.File.Exists(FN))
-                    //    System.IO.File.WriteAllBytes(FN, FragData);
-
-                    if (DebugReader) Debug.WriteLine($"ReadFragmentTable data sz {Entry.Size:x06}");
-                }
+                Remaining -= Count;
             }
 
             FragmentEntries = Entries.ToArray();

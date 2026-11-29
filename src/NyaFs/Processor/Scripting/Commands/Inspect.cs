@@ -63,6 +63,17 @@ namespace NyaFs.Processor.Scripting.Commands
 
                 Log.Write(0, $"{Pad}{Label}  [{Info}] {Node.Size} bytes");
 
+                if (!String.IsNullOrEmpty(Node.Description))
+                    Log.Write(0, $"{Pad}  {Node.Description}");
+
+                if (Node.Options.Count > 0)
+                {
+                    var Options = new List<string>();
+                    foreach (var Option in Node.Options)
+                        Options.Add($"{Option.Key}={Option.Value}");
+                    Log.Write(0, $"{Pad}  {String.Join(", ", Options)}");
+                }
+
                 foreach (var Child in Node.Children)
                     Dump(Child, Indent + 1);
             }

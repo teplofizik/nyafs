@@ -38,11 +38,11 @@ namespace NyaFs.Filesystem.SquashFs.Types.Nodes
 
             int BlockListOffset = IsExtended ? 0x38 : 0x20;
             for(int i = 0; i < BlocksSizes.Length; i++)
-                WriteUInt32(BlockListOffset + i * 4, BlocksSizes[i]);
+                W32(BlockListOffset + i * 4, BlocksSizes[i]);
         }
 
 
-        public BasicFile(byte[] Data, uint BlockSize, bool IsExtended = false) : base(Data, IsExtended ? 0x38 : 0x20)
+        public BasicFile(byte[] Data, uint BlockSize, bool IsExtended = false, bool BigEndian = false) : base(Data, IsExtended ? 0x38 : 0x20, BigEndian)
         {
             this.BlockSize = BlockSize;
             this.IsExtended = IsExtended;
@@ -59,8 +59,8 @@ namespace NyaFs.Filesystem.SquashFs.Types.Nodes
         /// </summary>
         internal override uint XAttrIndex
         {
-            get { return IsExtended ? ReadUInt32(0x34) : InvalidXAttr; }
-            set { if (IsExtended) WriteUInt32(0x34, value); }
+            get { return IsExtended ? U32(0x34) : InvalidXAttr; }
+            set { if (IsExtended) W32(0x34, value); }
         }
 
         /// <summary>
@@ -69,8 +69,8 @@ namespace NyaFs.Filesystem.SquashFs.Types.Nodes
         /// </summary>
         public uint HardLinkCount
         {
-            get { return IsExtended ? ReadUInt32(0x28) : 1; }
-            set { if (IsExtended) WriteUInt32(0x28, value); }
+            get { return IsExtended ? U32(0x28) : 1; }
+            set { if (IsExtended) W32(0x28, value); }
         }
 
         /// <summary>
@@ -79,8 +79,8 @@ namespace NyaFs.Filesystem.SquashFs.Types.Nodes
         /// </summary>
         public ulong Sparse
         {
-            get { return IsExtended ? ReadUInt64(0x20) : 0; }
-            set { if (IsExtended) WriteUInt64(0x20, value); }
+            get { return IsExtended ? U64(0x20) : 0; }
+            set { if (IsExtended) W64(0x20, value); }
         }
 
         /// <summary>
@@ -89,13 +89,13 @@ namespace NyaFs.Filesystem.SquashFs.Types.Nodes
         /// </summary>
         public long BlocksStart
         {
-            get { return IsExtended ? Convert.ToInt64(ReadUInt64(0x10)) : ReadUInt32(0x10); }
+            get { return IsExtended ? Convert.ToInt64(U64(0x10)) : U32(0x10); }
             set
             {
                 if (IsExtended)
-                    WriteUInt64(0x10, Convert.ToUInt64(value));
+                    W64(0x10, Convert.ToUInt64(value));
                 else
-                    WriteUInt32(0x10, Convert.ToUInt32(value));
+                    W32(0x10, Convert.ToUInt32(value));
             }
         }
 
@@ -106,8 +106,8 @@ namespace NyaFs.Filesystem.SquashFs.Types.Nodes
         /// </summary>
         public uint FragmentBlockIndex
         {
-            get { return IsExtended ? ReadUInt32(0x2C) : ReadUInt32(0x14); }
-            set { if (IsExtended) WriteUInt32(0x2C, value); else WriteUInt32(0x14, value); }
+            get { return IsExtended ? U32(0x2C) : U32(0x14); }
+            set { if (IsExtended) W32(0x2C, value); else W32(0x14, value); }
         }
 
         /// <summary>
@@ -119,8 +119,8 @@ namespace NyaFs.Filesystem.SquashFs.Types.Nodes
         /// </summary>
         public uint FragmentBlockOffset
         {
-            get { return IsExtended ? ReadUInt32(0x30) : ReadUInt32(0x18); }
-            set { if (IsExtended) WriteUInt32(0x30, value); else WriteUInt32(0x18, value); }
+            get { return IsExtended ? U32(0x30) : U32(0x18); }
+            set { if (IsExtended) W32(0x30, value); else W32(0x18, value); }
         }
 
         /// <summary>
@@ -129,8 +129,8 @@ namespace NyaFs.Filesystem.SquashFs.Types.Nodes
         /// </summary>
         public ulong FileSize
         {
-            get { return IsExtended ? ReadUInt64(0x18) : ReadUInt32(0x1C); }
-            set { if (IsExtended) WriteUInt64(0x18, value); else WriteUInt32(0x1C, Convert.ToUInt32(value)); }
+            get { return IsExtended ? U64(0x18) : U32(0x1C); }
+            set { if (IsExtended) W64(0x18, value); else W32(0x1C, Convert.ToUInt32(value)); }
         }
 
         /// <summary>
@@ -150,6 +150,6 @@ namespace NyaFs.Filesystem.SquashFs.Types.Nodes
         /// See datablocks & fragments for information about how to interpret this size.
         /// u32 block_sizes[BlockCount]
         /// </summary>
-        public uint[] BlockSizes => ReadUInt32Array(IsExtended ? 0x38 : 0x20, BlockCount);
+        public uint[] BlockSizes => U32Array(IsExtended ? 0x38 : 0x20, BlockCount);
     }
 }

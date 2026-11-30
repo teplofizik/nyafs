@@ -5,7 +5,7 @@ using NyaIO.Data;
 
 namespace NyaFs.Filesystem.SquashFs.Types
 {
-    class SqDirectoryEntry : ArrayWrapper
+    class SqDirectoryEntry : SqStruct
     {
         private uint InodeBase;
         private long Block;
@@ -26,7 +26,11 @@ namespace NyaFs.Filesystem.SquashFs.Types
             WriteString(0x08, Filename, Filename.Length);
         }
 
-        public SqDirectoryEntry(uint InodeBase, long Block, byte[] Data, long Offset) : base(Data, Offset, 0x08 + 1 + Data.ReadUInt16(Offset + 6))
+        private static int ReadU16(byte[] Data, long Offset, bool BigEndian) =>
+            Convert.ToInt32(BigEndian ? Data.ReadUInt16BE(Offset) : Data.ReadUInt16(Offset));
+
+        public SqDirectoryEntry(uint InodeBase, long Block, byte[] Data, long Offset, bool BigEndian = false)
+            : base(Data, Offset, 0x08 + 1 + ReadU16(Data, Offset + 6, BigEndian), BigEndian)
         {
             this.InodeBase = InodeBase;
             this.Block = Block;
@@ -38,8 +42,8 @@ namespace NyaFs.Filesystem.SquashFs.Types
         /// </summary>
         internal uint Offset
         {
-            get { return ReadUInt16(0x00); }
-            set { WriteUInt16(0x00, value); }
+            get { return U16(0x00); }
+            set { W16(0x00, value); }
         }
 
         /// <summary>
@@ -48,8 +52,8 @@ namespace NyaFs.Filesystem.SquashFs.Types
         /// </summary>
         internal uint InodeOffset
         {
-            get { return ReadUInt16(0x02); }
-            set { WriteUInt16(0x02, value); }
+            get { return U16(0x02); }
+            set { W16(0x02, value); }
         }
 
         /// <summary>
@@ -58,8 +62,8 @@ namespace NyaFs.Filesystem.SquashFs.Types
         /// </summary>
         internal SqInodeType Type
         {
-            get { return (SqInodeType)ReadUInt16(0x04); }
-            set { WriteUInt16(0x04, Convert.ToUInt32(value)); }
+            get { return (SqInodeType)U16(0x04); }
+            set { W16(0x04, Convert.ToUInt32(value)); }
         }
 
         /// <summary>
@@ -96,8 +100,8 @@ namespace NyaFs.Filesystem.SquashFs.Types
         /// </summary>
         internal uint NameSize
         {
-            get { return ReadUInt16(0x06); }
-            set { WriteUInt16(0x06, value); }
+            get { return U16(0x06); }
+            set { W16(0x06, value); }
         }
 
         /// <summary>

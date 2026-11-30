@@ -5,7 +5,7 @@ using NyaIO.Data;
 
 namespace NyaFs.Filesystem.SquashFs.Types
 {
-    class SqInode : RawPacket
+    class SqInode : SqStruct
     {
         public SqInode(long Size) : base(Size)
         {
@@ -13,12 +13,12 @@ namespace NyaFs.Filesystem.SquashFs.Types
         }
 
 
-        public SqInode(byte[] Data, long Size) : base(Data)
+        public SqInode(byte[] Data, long Size, bool BigEndian = false) : base(Data, 0, Data.Length, BigEndian)
         {
 
         }
 
-        public SqInode(byte[] Data) : this(Data, 0x10)
+        public SqInode(byte[] Data, bool BigEndian = false) : this(Data, 0x10, BigEndian)
         {
 
         }
@@ -48,8 +48,8 @@ namespace NyaFs.Filesystem.SquashFs.Types
         /// </summary>
         internal SqInodeType InodeType
         {
-            get { return (SqInodeType)ReadUInt16(0x00); }
-            set { WriteUInt16(0x00, Convert.ToUInt32(value)); }
+            get { return (SqInodeType)U16(0x00); }
+            set { W16(0x00, Convert.ToUInt32(value)); }
         }
 
         /// <summary>
@@ -58,8 +58,8 @@ namespace NyaFs.Filesystem.SquashFs.Types
         /// </summary>
         internal uint Permissions
         {
-            get { return ReadUInt16(0x02); }
-            set { WriteUInt16(0x02, value); }
+            get { return U16(0x02); }
+            set { W16(0x02, value); }
         }
 
         /// <summary>
@@ -68,8 +68,8 @@ namespace NyaFs.Filesystem.SquashFs.Types
         /// </summary>
         internal uint UidIndex
         {
-            get { return ReadUInt16(0x04); }
-            set { WriteUInt16(0x04, value); }
+            get { return U16(0x04); }
+            set { W16(0x04, value); }
         }
 
         /// <summary>
@@ -78,8 +78,8 @@ namespace NyaFs.Filesystem.SquashFs.Types
         /// </summary>
         internal uint GidIndex
         {
-            get { return ReadUInt16(0x06); }
-            set { WriteUInt16(0x06, value); }
+            get { return U16(0x06); }
+            set { W16(0x06, value); }
         }
 
         /// <summary>
@@ -88,8 +88,8 @@ namespace NyaFs.Filesystem.SquashFs.Types
         /// </summary>
         internal uint ModifiedTime
         {
-            get { return ReadUInt32(0x8); }
-            set { WriteUInt32(0x8, value); }
+            get { return U32(0x8); }
+            set { W32(0x8, value); }
         }
 
         /// <summary>
@@ -102,8 +102,8 @@ namespace NyaFs.Filesystem.SquashFs.Types
         /// </summary>
         internal uint INodeNumber
         {
-            get { return ReadUInt32(0x0C); }
-            set { WriteUInt32(0x0C, value); }
+            get { return U32(0x0C); }
+            set { W32(0x0C, value); }
         }
     }
 }

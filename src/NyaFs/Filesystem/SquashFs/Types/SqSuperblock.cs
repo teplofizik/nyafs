@@ -6,7 +6,7 @@ using NyaIO.Data;
 namespace NyaFs.Filesystem.SquashFs.Types
 {
     // https://dr-emann.github.io/squashfs/
-    internal class SqSuperblock : ArrayWrapper
+    internal class SqSuperblock : SqStruct
     {
         public SqSuperblock() : base(new byte[0x60], 0, 0x60)
         {
@@ -21,7 +21,7 @@ namespace NyaFs.Filesystem.SquashFs.Types
             VersionMinor = 0x00;
         }
 
-        public SqSuperblock(byte[] Data, long Offset) : base(Data, Offset, 0x60)
+        public SqSuperblock(byte[] Data, long Offset, bool BigEndian = false) : base(Data, Offset, 0x60, BigEndian)
         {
 
         }
@@ -32,14 +32,14 @@ namespace NyaFs.Filesystem.SquashFs.Types
         /// </summary>
         public uint Magic
         {
-            get { return ReadUInt32(0x00); }
-            set { WriteUInt32(0x00, value); }
+            get { return U32(0x00); }
+            set { W32(0x00, value); }
         }
 
         /// <summary>
         /// Is magic field correct
         /// </summary>
-        public bool IsMagicCorrect => (Magic == 0x73717368u);
+        public bool IsMagicCorrect => (Magic == 0x73717368u) || (Magic == 0x71736873u);
 
         /// <summary>
         /// The number of inodes stored in the inode table
@@ -47,8 +47,8 @@ namespace NyaFs.Filesystem.SquashFs.Types
         /// </summary>
         public uint INodeCount
         {
-            get { return ReadUInt32(0x04); }
-            set { WriteUInt32(0x04, value); }
+            get { return U32(0x04); }
+            set { W32(0x04, value); }
         }
 
         /// <summary>
@@ -58,8 +58,8 @@ namespace NyaFs.Filesystem.SquashFs.Types
         /// </summary>
         public uint ModificationTime
         {
-            get { return ReadUInt32(0x08); }
-            set { WriteUInt32(0x08, value); }
+            get { return U32(0x08); }
+            set { W32(0x08, value); }
         }
 
         /// <summary>
@@ -68,8 +68,8 @@ namespace NyaFs.Filesystem.SquashFs.Types
         /// </summary>
         public uint BlockSize
         {
-            get { return ReadUInt32(0x0C); }
-            set { WriteUInt32(0x0C, value); }
+            get { return U32(0x0C); }
+            set { W32(0x0C, value); }
         }
 
         /// <summary>
@@ -78,8 +78,8 @@ namespace NyaFs.Filesystem.SquashFs.Types
         /// </summary>
         public uint FragmentEntryCount
         {
-            get { return ReadUInt32(0x10); }
-            set { WriteUInt32(0x10, value); }
+            get { return U32(0x10); }
+            set { W32(0x10, value); }
         }
 
         /// <summary>
@@ -88,8 +88,8 @@ namespace NyaFs.Filesystem.SquashFs.Types
         /// </summary>
         public SqCompressionType CompressionId
         {
-            get { return (SqCompressionType)ReadUInt16(0x14); }
-            set { WriteUInt16(0x14, Convert.ToUInt32(value)); }
+            get { return (SqCompressionType)U16(0x14); }
+            set { W16(0x14, Convert.ToUInt32(value)); }
         }
 
         /// <summary>
@@ -98,8 +98,8 @@ namespace NyaFs.Filesystem.SquashFs.Types
         /// </summary>
         public uint BlockLog
         {
-            get { return ReadUInt16(0x16); }
-            set { WriteUInt16(0x16, value); }
+            get { return U16(0x16); }
+            set { W16(0x16, value); }
         }
 
         /// <summary>
@@ -108,8 +108,8 @@ namespace NyaFs.Filesystem.SquashFs.Types
         /// </summary>
         public SqSuperblockFlags Flags
         {
-            get { return (SqSuperblockFlags)ReadUInt16(0x18); }
-            set { WriteUInt16(0x18, Convert.ToUInt32(value)); }
+            get { return (SqSuperblockFlags)U16(0x18); }
+            set { W16(0x18, Convert.ToUInt32(value)); }
         }
 
         /// <summary>
@@ -118,8 +118,8 @@ namespace NyaFs.Filesystem.SquashFs.Types
         /// </summary>
         public uint IdCount
         {
-            get { return ReadUInt16(0x1A); }
-            set { WriteUInt16(0x1A, value); }
+            get { return U16(0x1A); }
+            set { W16(0x1A, value); }
         }
 
         /// <summary>
@@ -128,8 +128,8 @@ namespace NyaFs.Filesystem.SquashFs.Types
         /// </summary>
         public uint VersionMajor
         {
-            get { return ReadUInt16(0x1C); }
-            set { WriteUInt16(0x1C, value); }
+            get { return U16(0x1C); }
+            set { W16(0x1C, value); }
         }
 
         /// <summary>
@@ -138,8 +138,8 @@ namespace NyaFs.Filesystem.SquashFs.Types
         /// </summary>
         public uint VersionMinor
         {
-            get { return ReadUInt16(0x1E); }
-            set { WriteUInt16(0x1E, value); }
+            get { return U16(0x1E); }
+            set { W16(0x1E, value); }
         }
 
         /// <summary>
@@ -148,8 +148,8 @@ namespace NyaFs.Filesystem.SquashFs.Types
         /// </summary>
         public SqMetadataRef RootINodeRef
         {
-            get { return new SqMetadataRef((long)ReadUInt64(0x20)); }
-            set { WriteUInt64(0x20, (ulong)value.Value); }
+            get { return new SqMetadataRef((long)U64(0x20)); }
+            set { W64(0x20, (ulong)value.Value); }
         }
 
         /// <summary>
@@ -158,8 +158,8 @@ namespace NyaFs.Filesystem.SquashFs.Types
         /// </summary>
         public ulong BytesUsed
         {
-            get { return ReadUInt64(0x28); }
-            set { WriteUInt64(0x28, value); }
+            get { return U64(0x28); }
+            set { W64(0x28, value); }
         }
 
         /// <summary>
@@ -168,8 +168,8 @@ namespace NyaFs.Filesystem.SquashFs.Types
         /// </summary>
         public ulong IdTableStart
         {
-            get { return ReadUInt64(0x30); }
-            set { WriteUInt64(0x30, value); }
+            get { return U64(0x30); }
+            set { W64(0x30, value); }
         }
 
         /// <summary>
@@ -178,8 +178,8 @@ namespace NyaFs.Filesystem.SquashFs.Types
         /// </summary>
         public ulong XAttrIdTableStart
         {
-            get { return ReadUInt64(0x38); }
-            set { WriteUInt64(0x38, value); }
+            get { return U64(0x38); }
+            set { W64(0x38, value); }
         }
 
         /// <summary>
@@ -188,8 +188,8 @@ namespace NyaFs.Filesystem.SquashFs.Types
         /// </summary>
         public ulong INodeTableStart
         {
-            get { return ReadUInt64(0x40); }
-            set { WriteUInt64(0x40, value); }
+            get { return U64(0x40); }
+            set { W64(0x40, value); }
         }
 
         /// <summary>
@@ -198,8 +198,8 @@ namespace NyaFs.Filesystem.SquashFs.Types
         /// </summary>
         public ulong DirectoryTableStart
         {
-            get { return ReadUInt64(0x48); }
-            set { WriteUInt64(0x48, value); }
+            get { return U64(0x48); }
+            set { W64(0x48, value); }
         }
 
         /// <summary>
@@ -208,8 +208,8 @@ namespace NyaFs.Filesystem.SquashFs.Types
         /// </summary>
         public ulong FragmentTableStart
         {
-            get { return ReadUInt64(0x50); }
-            set { WriteUInt64(0x50, value); }
+            get { return U64(0x50); }
+            set { W64(0x50, value); }
         }
 
         /// <summary>
@@ -218,8 +218,8 @@ namespace NyaFs.Filesystem.SquashFs.Types
         /// </summary>
         public ulong ExportTableStart
         {
-            get { return ReadUInt64(0x58); }
-            set { WriteUInt64(0x58, value); }
+            get { return U64(0x58); }
+            set { W64(0x58, value); }
         }
 
         /// <summary>

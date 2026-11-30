@@ -8,14 +8,14 @@ namespace NyaFs.Filesystem.SquashFs.Types
     /// <summary>
     /// Entry of the xattr id lookup table.
     /// </summary>
-    class SqXattrId : ArrayWrapper
+    class SqXattrId : SqStruct
     {
         public SqXattrId() : base(new byte[0x10], 0, 0x10)
         {
             Fill(0);
         }
 
-        public SqXattrId(byte[] Data, long Offset) : base(Data, Offset, 0x10)
+        public SqXattrId(byte[] Data, long Offset, bool BigEndian = false) : base(Data, Offset, 0x10, BigEndian)
         {
 
         }
@@ -26,8 +26,8 @@ namespace NyaFs.Filesystem.SquashFs.Types
         /// </summary>
         public ulong XAttr
         {
-            get { return ReadUInt64(0x00); }
-            set { WriteUInt64(0x00, value); }
+            get { return U64(0x00); }
+            set { W64(0x00, value); }
         }
 
         /// <summary>
@@ -36,8 +36,8 @@ namespace NyaFs.Filesystem.SquashFs.Types
         /// </summary>
         public uint Count
         {
-            get { return ReadUInt32(0x08); }
-            set { WriteUInt32(0x08, value); }
+            get { return U32(0x08); }
+            set { W32(0x08, value); }
         }
 
         /// <summary>
@@ -46,8 +46,8 @@ namespace NyaFs.Filesystem.SquashFs.Types
         /// </summary>
         public uint Size
         {
-            get { return ReadUInt32(0x0C); }
-            set { WriteUInt32(0x0C, value); }
+            get { return U32(0x0C); }
+            set { W32(0x0C, value); }
         }
 
         public long XAttrBlock => Convert.ToInt64(XAttr >> 16);

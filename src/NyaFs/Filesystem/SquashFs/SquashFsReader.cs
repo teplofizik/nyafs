@@ -7,10 +7,13 @@ using NyaIO.Data;
 
 namespace NyaFs.Filesystem.SquashFs
 {
-    public class SquashFsReader : RawPacket, Universal.IFilesystemReader, Universal.IRootFsInfo, Universal.IRootXattrs
+    public class SquashFsReader : RawPacket, Universal.IFilesystemReader, Universal.IRootFsInfo, Universal.IRootXattrs, ISquashFsInfo
     {
         private Compression.BaseCompressor Comp;
         private Dictionary<long, byte[]> MetadataTable = new Dictionary<long, byte[]>();
+
+        private readonly bool BigEndian;
+        private readonly Types.SqSuperblock Superblock;
 
         Types.SqFragmentBlockEntry[] FragmentEntries = null;
         uint[] IdTable = null;
@@ -28,8 +31,34 @@ namespace NyaFs.Filesystem.SquashFs
 
         public SquashFsReader(byte[] Data) : base(Data)
         {
+            BigEndian = DetectBigEndian(Data);
+            Superblock = new Types.SqSuperblock(Data, 0, BigEndian);
             Init();
         }
+
+        /// <summary>
+        /// SquashFS writes multi-byte values in the byte order of the creating host.
+        /// </summary>
+        internal static bool DetectBigEndian(byte[] Data)
+        {
+            if ((Data == null) || (Data.Length < 4))
+                return false;
+
+            var Magic = Data.ReadUInt32(0);
+            return (Magic == 0x68737173u) || (Magic == 0x73687371u);
+        }
+
+        private ushort RU16(long Offset) => BigEndian ? ReadUInt16BE(Offset) : ReadUInt16(Offset);
+
+        private uint RU32(long Offset) => BigEndian ? ReadUInt32BE(Offset) : ReadUInt32(Offset);
+
+        private ulong RU64(long Offset) => BigEndian ? ReadUInt64BE(Offset) : ReadUInt64(Offset);
+
+        private ushort U16At(byte[] Data, long Offset) => BigEndian ? Data.ReadUInt16BE(Offset) : Data.ReadUInt16(Offset);
+
+        private uint U32At(byte[] Data, long Offset) => BigEndian ? Data.ReadUInt32BE(Offset) : Data.ReadUInt32(Offset);
+
+        private ulong U64At(byte[] Data, long Offset) => BigEndian ? Data.ReadUInt64BE(Offset) : Data.ReadUInt64(Offset);
 
         public SquashFsReader(string Filename) : this(System.IO.File.ReadAllBytes(Filename))
         {
@@ -65,10 +94,10 @@ namespace NyaFs.Filesystem.SquashFs
             {
                 var Offset = Convert.ToInt64(Superblock.IdTableStart) + 0x08 * i;
                 var Count = Math.Min(Remaining, 2048);
-                var B = ReadMetadata((long)ReadUInt64(Offset), 0, Count * 4);
+                var B = ReadMetadata((long)RU64(Offset), 0, Count * 4);
 
                 for (int e = 0; e < Count; e++)
-                    Entries.Add(B.ReadUInt32(e * 0x04));
+                    Entries.Add(U32At(B, e * 0x04));
 
                 Remaining -= Count;
             }
@@ -91,12 +120,12 @@ namespace NyaFs.Filesystem.SquashFs
             for (int i = 0; i < FragmentBlocksCount; i++)
             {
                 var Offset = Convert.ToInt64(Superblock.FragmentTableStart) + 0x08 * i;
-                var Address = (long)ReadUInt64(Offset);
+                var Address = (long)RU64(Offset);
                 var Count = Math.Min(Remaining, 512);
                 var B = ReadMetadata(Address, 0, Count * 0x10);
 
                 for (int e = 0; e < Count; e++)
-                    Entries.Add(new Types.SqFragmentBlockEntry(B, e * 0x10));
+                    Entries.Add(new Types.SqFragmentBlockEntry(B, e * 0x10, BigEndian));
 
                 Remaining -= Count;
             }
@@ -107,15 +136,15 @@ namespace NyaFs.Filesystem.SquashFs
         private void ReadXAttrIdTable()
         {
             var TableStart = Convert.ToInt64(Superblock.XAttrIdTableStart);
-            XAttrTableStart = ReadUInt64(TableStart);
-            XAttrIds = ReadUInt32(TableStart + 0x08);
+            XAttrTableStart = RU64(TableStart);
+            XAttrIds = RU32(TableStart + 0x08);
             // u32 unused at 0x0C
 
             // Each metadata block holds 8192 / 16 = 512 xattr ids.
             var BlocksCount = (Convert.ToInt64(XAttrIds) * 0x10 + 0x1FFF) / 0x2000;
             var Blocks = new long[BlocksCount];
             for (int i = 0; i < BlocksCount; i++)
-                Blocks[i] = Convert.ToInt64(ReadUInt64(TableStart + 0x10 + i * 0x08));
+                Blocks[i] = Convert.ToInt64(RU64(TableStart + 0x10 + i * 0x08));
 
             XAttrIdBlocks = Blocks;
 
@@ -135,7 +164,7 @@ namespace NyaFs.Filesystem.SquashFs
                 return null;
 
             var Data = ReadMetadata(XAttrIdBlocks[BlockIndex], Offset, 0x10);
-            return new Types.SqXattrId(Data, 0);
+            return new Types.SqXattrId(Data, 0, BigEndian);
         }
 
         private Dictionary<string, byte[]> ReadXAttrs(uint Index)
@@ -156,25 +185,25 @@ namespace NyaFs.Filesystem.SquashFs
             for (uint i = 0; i < Id.Count; i++)
             {
                 var Header = Cursor.Read(0x04);
-                int Type = Header.ReadUInt16(0);
-                int NameSize = Header.ReadUInt16(2);
+                int Type = U16At(Header, 0);
+                int NameSize = U16At(Header, 2);
                 var Name = Cursor.Read(NameSize);
 
                 var ValueHeader = Cursor.Read(0x04);
-                uint ValueSize = ValueHeader.ReadUInt32(0);
+                uint ValueSize = U32At(ValueHeader, 0);
                 byte[] Value;
 
                 if ((Type & 0x100) != 0)
                 {
                     // Out-of-line value: the entry contains a metadata reference to a value record.
                     var RefData = Cursor.Read(0x08);
-                    ulong Ref = RefData.ReadUInt64(0);
+                    ulong Ref = U64At(RefData, 0);
                     var ValueCursor = new MetadataCursor(this,
                         Convert.ToInt64(XAttrTableStart) + Convert.ToInt64(Ref >> 16),
                         Convert.ToInt32(Ref & 0xFFFF));
 
                     var OolHeader = ValueCursor.Read(0x04);
-                    uint OolSize = OolHeader.ReadUInt32(0);
+                    uint OolSize = U32At(OolHeader, 0);
                     Value = ValueCursor.Read(Convert.ToInt32(OolSize));
                 }
                 else
@@ -239,7 +268,7 @@ namespace NyaFs.Filesystem.SquashFs
                     else
                     {
                         Remaining -= Available;
-                        Address += 2 + (Reader.ReadUInt16(Address) & 0x7FFF);
+                        Address += 2 + (Reader.RU16(Address) & 0x7FFF);
                         Offset = 0;
                     }
                 }
@@ -312,16 +341,16 @@ namespace NyaFs.Filesystem.SquashFs
         private Types.SqInode GetNode(Types.SqMetadataRef Ref)
         {
             var Metadata = ReadINodeMetadata(Ref, 0x10);
-            var UnknownNode = new Types.SqInode(Metadata);
+            var UnknownNode = new Types.SqInode(Metadata, BigEndian);
 
             switch (UnknownNode.InodeType)
             {
                 case Types.SqInodeType.BasicDirectory:
                     {
                         Metadata = ReadINodeMetadata(Ref, 0x20);
-                        var N = new Types.Nodes.BasicDirectory(Metadata);
+                        var N = new Types.Nodes.BasicDirectory(Metadata, false, BigEndian);
                         Metadata = ReadINodeMetadata(Ref, N.INodeSize);
-                        return new Types.Nodes.BasicDirectory(Metadata);
+                        return new Types.Nodes.BasicDirectory(Metadata, false, BigEndian);
                     }
                 case Types.SqInodeType.BasicSymlink:
                 case Types.SqInodeType.ExtendedSymlink:
@@ -329,9 +358,9 @@ namespace NyaFs.Filesystem.SquashFs
                         bool IsExtended = UnknownNode.InodeType == Types.SqInodeType.ExtendedSymlink;
 
                         Metadata = ReadINodeMetadata(Ref, 0x18);
-                        var N = new Types.Nodes.BasicSymLink(Metadata, IsExtended);
+                        var N = new Types.Nodes.BasicSymLink(Metadata, IsExtended, BigEndian);
                         Metadata = ReadINodeMetadata(Ref, N.INodeSize);
-                        return new Types.Nodes.BasicSymLink(Metadata, IsExtended);
+                        return new Types.Nodes.BasicSymLink(Metadata, IsExtended, BigEndian);
                     }
 
                 case Types.SqInodeType.BasicFile:
@@ -342,9 +371,9 @@ namespace NyaFs.Filesystem.SquashFs
                         // Extended headers are larger; reading them for basic files is harmless
                         // because the basic fields all live inside the first 0x20 bytes.
                         Metadata = ReadINodeMetadata(Ref, IsExtended ? 0x38 : 0x20);
-                        var N = new Types.Nodes.BasicFile(Metadata, Superblock.BlockSize, IsExtended);
+                        var N = new Types.Nodes.BasicFile(Metadata, Superblock.BlockSize, IsExtended, BigEndian);
                         Metadata = ReadINodeMetadata(Ref, N.INodeSize);
-                        return new Types.Nodes.BasicFile(Metadata, Superblock.BlockSize, IsExtended);
+                        return new Types.Nodes.BasicFile(Metadata, Superblock.BlockSize, IsExtended, BigEndian);
                     }
 
                 case Types.SqInodeType.BasicBlockDevice:
@@ -356,7 +385,7 @@ namespace NyaFs.Filesystem.SquashFs
                                           (UnknownNode.InodeType == Types.SqInodeType.ExtendedCharDevice);
 
                         Metadata = ReadINodeMetadata(Ref, IsExtended ? 0x1C : 0x18);
-                        return new Types.Nodes.BasicDevice(Metadata, IsExtended);
+                        return new Types.Nodes.BasicDevice(Metadata, IsExtended, BigEndian);
                     }
 
                 case Types.SqInodeType.BasicFifo:
@@ -368,7 +397,7 @@ namespace NyaFs.Filesystem.SquashFs
                                           (UnknownNode.InodeType == Types.SqInodeType.ExtendedSocket);
 
                         Metadata = ReadINodeMetadata(Ref, IsExtended ? 0x18 : 0x14);
-                        return new Types.Nodes.BasicIPC(Metadata, IsExtended);
+                        return new Types.Nodes.BasicIPC(Metadata, IsExtended, BigEndian);
                     }
 
                 case Types.SqInodeType.ExtendedDirectory:
@@ -376,7 +405,7 @@ namespace NyaFs.Filesystem.SquashFs
                         Metadata = ReadINodeMetadata(Ref, 0x28);
                         //var N = new Types.Nodes.ExtendedDirectory(Metadata);
                         //Metadata = ReadINodeMetadata(Ref, N.INodeSize);
-                        return new Types.Nodes.ExtendedDirectory(Metadata);
+                        return new Types.Nodes.ExtendedDirectory(Metadata, BigEndian);
                     }
                 default: return UnknownNode;
             }
@@ -411,7 +440,7 @@ namespace NyaFs.Filesystem.SquashFs
             if (MetadataTable.TryGetValue(Address, out var Cached))
                 return Cached;
 
-            uint Header = ReadUInt16(Address);
+            uint Header = RU16(Address);
             long DataSize = Header & 0x7FFFu;
             bool IsCompressed = (Header & 0x8000) == 0;
             byte[] Raw = ReadArray(Address + 2, DataSize);
@@ -428,9 +457,20 @@ namespace NyaFs.Filesystem.SquashFs
 
             while (true)
             {
-                uint Header = ReadUInt16(Address);
+                uint Header = RU16(Address);
                 long DataSize = Header & 0x7FFFu;
                 var Uncompressed = GetMetadataBlock(Address);
+
+                // A reference may point past the end of its metadata block when the
+                // structure continues in the next one.
+                while (Offset >= Uncompressed.Length)
+                {
+                    Offset -= Uncompressed.Length;
+                    Address += DataSize + 2;
+                    Header = RU16(Address);
+                    DataSize = Header & 0x7FFFu;
+                    Uncompressed = GetMetadataBlock(Address);
+                }
 
                 if ((Uncompressed.Length - Offset) < Size)
                 {
@@ -466,13 +506,13 @@ namespace NyaFs.Filesystem.SquashFs
 
             while (Offset < Convert.ToInt64(Dir.FileSize) - 3)
             {
-                var DirHeader = new Types.SqDirectoryHeader(Raw, Offset);
+                var DirHeader = new Types.SqDirectoryHeader(Raw, Offset, BigEndian);
                 Offset += DirHeader.getLength();
 
                 for (int i = 0; i < DirHeader.Count + 1; i++)
                 {
                     //if (DebugReader) Debug.WriteLine($"INode element: {Superblock.DirectoryTableStart + Dir.DirBlockStart + Dir.BlockOffset:X08}");
-                    var E = new Types.SqDirectoryEntry(DirHeader.INodeNumber, DirHeader.Start, Raw, Offset);
+                    var E = new Types.SqDirectoryEntry(DirHeader.INodeNumber, DirHeader.Start, Raw, Offset, BigEndian);
                     DirEntries.Add(E);
 
                     Offset += E.getLength();
@@ -502,13 +542,13 @@ namespace NyaFs.Filesystem.SquashFs
             var DirEntries = new List<Types.SqDirectoryEntry>();
             while (Offset < Convert.ToInt64(Dir.FileSize) - 6)
             {
-                var DirHeader = new Types.SqDirectoryHeader(Raw, Offset);
+                var DirHeader = new Types.SqDirectoryHeader(Raw, Offset, BigEndian);
                 //if (DebugReader) Debug.WriteLine($"INode header read from DIR {INode}: start {DirHeader.Start:X08} node: {DirHeader.INodeNumber:X08} count:{DirHeader.Count:X08} at address {Offset:X08}");
                 Offset += DirHeader.getLength();
 
                 for (int i = 0; i < DirHeader.Count + 1; i++)
                 {
-                    var E = new Types.SqDirectoryEntry(DirHeader.INodeNumber, DirHeader.Start, Raw, Offset);
+                    var E = new Types.SqDirectoryEntry(DirHeader.INodeNumber, DirHeader.Start, Raw, Offset, BigEndian);
                     //if (DebugReader) Debug.WriteLine($"INode element read from DIR {INode}: {E.Name} {Superblock.DirectoryTableStart + Dir.DirBlockStart:X08},{E.Reference.Block:X08},{E.Reference.Offset:X08}: offset {Offset:X08} ");
                     
                     DirEntries.Add(E);
@@ -792,6 +832,5 @@ namespace NyaFs.Filesystem.SquashFs
                 return null;
         }
 
-        private Types.SqSuperblock Superblock => new Types.SqSuperblock(Raw, 0);
     }
 }

@@ -40,7 +40,7 @@ namespace NyaFs.Filesystem.SquashFs.Types.Nodes
                 XAttrIndex = XAttrId;
         }
 
-        public BasicDevice(byte[] Data, bool IsExtended = false) : base(Data, IsExtended ? 0x1C : 0x18)
+        public BasicDevice(byte[] Data, bool IsExtended = false, bool BigEndian = false) : base(Data, IsExtended ? 0x1C : 0x18, BigEndian)
         {
             this.IsExtended = IsExtended;
         }
@@ -56,8 +56,8 @@ namespace NyaFs.Filesystem.SquashFs.Types.Nodes
         /// </summary>
         internal override uint XAttrIndex
         {
-            get { return IsExtended ? ReadUInt32(0x18) : InvalidXAttr; }
-            set { if (IsExtended) WriteUInt32(0x18, value); }
+            get { return IsExtended ? U32(0x18) : InvalidXAttr; }
+            set { if (IsExtended) W32(0x18, value); }
         }
 
         /// <summary>
@@ -66,8 +66,8 @@ namespace NyaFs.Filesystem.SquashFs.Types.Nodes
         /// </summary>
         public uint HardLinkCount
         {
-            get { return ReadUInt32(0x10); }
-            set { WriteUInt32(0x10, value); }
+            get { return U32(0x10); }
+            set { W32(0x10, value); }
         }
 
         /// <summary>
@@ -76,8 +76,8 @@ namespace NyaFs.Filesystem.SquashFs.Types.Nodes
         /// </summary>
         public uint Device
         {
-            get { return ReadUInt32(0x14); }
-            set { WriteUInt32(0x14, value); }
+            get { return U32(0x14); }
+            set { W32(0x14, value); }
         }
 
         /// <summary>

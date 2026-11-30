@@ -6,7 +6,7 @@ using NyaIO.Data;
 
 namespace NyaFs.Filesystem.SquashFs.Types
 {
-    class SqFragmentBlockEntry : ArrayWrapper
+    class SqFragmentBlockEntry : SqStruct
     {
         public string Path = "";
 
@@ -18,7 +18,7 @@ namespace NyaFs.Filesystem.SquashFs.Types
             this.IsCompressed = Compressed;
         }
 
-        public SqFragmentBlockEntry(byte[] Data, long Offset) : base(Data, Offset, 0x10)
+        public SqFragmentBlockEntry(byte[] Data, long Offset, bool BigEndian = false) : base(Data, Offset, 0x10, BigEndian)
         {
 
         }
@@ -29,8 +29,8 @@ namespace NyaFs.Filesystem.SquashFs.Types
         /// </summary>
         public ulong Start
         {
-            get { return ReadUInt64(0); }
-            set { WriteUInt64(0, value); }
+            get { return U64(0); }
+            set { W64(0, value); }
         }
 
         /// <summary>
@@ -39,18 +39,18 @@ namespace NyaFs.Filesystem.SquashFs.Types
         /// </summary>
         public uint Size
         {
-            get { return ReadUInt32(0x08) & 0xffffff; }
-            set { WriteUInt32(0x08, (ReadUInt32(0x08) & 0x01000000) | (value & 0xffffff)); }
+            get { return U32(0x08) & 0xffffff; }
+            set { W32(0x08, (U32(0x08) & 0x01000000) | (value & 0xffffff)); }
         }
 
         public bool IsCompressed
         {
-            get { return (ReadUInt32(0x08) & 0x01000000) == 0; }
+            get { return (U32(0x08) & 0x01000000) == 0; }
             set { 
                 if(value)
-                    WriteUInt32(0x08, ReadUInt32(0x08) & ~0x01000000u);
+                    W32(0x08, U32(0x08) & ~0x01000000u);
                 else
-                    WriteUInt32(0x08, ReadUInt32(0x08) | 0x01000000);
+                    W32(0x08, U32(0x08) | 0x01000000);
             }
         }
     }

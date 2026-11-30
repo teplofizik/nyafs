@@ -5,7 +5,7 @@ using NyaIO.Data;
 
 namespace NyaFs.Filesystem.SquashFs.Types
 {
-    class SqDirectoryHeader : ArrayWrapper
+    class SqDirectoryHeader : SqStruct
     {
         public SqDirectoryHeader(uint Count, uint Start, uint INode) : base(new byte[0x0c], 0, 0x0C)
         {
@@ -14,7 +14,7 @@ namespace NyaFs.Filesystem.SquashFs.Types
             this.INodeNumber = INode;
         }
 
-        public SqDirectoryHeader(byte[] Data, long Offset) : base(Data, Offset, 0x0C)
+        public SqDirectoryHeader(byte[] Data, long Offset, bool BigEndian = false) : base(Data, Offset, 0x0C, BigEndian)
         {
 
         }
@@ -25,8 +25,8 @@ namespace NyaFs.Filesystem.SquashFs.Types
         /// </summary>
         internal uint Count
         {
-            get { return ReadUInt32(0x00); }
-            set { WriteUInt32(0x00, value); }
+            get { return U32(0x00); }
+            set { W32(0x00, value); }
         }
 
         /// <summary>
@@ -35,8 +35,8 @@ namespace NyaFs.Filesystem.SquashFs.Types
         /// </summary>
         internal uint Start
         {
-            get { return ReadUInt32(0x04); }
-            set { WriteUInt32(0x04, value); }
+            get { return U32(0x04); }
+            set { W32(0x04, value); }
         }
 
         /// <summary>
@@ -48,8 +48,8 @@ namespace NyaFs.Filesystem.SquashFs.Types
         /// </summary>
         internal uint INodeNumber
         {
-            get { return ReadUInt32(0x08); }
-            set { WriteUInt32(0x08, value); }
+            get { return U32(0x08); }
+            set { W32(0x08, value); }
         }
 
     }

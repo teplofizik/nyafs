@@ -31,7 +31,11 @@ namespace NyaFs.Filesystem.SquashFs.Types.Nodes
                 XAttrIndex = XAttrId;
         }
 
-        public BasicSymLink(byte[] Data, bool IsExtended = false) : base(Data, 0x18 + Data.ReadUInt32(0x14) + (IsExtended ? 4 : 0))
+        private static int ReadTargetSize(byte[] Data, bool BigEndian) =>
+            Convert.ToInt32(BigEndian ? Data.ReadUInt32BE(0x14) : Data.ReadUInt32(0x14));
+
+        public BasicSymLink(byte[] Data, bool IsExtended = false, bool BigEndian = false)
+            : base(Data, 0x18 + ReadTargetSize(Data, BigEndian) + (IsExtended ? 4 : 0), BigEndian)
         {
             this.IsExtended = IsExtended;
         }
@@ -47,8 +51,8 @@ namespace NyaFs.Filesystem.SquashFs.Types.Nodes
         /// </summary>
         internal override uint XAttrIndex
         {
-            get { return IsExtended ? ReadUInt32(0x18 + TargetSize) : InvalidXAttr; }
-            set { if (IsExtended) WriteUInt32(0x18 + TargetSize, value); }
+            get { return IsExtended ? U32(0x18 + TargetSize) : InvalidXAttr; }
+            set { if (IsExtended) W32(0x18 + TargetSize, value); }
         }
 
         /// <summary>
@@ -57,8 +61,8 @@ namespace NyaFs.Filesystem.SquashFs.Types.Nodes
         /// </summary>
         public uint HardLinkCount
         {
-            get { return ReadUInt32(0x10); }
-            set { WriteUInt32(0x10, value); }
+            get { return U32(0x10); }
+            set { W32(0x10, value); }
         }
 
 
@@ -68,8 +72,8 @@ namespace NyaFs.Filesystem.SquashFs.Types.Nodes
         /// </summary>
         public uint TargetSize
         {
-            get { return ReadUInt32(0x14); }
-            set { WriteUInt32(0x14, value); }
+            get { return U32(0x14); }
+            set { W32(0x14, value); }
         }
 
         /// <summary>

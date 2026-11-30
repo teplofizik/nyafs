@@ -62,6 +62,8 @@ namespace NyaFs.ImageFormat.Elements.Fs.Writer
                 case Types.FsType.Cpio: return new CpioFsWriter();
                 case Types.FsType.Ext2: return new Ext2FsWriter(DetectFixDiskSize(Fs, 0x800000));
                 case Types.FsType.SquashFs:
+                    if (Fs.SquashFsVersion == 2)
+                        return new BaseFsWriter(new SquashFs2Builder(Fs.SquashFsCompression, Fs.SquashFsBlockSize, Fs.SquashFsBigEndian));
                     if (Fs.SquashFsVersion == 3)
                         return new BaseFsWriter(new SquashFs3Builder(Fs.SquashFsCompression, Fs.SquashFsBlockSize, Fs.SquashFsBigEndian));
                     return new SquashFsWriter(Fs.SquashFsCompression, Fs.SquashFsBlockSize, Fs.SquashFsBigEndian);

@@ -59,6 +59,10 @@ namespace NyaFs.ImageFormat.Plugins.ImagePlugins.FilesystemPlugins
         /// <returns></returns>
         public override Elements.Fs.Writer.Writer GetFilesystemWriter(Elements.Fs.LinuxFilesystem Fs)
         {
+            if (Fs.SquashFsVersion == 2)
+                return new Elements.Fs.Writer.BaseFsWriter(
+                    new Filesystem.SquashFs.SquashFs2Builder(Fs.SquashFsCompression, Fs.SquashFsBlockSize, Fs.SquashFsBigEndian));
+
             if (Fs.SquashFsVersion == 3)
                 return new Elements.Fs.Writer.BaseFsWriter(
                     new Filesystem.SquashFs.SquashFs3Builder(Fs.SquashFsCompression, Fs.SquashFsBlockSize, Fs.SquashFsBigEndian));

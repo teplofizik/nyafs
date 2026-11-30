@@ -21,6 +21,7 @@ namespace NyaFs.Filesystem.SquashFs
 
         private readonly bool BigEndian;
         private readonly bool Lzma;
+        private readonly bool Version2;
         private readonly uint BlockSize;
         private readonly uint BlockLog;
         private readonly uint Now;
@@ -85,12 +86,18 @@ namespace NyaFs.Filesystem.SquashFs
         }
 
         public SquashFs3Builder(Types.SqCompressionType Compression, uint BlockSize, bool BigEndian)
+            : this(Compression, BlockSize, BigEndian, false)
+        {
+        }
+
+        public SquashFs3Builder(Types.SqCompressionType Compression, uint BlockSize, bool BigEndian, bool Version2)
         {
             this.BigEndian = BigEndian;
-            Lzma = (Compression == Types.SqCompressionType.Lzma);
+            this.Version2 = Version2;
+            Lzma = !Version2 && (Compression == Types.SqCompressionType.Lzma);
             Compressor = Lzma ? new Compression.Lzma() : (Compression.BaseCompressor)new Compression.Gzip();
 
-            var Max = Lzma ? 1048576u : 32768u;
+            var Max = Version2 ? 1048576u : (Lzma ? 1048576u : 32768u);
             var Size = Math.Min(BlockSize == 0 ? 0x20000u : BlockSize, Max);
             if (Size < 4096)
                 Size = 4096;
@@ -453,6 +460,9 @@ namespace NyaFs.Filesystem.SquashFs
 
         private byte[] BuildInode(Node N)
         {
+            if (Version2)
+                return BuildInodeV2(N);
+
             if (IsDir(N))
                 return BuildDirInode(N, 0, 0, 0);
 
@@ -517,6 +527,83 @@ namespace NyaFs.Filesystem.SquashFs
             WriteBits(Data, 24, 8, GidIndex(N.Group));
             WriteU32(Data, 4, Now);
             WriteU32(Data, 8, N.Number);
+        }
+
+        private void WriteBaseV2(byte[] Data, Node N, uint Type)
+        {
+            WriteBits(Data, 0, 4, Type);
+            WriteBits(Data, 4, 12, N.Mode & 0xFFF);
+            WriteBits(Data, 16, 8, UidIndex(N.User));
+            WriteBits(Data, 24, 8, GidIndex(N.Group));
+        }
+
+        private byte[] BuildInodeV2(Node N)
+        {
+            if (IsDir(N))
+                return BuildDirInodeV2(N, 0, 0, 0);
+
+            switch (N.Type)
+            {
+                case Types.SqInodeType.BasicFile:
+                    {
+                        var Size = 24 + N.BlockSizes.Length * 4;
+                        var Res = new byte[Size];
+                        WriteBaseV2(Res, N, 2);
+
+                        WriteU32(Res, 4, Now);
+                        WriteU32(Res, 8, Convert.ToUInt32(N.DataStart));
+                        WriteU32(Res, 12, N.FragmentIndex);
+                        WriteU32(Res, 16, N.FragmentOffset);
+                        WriteU32(Res, 20, Convert.ToUInt32(N.Content?.Length ?? 0));
+
+                        for (int i = 0; i < N.BlockSizes.Length; i++)
+                            WriteU32(Res, 24 + i * 4, N.BlockSizes[i]);
+
+                        return Res;
+                    }
+
+                case Types.SqInodeType.BasicSymlink:
+                    {
+                        var Target = Encoding.UTF8.GetBytes(N.Target ?? "");
+                        var Res = new byte[6 + Target.Length];
+                        WriteBaseV2(Res, N, 3);
+                        WriteU16(Res, 4, Convert.ToUInt32(Target.Length));
+                        Array.Copy(Target, 0, Res, 6, Target.Length);
+                        return Res;
+                    }
+
+                case Types.SqInodeType.BasicBlockDevice:
+                case Types.SqInodeType.BasicCharDevice:
+                    {
+                        var Res = new byte[6];
+                        WriteBaseV2(Res, N, N.Type == Types.SqInodeType.BasicBlockDevice ? 4u : 5u);
+                        WriteU16(Res, 4, (N.Major << 8) | (N.Minor & 0xFF));
+                        return Res;
+                    }
+
+                case Types.SqInodeType.BasicFifo:
+                case Types.SqInodeType.BasicSocket:
+                    {
+                        var Res = new byte[4];
+                        WriteBaseV2(Res, N, N.Type == Types.SqInodeType.BasicFifo ? 6u : 7u);
+                        return Res;
+                    }
+            }
+
+            throw new ArgumentException($"SquashFs2: unsupported inode type {N.Type}");
+        }
+
+        private byte[] BuildDirInodeV2(Node N, uint DirStartBlock, uint DirOffset, uint DirSize)
+        {
+            var Res = new byte[18];
+            WriteBaseV2(Res, N, 8);
+
+            WriteBits(Res, 32, 27, DirSize);
+            WriteBits(Res, 59, 13, DirOffset);
+            WriteU32(Res, 9, Now);
+            WriteBits(Res, 104, 24, DirStartBlock);
+            WriteBits(Res, 128, 16, 0); // no directory index entries
+            return Res;
         }
 
         private byte[] BuildDirInode(Node N, uint DirStartBlock, uint DirOffset, uint DirSize)
@@ -585,10 +672,15 @@ namespace NyaFs.Filesystem.SquashFs
         }
 
         private uint GetDirStart(Node N, ulong[] Starts) =>
-            (N.DirBlockIndex < Starts.Length) ? Convert.ToUInt32(Starts[N.DirBlockIndex] & 0xFFFFFFFF) : 0;
+            (N.DirBlockIndex < Starts.Length)
+                ? Convert.ToUInt32((Version2 ? (Starts[N.DirBlockIndex] & 0xFFFFFF) : Starts[N.DirBlockIndex]) & 0xFFFFFFFF)
+                : 0;
 
         private byte[] BuildDirEntries(Node Dir)
         {
+            if (Version2)
+                return BuildDirEntriesV2(Dir);
+
             var Items = new List<DirItem>();
             foreach (var Child in Dir.Children.OrderBy(C => C.Name, StringComparer.Ordinal))
             {
@@ -647,6 +739,61 @@ namespace NyaFs.Filesystem.SquashFs
             return Res.ToArray();
         }
 
+        private byte[] BuildDirEntriesV2(Node Dir)
+        {
+            var Items = new List<DirItem>();
+            foreach (var Child in Dir.Children.OrderBy(C => C.Name, StringComparer.Ordinal))
+            {
+                Items.Add(new DirItem
+                {
+                    Name = Child.Name,
+                    Block = Convert.ToUInt32(Child.InodeBlockStart & 0xFFFFFF),
+                    Offset = Child.InodeOffset,
+                    Type = TypeValue(Child),
+                    Inode = Child.Number
+                });
+            }
+
+            var Res = new List<byte>();
+            int Pos = 0;
+
+            while (Pos < Items.Count)
+            {
+                var StartBlock = Items[Pos].Block;
+                int End = Pos;
+
+                while ((End < Items.Count) &&
+                       (End - Pos < 256) &&
+                       (Items[End].Block == StartBlock))
+                {
+                    End++;
+                }
+
+                var Header = new byte[4];
+                WriteBits(Header, 0, 8, Convert.ToUInt32(End - Pos - 1));
+                WriteBits(Header, 8, 24, StartBlock);
+                Res.AddRange(Header);
+
+                for (int i = Pos; i < End; i++)
+                {
+                    var Name = Encoding.UTF8.GetBytes(Items[i].Name);
+                    if (Name.Length > 256)
+                        throw new ArgumentException($"SquashFs2: name '{Items[i].Name}' is too long");
+
+                    var Entry = new byte[3 + Name.Length];
+                    WriteBits(Entry, 0, 13, Items[i].Offset);
+                    WriteBits(Entry, 13, 3, Items[i].Type);
+                    WriteBits(Entry, 16, 8, Convert.ToUInt32(Name.Length - 1));
+                    Array.Copy(Name, 0, Entry, 3, Name.Length);
+                    Res.AddRange(Entry);
+                }
+
+                Pos = End;
+            }
+
+            return Res.ToArray();
+        }
+
         private static bool FitsDelta(uint Inode, uint BaseInode)
         {
             var Delta = (int)Inode - (int)BaseInode;
@@ -660,7 +807,9 @@ namespace NyaFs.Filesystem.SquashFs
                 if (!IsDir(N))
                     continue;
 
-                var Bytes = BuildDirInode(N, N.DirStartBlock, N.DirOffset, N.DirSize);
+                var Bytes = Version2
+                    ? BuildDirInodeV2(N, N.DirStartBlock, N.DirOffset, N.DirSize)
+                    : BuildDirInode(N, N.DirStartBlock, N.DirOffset, N.DirSize);
                 var Block = InodeBlocks[N.InodeBlockIndex];
                 Array.Copy(Bytes, 0, Block, (int)N.InodeOffset, Bytes.Length);
             }
@@ -680,6 +829,9 @@ namespace NyaFs.Filesystem.SquashFs
 
         private ulong WriteFragmentTable(Builder.ListSink Dst)
         {
+            if (Version2)
+                return WriteFragmentTableV2(Dst);
+
             if (Fragments.Count == 0)
                 return 0xFFFFFFFFFFFFFFFFul;
 
@@ -713,9 +865,46 @@ namespace NyaFs.Filesystem.SquashFs
             return TableStart;
         }
 
+        private ulong WriteFragmentTableV2(Builder.ListSink Dst)
+        {
+            if (Fragments.Count == 0)
+                return 0xFFFFFFFFul;
+
+            var Addresses = new List<uint>();
+            int Pos = 0;
+
+            while (Pos < Fragments.Count)
+            {
+                int Count = Math.Min(1024, Fragments.Count - Pos);
+                var Data = new byte[Count * 8];
+
+                for (int i = 0; i < Count; i++)
+                {
+                    var F = Fragments[Pos + i];
+                    WriteU32(Data, i * 8, Convert.ToUInt32(F.Start));
+                    WriteU32(Data, i * 8 + 4, F.Size | (F.Compressed ? 0u : 0x01000000u));
+                }
+
+                Addresses.Add(Convert.ToUInt32(Dst.Count));
+                Dst.AddRange(U16(Convert.ToUInt32(0x8000 | Data.Length)));
+                Dst.AddRange(Data);
+
+                Pos += Count;
+            }
+
+            ulong TableStart = Convert.ToUInt64(Dst.Count);
+            foreach (var Address in Addresses)
+                Dst.AddRange(U32(Address));
+
+            return TableStart;
+        }
+
         private byte[] BuildSuperblock(ulong BytesUsed, ulong UidStart, ulong GidStart,
             ulong InodeTableStart, ulong DirectoryTableStart, ulong FragmentTableStart)
         {
+            if (Version2)
+                return BuildSuperblockV2(BytesUsed, UidStart, GidStart, InodeTableStart, DirectoryTableStart, FragmentTableStart);
+
             var Res = new byte[0x77];
 
             WriteU32(Res, 0x00, Lzma ? 0x71736873u : 0x73717368u);
@@ -746,6 +935,39 @@ namespace NyaFs.Filesystem.SquashFs
             WriteU64(Res, 0x5F, DirectoryTableStart);
             WriteU64(Res, 0x67, FragmentTableStart);
             WriteU64(Res, 0x6F, 0xFFFFFFFFFFFFFFFFul);
+
+            return Res;
+        }
+
+        private byte[] BuildSuperblockV2(ulong BytesUsed, ulong UidStart, ulong GidStart,
+            ulong InodeTableStart, ulong DirectoryTableStart, ulong FragmentTableStart)
+        {
+            if (BytesUsed > 0xFFFFFFFFul)
+                throw new ArgumentException("SquashFs2: image is larger than 4 GiB");
+
+            var Res = new byte[0x3F];
+
+            WriteU32(Res, 0x00, 0x73717368u);
+            WriteU32(Res, 0x04, Convert.ToUInt32(Nodes.Count));
+            WriteU32(Res, 0x08, Convert.ToUInt32(BytesUsed));
+            WriteU32(Res, 0x0C, Convert.ToUInt32(UidStart));
+            WriteU32(Res, 0x10, Convert.ToUInt32(GidStart));
+            WriteU32(Res, 0x14, Convert.ToUInt32(InodeTableStart));
+            WriteU32(Res, 0x18, Convert.ToUInt32(DirectoryTableStart));
+
+            WriteU16(Res, 0x1C, 2);
+            WriteU16(Res, 0x1E, 2);
+            WriteU16(Res, 0x20, BlockSize <= 0xFFFF ? BlockSize : 0);
+            WriteU16(Res, 0x22, BlockLog);
+            Res[0x24] = 0x01; // uncompressed inode/directory metadata
+            Res[0x25] = Convert.ToByte(UidList.Count);
+            Res[0x26] = Convert.ToByte(GidList.Count);
+
+            WriteU32(Res, 0x27, Now);
+            WriteU64(Res, 0x2B, (Root.InodeBlockStart << 16) | Root.InodeOffset);
+            WriteU32(Res, 0x33, BlockSize);
+            WriteU32(Res, 0x37, Convert.ToUInt32(Fragments.Count));
+            WriteU32(Res, 0x3B, Convert.ToUInt32(FragmentTableStart & 0xFFFFFFFF));
 
             return Res;
         }

@@ -57,8 +57,15 @@ namespace NyaFs.ImageFormat.Plugins.ImagePlugins.FilesystemPlugins
         /// Get writer
         /// </summary>
         /// <returns></returns>
-        public override Elements.Fs.Writer.Writer GetFilesystemWriter(Elements.Fs.LinuxFilesystem Fs) =>
-            new Elements.Fs.Writer.BaseFsWriter(new Filesystem.SquashFs.SquashFsBuilder(Fs.SquashFsCompression, Fs.SquashFsBlockSize, Fs.SquashFsBigEndian));
+        public override Elements.Fs.Writer.Writer GetFilesystemWriter(Elements.Fs.LinuxFilesystem Fs)
+        {
+            if (Fs.SquashFsVersion == 3)
+                return new Elements.Fs.Writer.BaseFsWriter(
+                    new Filesystem.SquashFs.SquashFs3Builder(Fs.SquashFsCompression, Fs.SquashFsBlockSize, Fs.SquashFsBigEndian));
+
+            return new Elements.Fs.Writer.BaseFsWriter(
+                new Filesystem.SquashFs.SquashFsBuilder(Fs.SquashFsCompression, Fs.SquashFsBlockSize, Fs.SquashFsBigEndian));
+        }
 
         /// <summary>squashfs stores names up to 255 bytes.</summary>
         public override bool CheckFilesystem(Elements.Fs.LinuxFilesystem Fs) => CheckNameLength(Fs, 255);

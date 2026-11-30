@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Text;
 using NyaIO.Data;
+using NyaFs.Filesystem.SquashFs;
 
 namespace NyaFs.ImageFormat.Elements.Fs.Writer
 {
@@ -60,7 +61,10 @@ namespace NyaFs.ImageFormat.Elements.Fs.Writer
             {
                 case Types.FsType.Cpio: return new CpioFsWriter();
                 case Types.FsType.Ext2: return new Ext2FsWriter(DetectFixDiskSize(Fs, 0x800000));
-                case Types.FsType.SquashFs: return new SquashFsWriter(Fs.SquashFsCompression, Fs.SquashFsBlockSize, Fs.SquashFsBigEndian);
+                case Types.FsType.SquashFs:
+                    if (Fs.SquashFsVersion == 3)
+                        return new BaseFsWriter(new SquashFs3Builder(Fs.SquashFsCompression, Fs.SquashFsBlockSize, Fs.SquashFsBigEndian));
+                    return new SquashFsWriter(Fs.SquashFsCompression, Fs.SquashFsBlockSize, Fs.SquashFsBigEndian);
                 case Types.FsType.CramFs: return new CramFsWriter(Fs.CramFsBigEndian, Fs.CramFsWideInodes);
                 case Types.FsType.RomFs: return new RomFsWriter();
                 case Types.FsType.Tar: return new BaseFsWriter(new NyaFs.Filesystem.Tar.TarFsBuilder());

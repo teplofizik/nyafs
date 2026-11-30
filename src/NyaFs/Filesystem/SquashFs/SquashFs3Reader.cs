@@ -19,7 +19,7 @@ namespace NyaFs.Filesystem.SquashFs
         private const uint InvalidFragment = 0xFFFFFFFFu;
 
         private readonly bool BigEndian;
-        private readonly int Version;
+        private readonly int MajorVersion;
         private readonly bool LzmaVariant;
         private bool BlockList32;
 
@@ -46,11 +46,13 @@ namespace NyaFs.Filesystem.SquashFs
         private readonly uint NoUids;
         private readonly uint NoGuids;
 
-        private bool Version2 => Version == 2;
+        private bool Version2 => MajorVersion == 2;
 
         public uint BlockSize { get; }
 
         public bool IsBigEndian => BigEndian;
+
+        public int Version => MajorVersion;
 
         public Types.SqCompressionType Compression =>
             (LzmaVariant || RawLzmaDetected) ? Types.SqCompressionType.Lzma : Types.SqCompressionType.Gzip;
@@ -58,7 +60,7 @@ namespace NyaFs.Filesystem.SquashFs
         public SquashFs3Reader(byte[] Data) : base(Data)
         {
             BigEndian = SquashFsReader.DetectBigEndian(Data);
-            Version = RU16(0x1C);
+            MajorVersion = RU16(0x1C);
             LzmaVariant = (RU32(0) == 0x71736873u) || (RU32(0) == 0x73687371u);
 
             NoUids = RU8(0x25);

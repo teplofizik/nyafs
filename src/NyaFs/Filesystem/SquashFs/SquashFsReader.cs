@@ -31,6 +31,8 @@ namespace NyaFs.Filesystem.SquashFs
 
         public bool IsBigEndian => BigEndian;
 
+        public int Version => 4;
+
         public SquashFsReader(byte[] Data) : base(Data)
         {
             BigEndian = DetectBigEndian(Data);

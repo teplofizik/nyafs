@@ -54,6 +54,9 @@ namespace NyaFs.ImageFormat.Elements.Fs
         /// <summary>Write SquashFS with big-endian field encoding (4.0).</summary>
         public bool SquashFsBigEndian = false;
 
+        /// <summary>SquashFS on-disk major version to preserve when writing (0/4 = 4.0, 2 or 3 = legacy).</summary>
+        public int SquashFsVersion = 0;
+
         /// <summary>Write CramFS with big-endian field encoding.</summary>
         public bool CramFsBigEndian = false;
 

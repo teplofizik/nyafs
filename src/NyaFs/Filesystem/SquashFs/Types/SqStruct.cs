@@ -106,5 +106,37 @@ namespace NyaFs.Filesystem.SquashFs.Types
             ((Offset >= 0) && (Offset < Data.Length)) ? Data[Offset] : (byte)0;
 
         private static ulong Mask(int Bits) => (Bits >= 64) ? ulong.MaxValue : ((1UL << Bits) - 1);
+
+        /// <summary>
+        /// Writes a field using the SquashFS bit-field conventions (the inverse of
+        /// <see cref="ReadBits"/>).
+        /// </summary>
+        internal static void WriteBits(byte[] Data, long Position, int BitCount, uint Value, bool BigEndian)
+        {
+            var Start = Position / 8;
+            var BitOffset = (int)(Position % 8);
+
+            for (int i = 0; i < BitCount; i++)
+            {
+                long Bit;
+                if (!BigEndian)
+                    Bit = Position + i;
+                else
+                {
+                    var p = (64 - BitCount - BitOffset) + i;
+                    var ByteIndex = Start + (7 - p / 8);
+                    var BitInByte = p % 8;
+                    Bit = ByteIndex * 8 + BitInByte;
+                }
+
+                var Byte = (int)(Bit / 8);
+                var Mask = 1 << (int)(Bit % 8);
+
+                if (((Value >> i) & 1) != 0)
+                    Data[Byte] |= (byte)Mask;
+                else
+                    Data[Byte] &= (byte)~Mask;
+            }
+        }
     }
 }

@@ -122,8 +122,10 @@ namespace NyaFs.Processor.Scripting.Commands
                 }
 
                 var DataView = new ImageData(Data, Filename);
-                var Plugin = Processor.Plugins.ResolveArchiveByExtension(Filename)
-                    ?? Processor.Plugins.DetectArchive(DataView);
+                // Content detection must win over the file extension so specialized
+                // archive plugins (higher priority) can claim e.g. a vendor ZIP.
+                var Plugin = Processor.Plugins.DetectArchive(DataView)
+                    ?? Processor.Plugins.ResolveArchiveByExtension(Filename);
 
                 if (Plugin == null)
                 {

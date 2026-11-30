@@ -42,10 +42,10 @@ namespace NyaFs.Processor.Scripting.Commands
                         return false;
                     }
 
-                    var AllowedParams = new string[] { "os", "arch", "type", "name", "load", "entry", "compression", "filesystem", "cramfs.endian", "squashfs.compression", "squashfs.block-size", "ubifs.compression", "f2fs.compression", "f2fs.compression.cluster", "fat.type", "size", "erofs.fragments", "erofs.tail-fragments", "erofs.shared-xattrs", "erofs.compression-level", "erofs.xattr-prefix", "udf.vat", "udf.sparable", "jffs2.compression", "jffs2.pagesize", "jffs2.eraseblock", "jffs.pagesize", "jffs.eraseblock" };
+                    var AllowedParams = new string[] { "os", "arch", "type", "name", "load", "entry", "compression", "filesystem", "cramfs.endian", "squashfs.compression", "squashfs.block-size", "squashfs.endian", "squashfs.version", "ubifs.compression", "f2fs.compression", "f2fs.compression.cluster", "fat.type", "size", "erofs.fragments", "erofs.tail-fragments", "erofs.shared-xattrs", "erofs.compression-level", "erofs.xattr-prefix", "udf.vat", "udf.sparable", "jffs2.compression", "jffs2.pagesize", "jffs2.eraseblock", "jffs.pagesize", "jffs.eraseblock" };
                     if (!AllowedParams.Contains(Args[1]) && !Args[1].Contains("."))
                     {
-                        Log.Error(0, "Invalid parameter name. Must be one of: os, arch, type, name, load, entry, compression, filesystem, cramfs.endian, squashfs.compression, squashfs.block-size, ubifs.compression, f2fs.compression, f2fs.compression.cluster, size, udf.vat, udf.sparable, jffs2.compression, jffs2.pagesize, jffs2.eraseblock, jffs.pagesize, jffs.eraseblock");
+                        Log.Error(0, "Invalid parameter name. Must be one of: os, arch, type, name, load, entry, compression, filesystem, cramfs.endian, squashfs.compression, squashfs.block-size, squashfs.endian, squashfs.version, ubifs.compression, f2fs.compression, f2fs.compression.cluster, size, udf.vat, udf.sparable, jffs2.compression, jffs2.pagesize, jffs2.eraseblock, jffs.pagesize, jffs.eraseblock");
                         return false;
                     }
                 }
@@ -365,6 +365,50 @@ namespace NyaFs.Processor.Scripting.Commands
                             {
                                 return new ScriptStepResult(ScriptStepStatus.Error, $"Invalid block size: {Value}!");
                             }
+                        }
+                    case "squashfs.endian":
+                        {
+                            if (Type != "ramfs")
+                                return new ScriptStepResult(ScriptStepStatus.Error, "Cannot set squashfs endian to non-ramfs image!");
+
+                            var Fs = Processor.GetFs();
+                            if (Fs == null)
+                                return new ScriptStepResult(ScriptStepStatus.Error, "Filesystem is not loaded");
+
+                            var Endian = (Value ?? "").ToLowerInvariant();
+                            if ((Endian == "big") || (Endian == "be"))
+                            {
+                                Fs.SquashFsBigEndian = true;
+                                return new ScriptStepResult(ScriptStepStatus.Ok, "Set squashfs endian ok: big!");
+                            }
+
+                            if ((Endian == "little") || (Endian == "le"))
+                            {
+                                Fs.SquashFsBigEndian = false;
+                                return new ScriptStepResult(ScriptStepStatus.Ok, "Set squashfs endian ok: little!");
+                            }
+
+                            return new ScriptStepResult(ScriptStepStatus.Error, $"Unknown squashfs endian: {Value}!");
+                        }
+                    case "squashfs.version":
+                        {
+                            if (Type != "ramfs")
+                                return new ScriptStepResult(ScriptStepStatus.Error, "Cannot set squashfs version to non-ramfs image!");
+
+                            var Fs = Processor.GetFs();
+                            if (Fs == null)
+                                return new ScriptStepResult(ScriptStepStatus.Error, "Filesystem is not loaded");
+
+                            var Text = (Value ?? "").Trim().TrimStart('v', 'V');
+                            var Dot = Text.IndexOf('.');
+                            if (Dot >= 0)
+                                Text = Text.Substring(0, Dot);
+
+                            if (!int.TryParse(Text, out var Version) || (Version < 1) || (Version > 4))
+                                return new ScriptStepResult(ScriptStepStatus.Error, $"Unknown squashfs version: {Value}! Must be 1, 2, 3 or 4");
+
+                            Fs.SquashFsVersion = Version;
+                            return new ScriptStepResult(ScriptStepStatus.Ok, $"Set squashfs version: {Version}!");
                         }
                     case "ubifs.compression":
                         {

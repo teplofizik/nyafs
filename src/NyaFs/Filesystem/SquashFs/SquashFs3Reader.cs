@@ -47,6 +47,7 @@ namespace NyaFs.Filesystem.SquashFs
         private readonly uint NoGuids;
 
         private bool Version2 => MajorVersion == 2;
+        private bool Version1 => MajorVersion == 1;
 
         public uint BlockSize { get; }
 
@@ -65,12 +66,23 @@ namespace NyaFs.Filesystem.SquashFs
 
             NoUids = RU8(0x25);
             NoGuids = RU8(0x26);
-            BlockSize = RU32(0x33);
-            Fragments = RU32(0x37);
             RootINodeRef = RU64(0x2B);
 
-            if (Version2)
+            if (Version1)
             {
+                // 1.x has no fragments and stores the block size in block_size_1.
+                BlockSize = RU16(0x20);
+                Fragments = 0;
+                UidStart = RU32(0x0C);
+                GidStart = RU32(0x10);
+                InodeTableStart = RU32(0x14);
+                DirectoryTableStart = RU32(0x18);
+                FragmentTableStart = 0xFFFFFFFFFFFFFFFFul;
+            }
+            else if (Version2)
+            {
+                BlockSize = RU32(0x33);
+                Fragments = RU32(0x37);
                 // 2.x has 32-bit table offsets and no 64-bit duplicates.
                 UidStart = RU32(0x0C);
                 GidStart = RU32(0x10);
@@ -80,6 +92,8 @@ namespace NyaFs.Filesystem.SquashFs
             }
             else
             {
+                BlockSize = RU32(0x33);
+                Fragments = RU32(0x37);
                 InodeTableStart = RU64(0x57);
                 DirectoryTableStart = RU64(0x5F);
                 FragmentTableStart = RU64(0x67);
@@ -284,6 +298,7 @@ namespace NyaFs.Filesystem.SquashFs
             public uint Mode;
             public uint UidIndex;
             public uint GidIndex;
+            public bool GidIsUid;
 
             public ulong FileSize;
             public ulong StartBlock;
@@ -307,23 +322,86 @@ namespace NyaFs.Filesystem.SquashFs
             var Offset = (long)(Ref & 0xFFFF);
             var Address = Convert.ToInt64(InodeTableStart) + Block;
 
-            var Header = ReadMetadata(Address, Offset, Version2 ? 0x20 : 0x28);
-            var Node = new Inode
-            {
-                Ref = Ref,
-                Type = Bits(Header, 0, 4),
-                Mode = Bits(Header, 4, 12),
-                UidIndex = Bits(Header, 16, 8),
-                GidIndex = Bits(Header, 24, 8)
-            };
+            var Header = ReadMetadata(Address, Offset, (Version1 || Version2) ? 0x20 : 0x28);
+            var Node = new Inode { Ref = Ref };
 
-            if (Version2)
-                ReadNodeV2(Node, Header, Address, Offset);
+            if (Version1)
+            {
+                var RawType = Bits(Header, 0, 4);
+                var Uid4 = Bits(Header, 16, 4);
+                var Gid4 = Bits(Header, 20, 4);
+
+                uint Bank;
+                if (RawType == 0)
+                {
+                    Node.Type = (Bits(Header, 24, 4) == 6) ? 6u : 7u; // FIFO / SOCKET
+                    Bank = Bits(Header, 28, 4);
+                }
+                else
+                {
+                    Node.Type = (RawType - 1) % 5 + 1;
+                    Bank = (RawType - 1) / 5;
+                }
+
+                Node.Mode = Bits(Header, 4, 12);
+                Node.UidIndex = Bank * 16 + Uid4;
+                Node.GidIndex = Gid4;
+
+                ReadNodeV1(Node, Header, Address, Offset);
+            }
             else
-                ReadNodeV3(Node, Header, Address, Offset);
+            {
+                Node.Type = Bits(Header, 0, 4);
+                Node.Mode = Bits(Header, 4, 12);
+                Node.UidIndex = Bits(Header, 16, 8);
+                Node.GidIndex = Bits(Header, 24, 8);
+
+                if (Version2)
+                    ReadNodeV2(Node, Header, Address, Offset);
+                else
+                    ReadNodeV3(Node, Header, Address, Offset);
+            }
+
+            // Both the legacy 1.x (index 15) and the 2.x/3.x (index 255) layouts
+            // reserve an out-of-range gid index to mean "gid == uid".
+            Node.GidIsUid = Node.GidIndex >= NoGuids;
 
             InodeCache[Ref] = Node;
             return Node;
+        }
+
+        private void ReadNodeV1(Inode Node, byte[] Header, long Address, long Offset)
+        {
+            switch (Node.Type)
+            {
+                case 1: // directory
+                    Node.DirSize = Bits(Header, 24, 19);
+                    Node.DirOffset = Bits(Header, 43, 13);
+                    Node.DirStart = Bits(Header, 88, 24);
+                    break;
+
+                case 2: // regular file
+                    Node.StartBlock = U32At(Header, 7);
+                    Node.FileSize = U32At(Header, 11);
+                    Node.Fragment = InvalidFragment;
+                    break;
+
+                case 3: // symlink
+                    {
+                        var Size = U16At(Header, 3);
+                        Node.Target = Encoding.UTF8.GetString(ReadMetadata(Address, Offset + 5, Size));
+                        break;
+                    }
+
+                case 4: // block device
+                case 5: // char device
+                    Node.RDev = U16At(Header, 3);
+                    break;
+
+                case 6: // fifo
+                case 7: // socket
+                    break;
+            }
         }
 
         private void ReadNodeV2(Inode Node, byte[] Header, long Address, long Offset)
@@ -463,8 +541,8 @@ namespace NyaFs.Filesystem.SquashFs
             var Result = new List<DirEntry>();
             long Offset = 0;
 
-            int HeaderSize = Version2 ? 4 : 9;
-            int EntrySize = Version2 ? 3 : 5;
+            int HeaderSize = (Version1 || Version2) ? 4 : 9;
+            int EntrySize = (Version1 || Version2) ? 3 : 5;
 
             while (Offset + HeaderSize <= Raw.Length)
             {
@@ -472,7 +550,7 @@ namespace NyaFs.Filesystem.SquashFs
                 var Count = Raw[Offset];
 
                 uint StartBlock, INodeNumber = 0;
-                if (Version2)
+                if (Version1 || Version2)
                     StartBlock = Bits(Raw, HeaderOffset * 8 + 8, 24);
                 else
                 {
@@ -553,7 +631,7 @@ namespace NyaFs.Filesystem.SquashFs
         {
             var Root = GetNode(RootINodeRef);
             User = GetUid(Root.UidIndex);
-            Group = GetGid(Root.GidIndex);
+            Group = Root.GidIsUid ? GetUid(Root.UidIndex) : GetGid(Root.GidIndex);
             Mode = Root.Mode & 0xFFF;
             return true;
         }
@@ -581,7 +659,7 @@ namespace NyaFs.Filesystem.SquashFs
             if ((Node.Fragment == InvalidFragment) && (Node.FileSize % BlockSize != 0))
                 FullBlocks++;
 
-            var BlockListOffset = Version2 ? 24 : ((Node.Type == 9) ? 40 : 32);
+            var BlockListOffset = Version1 ? 15 : (Version2 ? 24 : ((Node.Type == 9) ? 40 : 32));
             var EntrySize = BlockList32 ? 4 : 2;
             var RefBlock = (long)(Node.Ref >> 16);
             var RefOffset = (long)(Node.Ref & 0xFFFF);
@@ -651,7 +729,7 @@ namespace NyaFs.Filesystem.SquashFs
             {
                 var Node = GetNode(E.Ref);
                 var U = GetUid(Node.UidIndex);
-                var G = GetGid(Node.GidIndex);
+                var G = Node.GidIsUid ? GetUid(Node.UidIndex) : GetGid(Node.GidIndex);
                 var ItemPath = Universal.Helper.FsHelper.CombinePath(Path, E.Name);
 
                 uint Size = 0;

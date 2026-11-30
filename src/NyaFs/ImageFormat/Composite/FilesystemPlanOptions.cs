@@ -82,6 +82,12 @@ namespace NyaFs.ImageFormat.Composite
                 case "squashfs.block-size":
                     return SetSquashFsBlockSize(Fs, Value, out Error);
 
+                case "squashfs.endian":
+                    return SetSquashFsEndian(Fs, Value, out Error);
+
+                case "squashfs.version":
+                    return SetSquashFsVersion(Fs, Value, out Error);
+
                 case "ubifs.compression":
                     return SetUbifs(Fs, Value, out Error);
 
@@ -323,6 +329,43 @@ namespace NyaFs.ImageFormat.Composite
             }
 
             Fs.SquashFsBlockSize = (uint)Size.Value;
+            return true;
+        }
+
+        private static bool SetSquashFsEndian(LinuxFilesystem Fs, string Value, out string Error)
+        {
+            Error = null;
+            switch ((Value ?? "").ToLowerInvariant())
+            {
+                case "big":
+                case "be":
+                    Fs.SquashFsBigEndian = true;
+                    return true;
+                case "little":
+                case "le":
+                    Fs.SquashFsBigEndian = false;
+                    return true;
+            }
+
+            Error = $"Unknown squashfs endian '{Value}' (big, little)";
+            return false;
+        }
+
+        private static bool SetSquashFsVersion(LinuxFilesystem Fs, string Value, out string Error)
+        {
+            Error = null;
+            var Text = (Value ?? "").Trim().TrimStart('v', 'V');
+            var Dot = Text.IndexOf('.');
+            if (Dot >= 0)
+                Text = Text.Substring(0, Dot);
+
+            if (!int.TryParse(Text, out var Version) || (Version < 1) || (Version > 4))
+            {
+                Error = $"Unknown squashfs version '{Value}' (1, 2, 3, 4)";
+                return false;
+            }
+
+            Fs.SquashFsVersion = Version;
             return true;
         }
 

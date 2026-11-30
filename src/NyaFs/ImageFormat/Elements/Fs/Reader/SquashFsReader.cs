@@ -22,7 +22,7 @@ namespace NyaFs.ImageFormat.Elements.Fs.Reader
                 var BigEndian = Filesystem.SquashFs.SquashFsReader.DetectBigEndian(Data);
                 var Major = BigEndian ? Data.ReadUInt16BE(0x1C) : Data.ReadUInt16(0x1C);
 
-                if ((Major == 2) || (Major == 3))
+                if ((Major == 1) || (Major == 2) || (Major == 3))
                     return new Filesystem.SquashFs.SquashFs3Reader(Data);
             }
 

@@ -39,11 +39,11 @@ namespace NyaFs.ImageFormat.Plugins.ImagePlugins.FilesystemPlugins
             var Major = BigEndian ? Image.ReadUInt16BE(0x1C) : Image.ReadUInt16(0x1C);
             var Minor = BigEndian ? Image.ReadUInt16BE(0x1E) : Image.ReadUInt16(0x1E);
 
-            // 4.0 is the current format; 2.x/3.x have a dedicated reader.
+            // 4.0 is the current format; 1.x/2.x/3.x have a dedicated reader.
             if (Major == 4)
                 return Minor == 0;
 
-            return (Major == 2) || (Major == 3);
+            return (Major == 1) || (Major == 2) || (Major == 3);
         }
 
         /// <summary>
@@ -59,6 +59,10 @@ namespace NyaFs.ImageFormat.Plugins.ImagePlugins.FilesystemPlugins
         /// <returns></returns>
         public override Elements.Fs.Writer.Writer GetFilesystemWriter(Elements.Fs.LinuxFilesystem Fs)
         {
+            if (Fs.SquashFsVersion == 1)
+                return new Elements.Fs.Writer.BaseFsWriter(
+                    new Filesystem.SquashFs.SquashFs1Builder(Fs.SquashFsCompression, Fs.SquashFsBlockSize, Fs.SquashFsBigEndian));
+
             if (Fs.SquashFsVersion == 2)
                 return new Elements.Fs.Writer.BaseFsWriter(
                     new Filesystem.SquashFs.SquashFs2Builder(Fs.SquashFsCompression, Fs.SquashFsBlockSize, Fs.SquashFsBigEndian));

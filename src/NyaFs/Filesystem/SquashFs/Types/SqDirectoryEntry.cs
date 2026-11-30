@@ -12,7 +12,7 @@ namespace NyaFs.Filesystem.SquashFs.Types
 
         private static int GetDirEntrySize(string Name) => 0x08 + Name.Length;
 
-        public SqDirectoryEntry(uint InodeBase, long Block, SqInodeType Type, uint Offset, uint InodeOffset, string Filename) : base(new byte[GetDirEntrySize(Filename)], 0, GetDirEntrySize(Filename))
+        public SqDirectoryEntry(uint InodeBase, long Block, SqInodeType Type, uint Offset, uint InodeOffset, string Filename, bool BigEndian = false) : base(new byte[GetDirEntrySize(Filename)], 0, GetDirEntrySize(Filename), BigEndian)
         {
             this.InodeBase = InodeBase;
             this.Block = Block;

@@ -51,6 +51,9 @@ namespace NyaFs.ImageFormat.Elements.Fs
         /// <summary>Data block size used when writing SquashFS (power of two, 4 KiB..1 MiB).</summary>
         public uint SquashFsBlockSize = 0x20000;
 
+        /// <summary>Write SquashFS with big-endian field encoding (4.0).</summary>
+        public bool SquashFsBigEndian = false;
+
         /// <summary>Write CramFS with big-endian field encoding.</summary>
         public bool CramFsBigEndian = false;
 

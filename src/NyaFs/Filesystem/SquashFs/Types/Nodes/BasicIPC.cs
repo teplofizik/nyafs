@@ -12,7 +12,7 @@ namespace NyaFs.Filesystem.SquashFs.Types.Nodes
         /// </summary>
         internal readonly bool IsExtended;
 
-        public BasicIPC(SqInodeType Type, uint Mode, uint User, uint Group, uint LinkCount, uint XAttrId = InvalidXAttr) : base(XAttrId != InvalidXAttr ? 0x18 : 0x14)
+        public BasicIPC(SqInodeType Type, uint Mode, uint User, uint Group, uint LinkCount, uint XAttrId = InvalidXAttr, bool BigEndian = false) : base(XAttrId != InvalidXAttr ? 0x18 : 0x14, BigEndian)
         {
             IsExtended = XAttrId != InvalidXAttr;
 

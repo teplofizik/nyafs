@@ -50,6 +50,8 @@ namespace NyaFs.Filesystem.SquashFs
 
         public uint BlockSize { get; }
 
+        public bool IsBigEndian => BigEndian;
+
         public Types.SqCompressionType Compression =>
             (LzmaVariant || RawLzmaDetected) ? Types.SqCompressionType.Lzma : Types.SqCompressionType.Gzip;
 

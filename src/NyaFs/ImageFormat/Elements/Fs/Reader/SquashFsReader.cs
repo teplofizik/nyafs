@@ -40,6 +40,7 @@ namespace NyaFs.ImageFormat.Elements.Fs.Reader
             if (FsReader is Filesystem.SquashFs.ISquashFsInfo Info)
             {
                 Dst.SquashFsBlockSize = Info.BlockSize;
+                Dst.SquashFsBigEndian = Info.IsBigEndian;
 
                 var Compression = Info.Compression;
                 if (Compression == Filesystem.SquashFs.Types.SqCompressionType.Lzo)

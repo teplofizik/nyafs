@@ -8,7 +8,7 @@ namespace NyaFs.Filesystem.SquashFs.Types
     // https://dr-emann.github.io/squashfs/
     internal class SqSuperblock : SqStruct
     {
-        public SqSuperblock() : base(new byte[0x60], 0, 0x60)
+        public SqSuperblock(bool BigEndian = false) : base(new byte[0x60], 0, 0x60, BigEndian)
         {
             Fill(0);
             Magic = 0x73717368;

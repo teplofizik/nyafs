@@ -15,7 +15,7 @@ namespace NyaFs.Filesystem.SquashFs.Types.Nodes
 
         private static int CalcNodeLength(uint[] BlocksSizes, bool IsExtended = false) => (IsExtended ? 0x38 : 0x20) + BlocksSizes.Length * 4;
 
-        public BasicFile(uint Mode, uint User, uint Group, uint BlocksStart, uint FileSize, uint FragmentBlockIndex, uint FragmentBlockOffset, uint[] BlocksSizes, uint XAttrId = InvalidXAttr) : base(CalcNodeLength(BlocksSizes, XAttrId != InvalidXAttr))
+        public BasicFile(uint Mode, uint User, uint Group, uint BlocksStart, uint FileSize, uint FragmentBlockIndex, uint FragmentBlockOffset, uint[] BlocksSizes, uint XAttrId = InvalidXAttr, bool BigEndian = false) : base(CalcNodeLength(BlocksSizes, XAttrId != InvalidXAttr), BigEndian)
         {
             IsExtended = XAttrId != InvalidXAttr;
 

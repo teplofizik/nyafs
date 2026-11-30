@@ -23,7 +23,10 @@ namespace NyaFs.Filesystem.SquashFs
         /// <summary>
         /// Superblock
         /// </summary>
-        private Types.SqSuperblock Superblock = new Types.SqSuperblock();
+        private Types.SqSuperblock Superblock;
+
+        /// <summary>Write all multi-byte structures in big-endian byte order.</summary>
+        public bool BigEndian { get; }
 
         /// <summary>
         /// Fragments
@@ -64,16 +67,47 @@ namespace NyaFs.Filesystem.SquashFs
 
         private bool DebugBuilder = false;
 
-        public SquashFsBuilder(Types.SqCompressionType Type) : this(Type, 0x20000)
+        public SquashFsBuilder(Types.SqCompressionType Type) : this(Type, 0x20000, false)
         {
 
         }
 
-        public SquashFsBuilder(Types.SqCompressionType Type, uint BlockSize)
+        public SquashFsBuilder(Types.SqCompressionType Type, uint BlockSize) : this(Type, BlockSize, false)
         {
+
+        }
+
+        public SquashFsBuilder(Types.SqCompressionType Type, uint BlockSize, bool BigEndian)
+        {
+            this.BigEndian = BigEndian;
+            Superblock = new Types.SqSuperblock(BigEndian);
             Superblock.Flags |= Types.SqSuperblockFlags.UNCOMPRESSED_INODES;
             SetBlockSize(BlockSize);
             InitCompressor(Type);
+        }
+
+        private void WriteU16(byte[] Data, int Offset, uint Value)
+        {
+            if (BigEndian)
+                Data.WriteUInt16BE(Offset, Value);
+            else
+                Data.WriteUInt16(Offset, Value);
+        }
+
+        private void WriteU32(byte[] Data, int Offset, uint Value)
+        {
+            if (BigEndian)
+                Data.WriteUInt32BE(Offset, Value);
+            else
+                Data.WriteUInt32(Offset, Value);
+        }
+
+        private void WriteU64(byte[] Data, int Offset, ulong Value)
+        {
+            if (BigEndian)
+                Data.WriteUInt64BE(Offset, Value);
+            else
+                Data.WriteUInt64(Offset, Value);
         }
 
         private void SetBlockSize(uint BlockSize)
@@ -227,7 +261,7 @@ namespace NyaFs.Filesystem.SquashFs
 
             // Write fragment content
             uint Start = Convert.ToUInt32(Dst.Count);
-            var Writer = new Builder.MetadataWriter(Dst, Start, Superblock.BlockSize, Comp, false);
+            var Writer = new Builder.MetadataWriter(Dst, Start, Superblock.BlockSize, Comp, false, BigEndian);
             foreach (var N in Nodes)
             {
                 if (N.Type == Types.SqInodeType.BasicFile)
@@ -253,7 +287,7 @@ namespace NyaFs.Filesystem.SquashFs
                             uint PosF = Convert.ToUInt32(Dst.Count);
                             if (PosF != Start)
                             {
-                                Fragments.Add(new Types.SqFragmentBlockEntry(F.Path, Start, PosF - Start, true));
+                                Fragments.Add(new Types.SqFragmentBlockEntry(F.Path, Start, PosF - Start, true, BigEndian));
                                 Start = PosF;
                             }
                         }
@@ -266,7 +300,7 @@ namespace NyaFs.Filesystem.SquashFs
                         uint Pos = Convert.ToUInt32(Dst.Count);
                         if (Pos != Start)
                         {
-                            Fragments.Add(new Types.SqFragmentBlockEntry(F.Path, Start, Pos - Start, true));
+                            Fragments.Add(new Types.SqFragmentBlockEntry(F.Path, Start, Pos - Start, true, BigEndian));
                             Start = Pos;
                         }
                     }
@@ -278,7 +312,7 @@ namespace NyaFs.Filesystem.SquashFs
                 uint Pos = Convert.ToUInt32(Dst.Count);
                 if (Pos != Start)
                 {
-                    Fragments.Add(new Types.SqFragmentBlockEntry("Unknown", Start, Pos - Start, true));
+                    Fragments.Add(new Types.SqFragmentBlockEntry("Unknown", Start, Pos - Start, true, BigEndian));
                 }
             }
 
@@ -290,7 +324,7 @@ namespace NyaFs.Filesystem.SquashFs
             if (DebugBuilder) Debug.WriteLine($"AppendFragmentTable data: {Dst.Count:x06}");
             // Write fragment tables list
 
-            var Writer = new Builder.MetadataWriter(Dst, 0, MetadataBlockSize, Comp);
+            var Writer = new Builder.MetadataWriter(Dst, 0, MetadataBlockSize, Comp, true, BigEndian);
             Writer.FullBlocks = false;
             uint LastTable = Convert.ToUInt32(Dst.Count);
             FragmentTablesList.Add(LastTable);
@@ -321,7 +355,10 @@ namespace NyaFs.Filesystem.SquashFs
             var Temp = new byte[8];
             foreach (var T in FragmentTablesList)
             {
-                Temp.WriteUInt64(0, T);
+                if (BigEndian)
+                    Temp.WriteUInt64BE(0, T);
+                else
+                    Temp.WriteUInt64(0, T);
                 Dst.AddRange(Temp);
             }
         }
@@ -331,13 +368,16 @@ namespace NyaFs.Filesystem.SquashFs
             if (DebugBuilder) Debug.WriteLine($"AppendIdTable data: {Dst.Count:x06}");
 
             uint MdAddress = Convert.ToUInt32(Dst.Count);
-            var Table = new Builder.IdTable(IdTable.ToArray());
+            var Table = new Builder.IdTable(IdTable.ToArray(), BigEndian);
             Dst.AddRange(Table.Data);
 
             if (DebugBuilder) Debug.WriteLine($"AppendIdTable table: {Dst.Count:x06}");
             Superblock.IdTableStart = Convert.ToUInt64(Dst.Count);
             byte[] Temp = new byte[8];
-            Temp.WriteUInt64(0, MdAddress);
+            if (BigEndian)
+                Temp.WriteUInt64BE(0, MdAddress);
+            else
+                Temp.WriteUInt64(0, MdAddress);
             Dst.AddRange(Temp);
 
         }
@@ -348,7 +388,7 @@ namespace NyaFs.Filesystem.SquashFs
             Superblock.DirectoryTableStart = Convert.ToUInt64(Dst.Count);
 
             var Temp = new ListSink();
-            Builder.MetadataWriter Writer = new Builder.MetadataWriter(Temp, 0, MetadataBlockSize, Comp);
+            Builder.MetadataWriter Writer = new Builder.MetadataWriter(Temp, 0, MetadataBlockSize, Comp, true, BigEndian);
             Writer.FullBlocks = true;
             foreach (var N in Nodes)
             {
@@ -375,7 +415,8 @@ namespace NyaFs.Filesystem.SquashFs
                     // Fix reference
                     var DE = new Types.Nodes.BasicDirectory(
                         ReadUncompressedMetadata(Dst, Superblock.INodeTableStart, D.Ref, IsExtended ? 0x28u : 0x20u),
-                        IsExtended);
+                        IsExtended,
+                        BigEndian);
 
                     DE.DirBlockStart = Convert.ToUInt32(D.EntriesRef.MetadataOffset);
                     DE.BlockOffset = Convert.ToUInt32(D.EntriesRef.UnpackedOffset);
@@ -411,7 +452,7 @@ namespace NyaFs.Filesystem.SquashFs
             if (DebugBuilder) Debug.WriteLine($"AppendINodeTable: {Dst.Count:x06}");
 
             var Temp = new ListSink();
-            Builder.MetadataWriter Writer = new Builder.MetadataWriter(Temp, 0, MetadataBlockSize, null);
+            Builder.MetadataWriter Writer = new Builder.MetadataWriter(Temp, 0, MetadataBlockSize, null, true, BigEndian);
             Writer.FullBlocks = true;
             for (int b = 0; b < NodesBlocks.Count; b++)
             {
@@ -440,12 +481,12 @@ namespace NyaFs.Filesystem.SquashFs
             if (DebugBuilder) Debug.WriteLine($"AppendExportTable data: {Dst.Count:x06}");
 
             // Add export data [inode table]
-            var Writer = new Builder.MetadataWriter(Dst, 0, 0x8000, Comp);
+            var Writer = new Builder.MetadataWriter(Dst, 0, 0x8000, Comp, true, BigEndian);
             uint Base = Convert.ToUInt32(Dst.Count);
             ExportBlocks.Add(Base);
             foreach (var N in Nodes)
             {
-                Writer.Write(N.Ref.BytesValue);
+                Writer.Write(N.Ref.BytesValue(BigEndian));
 
                 uint Pos = Convert.ToUInt32(Dst.Count);
                 if (Pos != Base)
@@ -463,7 +504,7 @@ namespace NyaFs.Filesystem.SquashFs
             byte[] Temp = new byte[8];
             for (int i = 0; i < ExportBlocks.Count; i++)
             {
-                Temp.WriteUInt64(0, ExportBlocks[i]);
+                WriteU64(Temp, 0, ExportBlocks[i]);
 
                 Dst.AddRange(Temp);
             }
@@ -582,7 +623,7 @@ namespace NyaFs.Filesystem.SquashFs
             return false;
         }
 
-        private static byte[] BuildXAttrList(Dictionary<string, byte[]> Attrs)
+        private byte[] BuildXAttrList(Dictionary<string, byte[]> Attrs)
         {
             var Names = new List<string>(Attrs.Keys);
             Names.Sort(StringComparer.Ordinal);
@@ -600,13 +641,13 @@ namespace NyaFs.Filesystem.SquashFs
                     throw new ArgumentException($"SquashFs: xattr name '{Name}' is too long");
 
                 var Header = new byte[0x04];
-                Header.WriteUInt16(0, Type);
-                Header.WriteUInt16(2, Convert.ToUInt32(NameBytes.Length));
+                WriteU16(Header, 0, Type);
+                WriteU16(Header, 2, Convert.ToUInt32(NameBytes.Length));
                 Res.AddRange(Header);
                 Res.AddRange(NameBytes);
 
                 var ValueHeader = new byte[0x04];
-                ValueHeader.WriteUInt32(0, Convert.ToUInt32(Value.Length));
+                WriteU32(ValueHeader, 0, Convert.ToUInt32(Value.Length));
                 Res.AddRange(ValueHeader);
                 Res.AddRange(Value);
             }
@@ -652,7 +693,7 @@ namespace NyaFs.Filesystem.SquashFs
             Superblock.Flags &= ~Types.SqSuperblockFlags.UNCOMPRESSED_XATTRS;
         }
 
-        private static List<int> GetMetadataBlockOffsets(byte[] Data)
+        private List<int> GetMetadataBlockOffsets(byte[] Data)
         {
             var Res = new List<int>();
             int Pos = 0;
@@ -660,7 +701,7 @@ namespace NyaFs.Filesystem.SquashFs
             while (Pos < Data.Length)
             {
                 Res.Add(Pos);
-                uint Header = Data.ReadUInt16(Pos);
+                uint Header = BigEndian ? Data.ReadUInt16BE(Pos) : Data.ReadUInt16(Pos);
                 Pos += 2 + Convert.ToInt32(Header & 0x7FFFu);
             }
 
@@ -678,7 +719,7 @@ namespace NyaFs.Filesystem.SquashFs
             ulong TableStart = Convert.ToUInt64(Dst.Count);
 
             var Data = new ListSink();
-            var Writer = new Builder.MetadataWriter(Data, 0, MetadataBlockSize, Comp);
+            var Writer = new Builder.MetadataWriter(Data, 0, MetadataBlockSize, Comp, true, BigEndian);
             var Ids = new List<Types.SqXattrId>();
 
             foreach (var Attrs in XAttrSets)
@@ -686,7 +727,7 @@ namespace NyaFs.Filesystem.SquashFs
                 var Body = BuildXAttrList(Attrs);
                 var Ref = Writer.Write(Body);
 
-                var Id = new Types.SqXattrId();
+                var Id = new Types.SqXattrId(BigEndian);
                 Id.XAttr = Ref.Value;
                 Id.Count = Convert.ToUInt32(Attrs.Count);
                 Id.Size = Convert.ToUInt32(Attrs.Sum(KV => Encoding.UTF8.GetByteCount(KV.Key) + 1 + (KV.Value?.Length ?? 0)));
@@ -697,7 +738,7 @@ namespace NyaFs.Filesystem.SquashFs
             Dst.AddRange(Data.ToArray());
 
             var IdData = new ListSink();
-            var IdWriter = new Builder.MetadataWriter(IdData, 0, MetadataBlockSize, Comp);
+            var IdWriter = new Builder.MetadataWriter(IdData, 0, MetadataBlockSize, Comp, true, BigEndian);
             foreach (var Id in Ids)
                 IdWriter.Write(Id.getPacket());
             IdWriter.Flush();
@@ -709,15 +750,15 @@ namespace NyaFs.Filesystem.SquashFs
             Superblock.XAttrIdTableStart = Convert.ToUInt64(Dst.Count);
 
             var Header = new byte[0x10];
-            Header.WriteUInt64(0, TableStart);
-            Header.WriteUInt32(8, Convert.ToUInt32(Ids.Count));
-            Header.WriteUInt32(12, 0);
+            WriteU64(Header, 0, TableStart);
+            WriteU32(Header, 8, Convert.ToUInt32(Ids.Count));
+            WriteU32(Header, 12, 0);
             Dst.AddRange(Header);
 
             foreach (var Offset in IdBlockOffsets)
             {
                 var Temp = new byte[0x08];
-                Temp.WriteUInt64(0, IdDataStart + Convert.ToUInt64(Offset));
+                WriteU64(Temp, 0, IdDataStart + Convert.ToUInt64(Offset));
                 Dst.AddRange(Temp);
             }
         }
@@ -726,7 +767,7 @@ namespace NyaFs.Filesystem.SquashFs
         {
             if(Superblock.CompressionId == Types.SqCompressionType.Lz4)
             {
-                var Writer = new Builder.MetadataWriter(Dst, 0, 0x8000, Comp);
+                var Writer = new Builder.MetadataWriter(Dst, 0, 0x8000, Comp, true, BigEndian);
                 Writer.Write(Comp.getPacket());
                 Writer.Flush();
 
@@ -793,7 +834,7 @@ namespace NyaFs.Filesystem.SquashFs
         /// <param name="Group">Owner group</param>
         /// <param name="Mode">Access mode</param>
         public void Block(string Path, uint Major, uint Minor, uint User, uint Group, uint Mode) => 
-            AddNestedNode(Path, () => new Builder.Nodes.Block(Path, User, Group, Mode, Major, Minor));
+            AddNestedNode(Path, () => new Builder.Nodes.Block(Path, User, Group, Mode, Major, Minor, BigEndian));
 
         /// <summary>
         /// Create char device
@@ -805,7 +846,7 @@ namespace NyaFs.Filesystem.SquashFs
         /// <param name="Group">Owner group</param>
         /// <param name="Mode">Access mode</param>
         public void Char(string Path, uint Major, uint Minor, uint User, uint Group, uint Mode) =>
-            AddNestedNode(Path, () => new Builder.Nodes.Char(Path, User, Group, Mode, Major, Minor));
+            AddNestedNode(Path, () => new Builder.Nodes.Char(Path, User, Group, Mode, Major, Minor, BigEndian));
 
         /// <summary>
         /// Create directory
@@ -815,7 +856,7 @@ namespace NyaFs.Filesystem.SquashFs
         /// <param name="Group">Owner group</param>
         /// <param name="Mode">Access mode</param>
         public void Directory(string Path, uint User, uint Group, uint Mode) =>
-            AddNestedNode(Path, () => new Builder.Nodes.Dir(Path, User, Group, Mode));
+            AddNestedNode(Path, () => new Builder.Nodes.Dir(Path, User, Group, Mode, BigEndian));
 
         /// <summary>
         /// Create fifo
@@ -825,7 +866,7 @@ namespace NyaFs.Filesystem.SquashFs
         /// <param name="Group">Owner group</param>
         /// <param name="Mode">Access mode</param>
         public void Fifo(string Path, uint User, uint Group, uint Mode) =>
-            AddNestedNode(Path, () => new Builder.Nodes.Fifo(Path, User, Group, Mode));
+            AddNestedNode(Path, () => new Builder.Nodes.Fifo(Path, User, Group, Mode, BigEndian));
 
         /// <summary>
         /// Create file
@@ -836,7 +877,7 @@ namespace NyaFs.Filesystem.SquashFs
         /// <param name="Group">Owner group</param>
         /// <param name="Mode">Access mode</param>
         public void File(string Path, byte[] Content, uint User, uint Group, uint Mode) =>
-            AddNestedNode(Path, () => new Builder.Nodes.File(Path, User, Group, Mode, Superblock.BlockSize, Content));
+            AddNestedNode(Path, () => new Builder.Nodes.File(Path, User, Group, Mode, Superblock.BlockSize, Content, BigEndian));
 
         /// <summary>
         /// Create socket
@@ -846,7 +887,7 @@ namespace NyaFs.Filesystem.SquashFs
         /// <param name="Group">Owner group</param>
         /// <param name="Mode">Access mode</param>
         public void Socket(string Path, uint User, uint Group, uint Mode) =>
-            AddNestedNode(Path, () => new Builder.Nodes.Socket(Path, User, Group, Mode));
+            AddNestedNode(Path, () => new Builder.Nodes.Socket(Path, User, Group, Mode, BigEndian));
 
         /// <summary>
         /// Create symlink
@@ -857,6 +898,6 @@ namespace NyaFs.Filesystem.SquashFs
         /// <param name="Group">Owner group</param>
         /// <param name="Mode">Access mode</param>
         public void SymLink(string Path, string Target, uint User, uint Group, uint Mode) =>
-            AddNestedNode(Path, () => new Builder.Nodes.SymLink(Path, User, Group, Mode, Target));
+            AddNestedNode(Path, () => new Builder.Nodes.SymLink(Path, User, Group, Mode, Target, BigEndian));
     }
 }

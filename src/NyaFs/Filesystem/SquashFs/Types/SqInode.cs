@@ -7,7 +7,7 @@ namespace NyaFs.Filesystem.SquashFs.Types
 {
     class SqInode : SqStruct
     {
-        public SqInode(long Size) : base(Size)
+        public SqInode(long Size, bool BigEndian = false) : base(Size, BigEndian)
         {
 
         }

@@ -10,7 +10,7 @@ namespace NyaFs.Filesystem.SquashFs.Types
     {
         public string Path = "";
 
-        public SqFragmentBlockEntry(string Path, ulong Start, uint Size, bool Compressed) : base(0x10)
+        public SqFragmentBlockEntry(string Path, ulong Start, uint Size, bool Compressed, bool BigEndian = false) : base(0x10, BigEndian)
         { 
             this.Path = Path;
             this.Start = Start;

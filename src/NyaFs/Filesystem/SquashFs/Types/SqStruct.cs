@@ -12,8 +12,9 @@ namespace NyaFs.Filesystem.SquashFs.Types
     {
         protected readonly bool BigEndian;
 
-        protected SqStruct(long Size) : base(Size)
+        protected SqStruct(long Size, bool BigEndian = false) : base(Size)
         {
+            this.BigEndian = BigEndian;
         }
 
         protected SqStruct(byte[] Data, long Offset, long Size, bool BigEndian = false) : base(Data, Offset, Size)

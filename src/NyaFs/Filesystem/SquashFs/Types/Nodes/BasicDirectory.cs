@@ -11,7 +11,7 @@ namespace NyaFs.Filesystem.SquashFs.Types.Nodes
         /// </summary>
         internal readonly bool IsExtended;
 
-        public BasicDirectory(uint Mode, uint User, uint Group, uint DirBlockStart, uint DirBlockOffset, uint HardLinkCount, uint DirEntriesFullSize, uint ParentINodeNumber, uint XAttrId = InvalidXAttr) : base(XAttrId != InvalidXAttr ? 0x28 : 0x20)
+        public BasicDirectory(uint Mode, uint User, uint Group, uint DirBlockStart, uint DirBlockOffset, uint HardLinkCount, uint DirEntriesFullSize, uint ParentINodeNumber, uint XAttrId = InvalidXAttr, bool BigEndian = false) : base(XAttrId != InvalidXAttr ? 0x28 : 0x20, BigEndian)
         {
             IsExtended = XAttrId != InvalidXAttr;
 

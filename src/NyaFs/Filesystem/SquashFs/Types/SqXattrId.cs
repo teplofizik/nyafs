@@ -10,7 +10,7 @@ namespace NyaFs.Filesystem.SquashFs.Types
     /// </summary>
     class SqXattrId : SqStruct
     {
-        public SqXattrId() : base(new byte[0x10], 0, 0x10)
+        public SqXattrId(bool BigEndian = false) : base(new byte[0x10], 0, 0x10, BigEndian)
         {
             Fill(0);
         }

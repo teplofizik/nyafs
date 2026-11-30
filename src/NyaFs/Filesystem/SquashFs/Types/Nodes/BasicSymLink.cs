@@ -14,7 +14,7 @@ namespace NyaFs.Filesystem.SquashFs.Types.Nodes
 
         private static int CalcNodeLength(string Target, bool IsExtended = false) => 0x18 + Target.Length + (IsExtended ? 4 : 0);
 
-        public BasicSymLink(uint Mode, uint User, uint Group, uint HardLinkCount, string Target, uint XAttrId = InvalidXAttr) : base(CalcNodeLength(Target, XAttrId != InvalidXAttr))
+        public BasicSymLink(uint Mode, uint User, uint Group, uint HardLinkCount, string Target, uint XAttrId = InvalidXAttr, bool BigEndian = false) : base(CalcNodeLength(Target, XAttrId != InvalidXAttr), BigEndian)
         {
             IsExtended = XAttrId != InvalidXAttr;
 

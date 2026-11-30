@@ -29,6 +29,8 @@ namespace NyaFs.Filesystem.SquashFs
 
         public uint BlockSize => Superblock.BlockSize;
 
+        public bool IsBigEndian => BigEndian;
+
         public SquashFsReader(byte[] Data) : base(Data)
         {
             BigEndian = DetectBigEndian(Data);

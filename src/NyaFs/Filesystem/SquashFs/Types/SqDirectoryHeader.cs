@@ -7,7 +7,7 @@ namespace NyaFs.Filesystem.SquashFs.Types
 {
     class SqDirectoryHeader : SqStruct
     {
-        public SqDirectoryHeader(uint Count, uint Start, uint INode) : base(new byte[0x0c], 0, 0x0C)
+        public SqDirectoryHeader(uint Count, uint Start, uint INode, bool BigEndian = false) : base(new byte[0x0c], 0, 0x0C, BigEndian)
         {
             this.Count = Count - 1;
             this.Start = Start;

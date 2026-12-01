@@ -250,7 +250,25 @@ namespace NyaFs.ImageFormat
                 return false;
 
             // 1) Compression: unpack and re-run detection on the payload.
-            var Compressor = Plugins.DetectCompressor(Data);
+            // A composite plugin may opt out of this step when its first member is a
+            // compressed stream but the container also contains trailing data.
+            var EarlyComposite = false;
+            foreach (var Image in Plugins.GetImages())
+            {
+                if (!Image.DetectBeforeCompression)
+                    continue;
+                try
+                {
+                    if (ShouldTry(Image, Data, ForceFormat) && Image.DetectImage(Data))
+                    {
+                        EarlyComposite = true;
+                        break;
+                    }
+                }
+                catch { }
+            }
+
+            var Compressor = EarlyComposite ? null : Plugins.DetectCompressor(Data);
             if ((Compressor != null) && Data.CanMaterialize)
             {
                 byte[] Unpacked = null;

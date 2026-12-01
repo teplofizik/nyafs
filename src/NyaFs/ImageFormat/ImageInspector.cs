@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using NyaFs.ImageFormat.Types;
 using NyaFs.ImageFormat.Plugins;
@@ -22,6 +22,17 @@ namespace NyaFs.ImageFormat
         public ImageInspector(Processor.Scripting.ScriptPlugins Plugins)
             : this((PluginRegistry)Plugins)
         {
+        }
+
+        private bool HasEarlyComposite(ImageData Data)
+        {
+            foreach (var Image in Plugins.GetImages())
+            {
+                if (!Image.DetectBeforeCompression)
+                    continue;
+                try { if (Image.DetectImage(Data)) return true; } catch { }
+            }
+            return false;
         }
 
         public ImageInspector(PluginRegistry Plugins)
@@ -63,7 +74,7 @@ namespace NyaFs.ImageFormat
                 return new LocatedImage(Data, Materialize(Data), HintKind, HintFormat, CompressionType.IH_COMP_NONE, HintInfo);
 
             // Compression is transparent: unpack and search inside.
-            var Compressor = Plugins.DetectCompressor(Data);
+            var Compressor = HasEarlyComposite(Data) ? null : Plugins.DetectCompressor(Data);
             if ((Compressor != null) && Data.CanMaterialize)
             {
                 byte[] Unpacked = null;
@@ -160,7 +171,7 @@ namespace NyaFs.ImageFormat
                 return;
 
             // Compression is packaging: unpack transparently and keep the same path.
-            var Compressor = Plugins.DetectCompressor(Data);
+            var Compressor = HasEarlyComposite(Data) ? null : Plugins.DetectCompressor(Data);
             if ((Compressor != null) && Data.CanMaterialize)
             {
                 byte[] Unpacked = null;

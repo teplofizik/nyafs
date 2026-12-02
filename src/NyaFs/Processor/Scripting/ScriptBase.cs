@@ -50,6 +50,8 @@ namespace NyaFs.Processor.Scripting
             Add(new Commands.Set());
             Add(new Commands.Pkg());
             Add(new Commands.Export());
+            Add(new Commands.Hash());
+            Add(new Commands.Remove());
             Add(new Commands.Info());
             Add(new Commands.KernelCmd());
             Add(new Commands.Inspect());

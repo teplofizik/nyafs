@@ -66,7 +66,7 @@ namespace NyaFs.ImageFormat
         }
 
         private static byte[] Materialize(ImageData Data) =>
-            (Data == null) || !Data.CanMaterialize ? null : Data.Raw;
+            (Data == null) || !Data.CanMaterialize ? null : Data.Materialize();
 
         private LocatedImage LocateNode(ImageData Data, string Target, ImageKind HintKind, string HintFormat, Types.ImageInfo HintInfo)
         {
@@ -162,7 +162,7 @@ namespace NyaFs.ImageFormat
             {
                 // Keep small payloads as byte[] (used by plans); huge ones stay views.
                 if (Data.CanMaterialize)
-                    Node.Raw = Data.Raw;
+                    Node.Raw = Data.Materialize();
                 else
                     Node.Source = Data;
             }

@@ -185,7 +185,7 @@ namespace NyaFs.ImageFormat.Plugins.Base
         /// override this to support images larger than a byte[].
         /// </summary>
         public virtual Elements.Fs.Reader.Reader GetFilesystemReader(ImageData Data) =>
-            GetFilesystemReader(Data.Raw);
+            GetFilesystemReader(Data.Materialize());
 
         /// <summary>
         /// Get writer

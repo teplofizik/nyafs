@@ -291,7 +291,7 @@ namespace NyaFs.ImageFormat
                 RawTried = true;
                 if (!Data.CanMaterialize)
                     return null;
-                try { Raw = Data.Raw; } catch { Raw = null; }
+                try { Raw = Data.Materialize(); } catch { Raw = null; }
                 return Raw;
             }
 

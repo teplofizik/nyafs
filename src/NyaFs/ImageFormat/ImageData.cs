@@ -45,6 +45,30 @@ namespace NyaFs.ImageFormat
         /// <summary>Backing array without materializing a store view (may be null).</summary>
         public byte[] RawOrNull => RawData;
 
+        private byte[] Materialized;
+
+        /// <summary>
+        /// Payload of this view as one array (cached). Unlike <see cref="Raw"/> — which is the
+        /// backing array and ignores <see cref="Offset"/> — this returns exactly
+        /// <c>[Offset, Offset + Length)</c>, so byte[]-based readers can use it for sub-images.
+        /// </summary>
+        public byte[] Materialize()
+        {
+            if (Materialized != null)
+                return Materialized;
+
+            if (RawData != null)
+            {
+                if ((Offset == 0) && (Length == RawData.Length))
+                    return Materialized = RawData;
+
+                return Materialized = ReadArray(0, Length);
+            }
+
+            // Store view: Raw already materializes this window (Offset is always 0).
+            return Materialized = Raw;
+        }
+
         /// <summary>Backing store for ranges that are not memory-backed (may be null).</summary>
         public NyaFs.Filesystem.Universal.IRandomAccessStore Store => StoreData;
 

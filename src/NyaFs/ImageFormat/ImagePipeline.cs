@@ -234,20 +234,21 @@ namespace NyaFs.ImageFormat
         /// <see cref="CompositeImagePlugin"/> methods return null, so materializing the image
         /// (a copy for windowed children) just to get null would waste memory.
         /// </summary>
-        private static readonly System.Collections.Generic.Dictionary<Type, bool> ByteReaderCache =
-            new System.Collections.Generic.Dictionary<Type, bool>();
+        private static readonly System.Collections.Generic.Dictionary<(Type Type, string Name), bool> ByteReaderCache =
+            new System.Collections.Generic.Dictionary<(Type Type, string Name), bool>();
 
         private static bool HasByteReader(CompositeImagePlugin Plugin, string Name)
         {
             var T = Plugin.GetType();
             lock (ByteReaderCache)
             {
-                if (ByteReaderCache.TryGetValue(T, out var Cached))
+                var Key = (T, Name);
+                if (ByteReaderCache.TryGetValue(Key, out var Cached))
                     return Cached;
 
                 var Method = T.GetMethod(Name, new[] { typeof(byte[]) });
                 var Result = (Method != null) && (Method.DeclaringType != typeof(CompositeImagePlugin));
-                ByteReaderCache[T] = Result;
+                ByteReaderCache[Key] = Result;
                 return Result;
             }
         }

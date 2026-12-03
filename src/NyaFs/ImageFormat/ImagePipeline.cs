@@ -229,6 +229,29 @@ namespace NyaFs.ImageFormat
             return false;
         }
 
+        /// <summary>
+        /// Whether the composite plugin actually implements a byte[] reader. The default
+        /// <see cref="CompositeImagePlugin"/> methods return null, so materializing the image
+        /// (a copy for windowed children) just to get null would waste memory.
+        /// </summary>
+        private static readonly System.Collections.Generic.Dictionary<Type, bool> ByteReaderCache =
+            new System.Collections.Generic.Dictionary<Type, bool>();
+
+        private static bool HasByteReader(CompositeImagePlugin Plugin, string Name)
+        {
+            var T = Plugin.GetType();
+            lock (ByteReaderCache)
+            {
+                if (ByteReaderCache.TryGetValue(T, out var Cached))
+                    return Cached;
+
+                var Method = T.GetMethod(Name, new[] { typeof(byte[]) });
+                var Result = (Method != null) && (Method.DeclaringType != typeof(CompositeImagePlugin));
+                ByteReaderCache[T] = Result;
+                return Result;
+            }
+        }
+
         private bool LooksRecognized(ImageData Data)
         {
             if (Data == null)
@@ -336,7 +359,7 @@ namespace NyaFs.ImageFormat
                     }
                 }
 
-                var KernelReader = Image.GetKernelReader(GetRaw());
+                var KernelReader = HasByteReader(Image, "GetKernelReader") ? Image.GetKernelReader(GetRaw()) : null;
                 if (KernelReader != null)
                 {
                     var Dst = GetKernel();
@@ -348,7 +371,7 @@ namespace NyaFs.ImageFormat
                     }
                 }
 
-                var FsReader = Image.GetFilesystemReader(GetRaw());
+                var FsReader = HasByteReader(Image, "GetFilesystemReader") ? Image.GetFilesystemReader(GetRaw()) : null;
                 if (FsReader != null)
                 {
                     var Dst = GetFs();
@@ -360,7 +383,7 @@ namespace NyaFs.ImageFormat
                     }
                 }
 
-                var DtbReader = Image.GetDtbReader(GetRaw());
+                var DtbReader = HasByteReader(Image, "GetDtbReader") ? Image.GetDtbReader(GetRaw()) : null;
                 if (DtbReader != null)
                 {
                     var Dst = GetDtb();

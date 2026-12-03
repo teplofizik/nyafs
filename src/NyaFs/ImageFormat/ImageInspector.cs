@@ -160,9 +160,16 @@ namespace NyaFs.ImageFormat
 
             if ((Node.Raw == null) && (Node.Source == null))
             {
-                // Keep small payloads as byte[] (used by plans); huge ones stay views.
-                if (Data.CanMaterialize)
-                    Node.Raw = Data.Materialize();
+                // Keep byte[] payloads for plans without copying: a memory-backed
+                // sub-range (child window) is kept as a view, because copying every
+                // child at once would double the image size. Readers that need bytes
+                // call ImageData.Materialize() only when they actually load it.
+                var Backing = Data.RawOrNull;
+                var IsWindow = (Backing != null) &&
+                    ((Data.Offset != 0) || (Data.Length != Backing.Length));
+
+                if (Data.CanMaterialize && !IsWindow)
+                    Node.Raw = Data.Raw;
                 else
                     Node.Source = Data;
             }

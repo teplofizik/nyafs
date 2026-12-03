@@ -1,4 +1,5 @@
 using NyaFs.ImageFormat;
+using NyaFs.Processor.Scripting.Configs;
 using NyaFs.Processor.Scripting.Helper;
 using System;
 using System.Collections.Generic;
@@ -17,16 +18,17 @@ namespace NyaFs.Processor.Scripting.Commands
             AddConfig(new ScriptArgsConfig(0, new ScriptArgsParam[] {
                 new Params.LocalPathScriptArgsParam()
             }));
-            AddConfig(new ScriptArgsConfig(1, new ScriptArgsParam[] {
-                new Params.LocalPathScriptArgsParam(),
-                new Params.StringScriptArgsParam("option")
-            }));
+            AddConfig(new AnyConfig(1));
         }
 
         public override ScriptStep Get(ScriptArgs Args)
         {
             string Path = null;
             HashKind? Hash = null;
+            var Analyze = false;
+            var Entropy = false;
+            var Strings = false;
+            var Magic = false;
             string Error = null;
 
             foreach (var Arg in Args.RawArgs)
@@ -48,11 +50,19 @@ namespace NyaFs.Processor.Scripting.Commands
                     Hash = HashKind.Sha1;
                 else if (Arg == "--md5")
                     Hash = HashKind.Md5;
+                else if (Arg == "--analyze")
+                    Analyze = Entropy = Strings = Magic = true;
+                else if (Arg == "--entropy")
+                    Entropy = true;
+                else if (Arg == "--strings")
+                    Strings = true;
+                else if (Arg == "--magic")
+                    Magic = true;
                 else if (Path == null)
                     Path = Arg;
             }
 
-            return new InspectScriptStep(Path, Hash, Error);
+            return new InspectScriptStep(Path, Hash, Error, Analyze, Entropy, Strings, Magic);
         }
 
         public class InspectScriptStep : ScriptStep
@@ -60,12 +70,21 @@ namespace NyaFs.Processor.Scripting.Commands
             private string Path;
             private HashKind? Hash;
             private string Error;
+            private bool Analyze;
+            private bool Entropy;
+            private bool Strings;
+            private bool Magic;
 
-            public InspectScriptStep(string Path, HashKind? Hash = null, string Error = null) : base("inspect")
+            public InspectScriptStep(string Path, HashKind? Hash = null, string Error = null,
+                bool Analyze = false, bool Entropy = false, bool Strings = false, bool Magic = false) : base("inspect")
             {
                 this.Path = Path;
                 this.Hash = Hash;
                 this.Error = Error;
+                this.Analyze = Analyze;
+                this.Entropy = Entropy;
+                this.Strings = Strings;
+                this.Magic = Magic;
             }
 
             public override ScriptStepResult Exec(ImageProcessor Processor)
@@ -84,14 +103,15 @@ namespace NyaFs.Processor.Scripting.Commands
                 var Inspector = new ImageInspector(Processor.Plugins);
                 var Root = Inspector.Inspect(System.IO.Path.GetFileName(Filename), Data, Filename);
 
-                Dump(Root, 0, Hash);
+                Dump(Root, 0, Hash, Analyze, Entropy, Strings, Magic);
 
                 Data.Dispose();
 
                 return new ScriptStepResult(ScriptStepStatus.Ok, "Image inspected.");
             }
 
-            private void Dump(ImageNode Node, int Indent, HashKind? Hash)
+            private void Dump(ImageNode Node, int Indent, HashKind? Hash,
+                bool Analyze, bool Entropy, bool Strings, bool Magic)
             {
                 var Pad = new string(' ', Indent * 2);
                 var Label = (Node.Path.Length == 0) ? $"{Node.Name} (root)" : Node.Path;
@@ -115,22 +135,33 @@ namespace NyaFs.Processor.Scripting.Commands
                     Log.Write(0, $"{Pad}  {String.Join(", ", Options)}");
                 }
 
-                if (Hash.HasValue)
-                {
-                    var Data = Node.Source;
-                    if ((Data == null) && (Node.Raw != null))
-                        Data = new ImageData(Node.Raw);
+                var Data = Node.Source;
+                if ((Data == null) && (Node.Raw != null))
+                    Data = new ImageData(Node.Raw);
 
-                    if (Data != null)
+                if (Hash.HasValue && (Data != null))
+                {
+                    var Value = HashHelper.HashImageData(Data, Hash.Value);
+                    if (Value != null)
+                        Log.Write(0, $"{Pad}  {HashHelper.Name(Hash.Value)}={Value}");
+                }
+
+                if ((Analyze || Entropy || Strings || Magic) && (Data != null))
+                {
+                    var Stats = BlobAnalyzer.Analyze(Data);
+                    if (Stats != null)
                     {
-                        var Value = HashHelper.HashImageData(Data, Hash.Value);
-                        if (Value != null)
-                            Log.Write(0, $"{Pad}  {HashHelper.Name(Hash.Value)}={Value}");
+                        if (Analyze || Entropy)
+                            Log.Write(0, $"{Pad}  entropy={Stats.Entropy:0.000} (sample {Stats.Sampled} bytes)");
+                        if (Analyze || Strings)
+                            Log.Write(0, $"{Pad}  strings={Stats.Strings}, printable={Stats.Printable:P1}");
+                        if (Analyze || Magic)
+                            Log.Write(0, $"{Pad}  magic={Stats.Magic}");
                     }
                 }
 
                 foreach (var Child in Node.Children)
-                    Dump(Child, Indent + 1, Hash);
+                    Dump(Child, Indent + 1, Hash, Analyze, Entropy, Strings, Magic);
             }
         }
     }

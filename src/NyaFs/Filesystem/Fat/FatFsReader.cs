@@ -11,7 +11,7 @@ namespace NyaFs.Filesystem.Fat
     /// FAT12/FAT16/FAT32 reader: parses the BPB and FAT, resolves paths and reads
     /// directory entries (8.3 + VFAT long names) and file contents.
     /// </summary>
-    public class FatFsReader : IFilesystemReader
+    public class FatFsReader : IFilesystemReader, IDirectoryIdentity
     {
         public readonly int BytesPerSec;
         public readonly int SecPerClus;
@@ -183,7 +183,7 @@ namespace NyaFs.Filesystem.Fat
             for (int i = 0; i < 8; i++)
             {
                 byte c = D[Off + i];
-                if (c == 0x20) break;
+                if ((c == 0x20) || (c == 0x00)) break;
                 if ((i == 0) && (c == 0x05)) c = 0xE5;
                 Base.Append((char)c);
             }
@@ -192,7 +192,7 @@ namespace NyaFs.Filesystem.Fat
             for (int i = 8; i < 11; i++)
             {
                 byte c = D[Off + i];
-                if (c == 0x20) break;
+                if ((c == 0x20) || (c == 0x00)) break;
                 Ext.Append((char)c);
             }
 
@@ -288,6 +288,16 @@ namespace NyaFs.Filesystem.Fat
             return ParseDirectory(Data);
         }
 
+        private static bool LooksLikeDirectory(List<DirEntry> Entries)
+        {
+            var Limit = Math.Min(Entries.Count, 4);
+            for (var I = 0; I < Limit; I++)
+                if (Entries[I].Name == ".")
+                    return true;
+
+            return false;
+        }
+
         private static bool NameEquals(string A, string B) => string.Equals(A, B, StringComparison.OrdinalIgnoreCase);
 
         private DirEntry Find(UInt32 Cluster, bool IsRoot, string Name)
@@ -307,6 +317,11 @@ namespace NyaFs.Filesystem.Fat
             if (string.IsNullOrEmpty(Path) || (Path == "/") || (Path == "."))
                 return true;
 
+            // A back-link between directories (or a corrupt entry pointing to an
+            // ancestor) makes the recursive exporter follow the same cluster forever.
+            // Track the clusters along this path and reject a repeat.
+            var Seen = new HashSet<uint> { Cluster };
+
             foreach (var Part in Path.Trim('/').Split('/'))
             {
                 if (Part.Length == 0)
@@ -319,6 +334,9 @@ namespace NyaFs.Filesystem.Fat
                 Entry = E;
                 Cluster = E.Cluster;
                 IsRoot = false;
+
+                if (E.IsDir && !Seen.Add(Cluster))
+                    return false;
             }
 
             return true;
@@ -334,8 +352,16 @@ namespace NyaFs.Filesystem.Fat
             if ((Self != null) && !Self.IsDir)
                 return null;
 
+            var Entries = ReadDirectory(Cluster, IsRoot);
+
+            // A FAT directory always starts with "." (and ".."). Vendor tools can
+            // leave file data behind a directory attribute; without this check the
+            // recursive importer treats arbitrary clusters as directories.
+            if (!IsRoot && !LooksLikeDirectory(Entries))
+                return null;
+
             var Res = new List<FilesystemEntry>();
-            foreach (var E in ReadDirectory(Cluster, IsRoot))
+            foreach (var E in Entries)
             {
                 if (E.IsVolume)
                     continue;
@@ -348,6 +374,17 @@ namespace NyaFs.Filesystem.Fat
             }
 
             return Res.ToArray();
+        }
+
+        public string GetDirectoryIdentity(string Path)
+        {
+            if (!TryResolve(Path, out var Self, out uint Cluster, out bool IsRoot))
+                return null;
+
+            if ((Self != null) && !Self.IsDir)
+                return null;
+
+            return IsRoot ? "fat-root" : ("fat-" + Cluster);
         }
 
         public byte[] Read(string Path)

@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Text;
 
@@ -25,7 +26,12 @@ namespace NyaFs.ImageFormat.Elements.Fs.Reader
         /// <param name="Dst"></param>
         public override void ReadToFs(LinuxFilesystem Dst)
         {
-            ImportDir(Dst.Fs.Root, "/");
+            var Visited = new HashSet<string>(StringComparer.Ordinal);
+            var RootIdentity = (FsReader as Filesystem.Universal.IDirectoryIdentity)?.GetDirectoryIdentity("/");
+            if (RootIdentity != null)
+                Visited.Add(RootIdentity);
+
+            ImportDir(Dst.Fs.Root, "/", 0, Visited);
 
             // Preserve the root directory's own owner/permissions when the reader can report them.
             if ((FsReader is Filesystem.Universal.IRootFsInfo RootInfo) &&
@@ -61,8 +67,13 @@ namespace NyaFs.ImageFormat.Elements.Fs.Reader
             }
         }
 
-        private void ImportDir(Filesystem.Universal.Items.Dir Dir, string Path)
+        private void ImportDir(Filesystem.Universal.Items.Dir Dir, string Path, int Depth, HashSet<string> Visited)
         {
+            // Corrupt or deliberately back-linked directory entries can make the
+            // recursive walk unbounded. Real filesystem trees are far shallower.
+            if (Depth > 64)
+                return;
+
             var Elements = FsReader.ReadDir(Path);
             if (Elements == null)
                 return;
@@ -78,7 +89,10 @@ namespace NyaFs.ImageFormat.Elements.Fs.Reader
                             var SubDir = new Filesystem.Universal.Items.Dir(E.Path, E.User, E.Group, E.HexMode);
                             Dir.Items.Add(SubDir);
                             Created = SubDir;
-                            ImportDir(SubDir, E.Path);
+
+                            var Identity = (FsReader as Filesystem.Universal.IDirectoryIdentity)?.GetDirectoryIdentity(E.Path);
+                            if ((Identity == null) || Visited.Add(Identity))
+                                ImportDir(SubDir, E.Path, Depth + 1, Visited);
                         }
                         break;
                     case Filesystem.Universal.Types.FilesystemItemType.File:

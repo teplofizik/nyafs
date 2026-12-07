@@ -31,6 +31,8 @@ namespace NyaFs.ImageFormat.Types
         Xfs,
         Minix,
         Ntfs,
-        Hfs
+        Hfs,
+        Jeefs,
+        Jfs
     }
 }

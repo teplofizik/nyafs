@@ -47,6 +47,8 @@ namespace NyaFs.ImageFormat.Plugins
             new YaffsFilesystemPlugin(),
             new JffsFilesystemPlugin(),
             new XfsFilesystemPlugin(),
+            new JfsFilesystemPlugin(),
+            new Jfs2FilesystemPlugin(),
             new MinixFilesystemPlugin(),
             new NtfsFilesystemPlugin(),
             new HfsFilesystemPlugin()

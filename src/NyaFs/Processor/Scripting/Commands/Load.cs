@@ -17,7 +17,7 @@ namespace NyaFs.Processor.Scripting.Commands
                 new string[] { "raw", "gz", "gzip", "lzma", "lz4", "bz2", "lzo", "zstd", "bzip2", "legacy", "fit", "android", "zimage", "image", "cimg" }));
 
             AddConfig(new Configs.ImageScriptArgsConfig(1, "ramfs",
-                new string[] { "cpio", "gz", "gzip", "lzma", "lz4", "bz2", "lzo", "zstd", "bzip2", "fit", "android", "legacy", "ext2", "squashfs", "cramfs", "romfs", "iso9660", "iso", "exfat", "minix", "erofs", "cimg" }));
+                new string[] { "cpio", "gz", "gzip", "lzma", "lz4", "bz2", "lzo", "zstd", "bzip2", "fit", "android", "legacy", "ext2", "squashfs", "cramfs", "romfs", "iso9660", "iso", "exfat", "minix", "hfs", "erofs", "cimg" }));
 
             AddConfig(new Configs.ImageScriptArgsConfig(2, "devtree",
                 new string[] { "dtb", "gz", "gzip", "lzma", "lz4", "bz2", "lzo", "zstd", "bzip2", "fit" }));

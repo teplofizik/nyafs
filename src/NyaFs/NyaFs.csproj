@@ -8,7 +8,7 @@
 		<RepositoryUrl>https://github.com/teplofizik/NyaFS.git</RepositoryUrl>
 		<PackageLicenseExpression>MIT</PackageLicenseExpression>
 		<LangVersion>latest</LangVersion>
-    <Version>1.10.1</Version>
+    <Version>1.11.0</Version>
 		<PackageReadmeFile>README.md</PackageReadmeFile>
 	</PropertyGroup>
 
@@ -41,6 +41,14 @@
 		<AssemblyAttribute Include="System.Runtime.CompilerServices.InternalsVisibleTo">
 			<_Parameter1>NyaFsTests</_Parameter1>
 		</AssemblyAttribute>
+	</ItemGroup>
+
+	<ItemGroup>
+		<EmbeddedResource Include="Filesystem\Ntfs\Resources\attrdef.bin.gz" LogicalName="NyaFs.Filesystem.Ntfs.attrdef.bin.gz" />
+		<EmbeddedResource Include="Filesystem\Ntfs\Resources\upcase.bin.gz" LogicalName="NyaFs.Filesystem.Ntfs.upcase.bin.gz" />
+		<EmbeddedResource Include="Filesystem\Ntfs\Resources\secure_sds.bin.gz" LogicalName="NyaFs.Filesystem.Ntfs.secure_sds.bin.gz" />
+		<EmbeddedResource Include="Filesystem\Ntfs\Resources\secure_sii_indexroot.bin.gz" LogicalName="NyaFs.Filesystem.Ntfs.secure_sii_indexroot.bin.gz" />
+		<EmbeddedResource Include="Filesystem\Ntfs\Resources\secure_sdh_indexroot.bin.gz" LogicalName="NyaFs.Filesystem.Ntfs.secure_sdh_indexroot.bin.gz" />
 	</ItemGroup>
 
 	<ItemGroup>

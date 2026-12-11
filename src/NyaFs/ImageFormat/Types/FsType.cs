@@ -33,6 +33,7 @@ namespace NyaFs.ImageFormat.Types
         Ntfs,
         Hfs,
         Jeefs,
-        Jfs
+        Jfs,
+        HfsPlus
     }
 }

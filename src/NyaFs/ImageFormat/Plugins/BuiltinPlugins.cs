@@ -51,7 +51,8 @@ namespace NyaFs.ImageFormat.Plugins
             new Jfs2FilesystemPlugin(),
             new MinixFilesystemPlugin(),
             new NtfsFilesystemPlugin(),
-            new HfsFilesystemPlugin()
+            new HfsFilesystemPlugin(),
+            new HfsPlusFilesystemPlugin()
         };
 
         public static readonly Base.KernelPlugin[] Kernels = new Base.KernelPlugin[]

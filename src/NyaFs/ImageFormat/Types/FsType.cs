@@ -35,6 +35,7 @@ namespace NyaFs.ImageFormat.Types
         Jeefs,
         Jfs,
         HfsPlus,
-        Ocfs2
+        Ocfs2,
+        Gfs2
     }
 }

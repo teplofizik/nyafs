@@ -18,11 +18,14 @@ namespace NyaFs.Filesystem.Xfs
     /// sectors, 512-byte inodes, 2 allocation groups, a 1024-block internal log
     /// at the start of the last AG, 4 AGFL blocks per AG and 64-inode chunks.
     ///
-    /// Every file has a single contiguous extent (the inline extent list is
-    /// used, so up to 21 extents would fit, but the planner allocates one run).
-    /// Directories are written shortform when they fit, otherwise as one
-    /// single-block (XDB3) directory. Larger directories and multi-extent files
-    /// are rejected by <see cref="CheckFilesystem"/>.
+    /// Data forks: inline/shortform, extent lists (up to the inode literal
+    /// capacity) and bmbt (BMA3) leaves for longer extent lists. Files may span
+    /// several allocation groups. Directories use shortform, a single XDB3
+    /// block, XDD3 data blocks with one leaf1 block, or the node/leafn/free
+    /// format. Symlinks are local while they fit the literal area, otherwise
+    /// remote. Character/block devices, fifos and sockets are supported, as are
+    /// shortform (inline) extended attributes in the user/trusted/security
+    /// namespaces.
     /// </summary>
     public sealed class XfsWriter : Writer
     {
@@ -40,17 +43,26 @@ namespace NyaFs.Filesystem.Xfs
         private const int LogBlocks = 1024;
         private const int LogStartAgBno = 4;
         private const int AgflBlocks = 4;
+        private const int InodeCoreSize = 176;
+        private const int LitinoSize = InodeSize - InodeCoreSize;
+        private const int ShortFormHeaderSize = 6;
         private const int DirDataHeaderSize = 64;
         private const int DirBlockLeafEntrySize = 8;
         private const int DirBlockTailSize = 8;
-        private const int ShortFormHeaderSize = 6;
-        private const int ShortFormMaxSize = InodeSize - 176;
-        private const int InodeCoreSize = 176;
+        private const int DirLeafAreaOffset = 8388608;
+        private const int DirFreeAreaOffset = 16777216;
+        private const int DirDataCapacity = BlockSize - DirDataHeaderSize - 8;
+        private const int DirLeafEntryCapacity = (BlockSize - 64) / DirBlockLeafEntrySize;
+        private const int DirNodeEntryCapacity = (BlockSize - 64) / 8;
+        private const int DirFreeBestCapacity = (BlockSize - 64) / 2;
+        private const int BmbtLeafRecordCapacity = (BlockSize - 72) / 16;
+        private const int AttrShortFormMinForkBytes = 144;
         private const long MinimumImageSize = 32L << 20;
         private const long MaximumImageSize = 0x7FF00000L;
         private const int MaxShortBtreeRecords = (BlockSize - 56) / 8;
         private const int MaxInobtRecords = (BlockSize - 56) / 16;
         private const int MaxFreeExtents = MaxShortBtreeRecords;
+        private const int BmbtLongHeaderSize = 72;
 
         private const uint SbMagic = 0x58465342;   // XFSB
         private const uint AgfMagic = 0x58414746;  // XAGF
@@ -59,19 +71,42 @@ namespace NyaFs.Filesystem.Xfs
         private const uint BnoMagic = 0x41423342;  // AB3B
         private const uint CntMagic = 0x41423343;  // AB3C
         private const uint InobtMagic = 0x49414233; // IAB3
+        private const uint BmbtMagic = 0x424d4133;  // BMA3
         private const uint DirBlockMagic = 0x58444233; // XDB3
+        private const uint DirDataMagic = 0x58444433;  // XDD3
+        private const uint DirFreeMagic = 0x58444633;  // XDF3
+        private const ushort DirLeaf1Magic = 0x3DF1;
+        private const ushort DirLeafNMagic = 0x3DFF;
+        private const ushort DirNodeMagic = 0x3EBE;
         private const ushort InodeMagic = 0x494E;  // IN
 
         private const int DirFtypeFile = 1;
         private const int DirFtypeDir = 2;
+        private const int DirFtypeChar = 3;
+        private const int DirFtypeBlock = 4;
+        private const int DirFtypeFifo = 5;
+        private const int DirFtypeSocket = 6;
+        private const int DirFtypeSymLink = 7;
 
-        private const int DiFlagRealtime = 0x0004;
+        private const byte AttrFlagRoot = 0x02;
+        private const byte AttrFlagSecure = 0x04;
 
         private static readonly byte[] VolumeUuid =
         {
             0x4E, 0x79, 0x61, 0x46, 0x73, 0x58, 0x66, 0x73,
             0x5F, 0x76, 0x35, 0x5F, 0x00, 0x00, 0x00, 0x01
         };
+
+        private enum NodeKind
+        {
+            File,
+            Directory,
+            SymLink,
+            Character,
+            Block,
+            Fifo,
+            Socket
+        }
 
         private sealed class PlanException : Exception
         {
@@ -83,28 +118,69 @@ namespace NyaFs.Filesystem.Xfs
             }
         }
 
+        private sealed class Extent
+        {
+            public ulong StartOff;
+            public ulong StartBlock;
+            public uint Blocks;
+        }
+
+        private sealed class AttrInfo
+        {
+            public string Name;      // suffix stored on disk
+            public byte[] NameBytes;
+            public byte[] Value;
+            public byte Flags;
+        }
+
         private sealed class Node
         {
             public string Name;
             public string Path;
-            public bool IsDir;
+            public NodeKind Kind;
             public uint Mode;
             public uint Uid;
             public uint Gid;
             public DateTime Modified;
             public DateTime Created;
-            public byte[] Content;
+            public byte[] Content;       // file data or remote symlink target
+            public byte[] LinkTarget;    // local symlink target
+            public uint Rdev;
             public Node Parent;
             public readonly List<Node> Children = new List<Node>();
 
             public uint Ino;
             public int Nlink;
+
+            // attributes
+            public readonly List<AttrInfo> Attrs = new List<AttrInfo>();
+            public int AttrServiceBytes;
+            public int AttrBytes;
+            public int ForkOff;
+            public int DataForkBytes;
+            public bool HasAttrs;
+
+            // directory layout
             public bool ShortForm;
             public int SfSize;
-            public List<DirEntryInfo> Entries;
+            public int DirFormat;        // 0 shortform, 1 XDB3, 2 leaf1, 3 node
+            public List<List<DirEntryInfo>> DataBlocks;
+            public List<DirEntryInfo> AllEntries;
+            public List<List<DirEntryInfo>> LeafGroups;
+            public int DataBlockCount;
+            public int LeafCount;
+            public int FreeBlockCount;
+            public int LeafAreaBlocks;
 
-            public ulong DataFsb;
-            public int DataBlocks;
+            // data areas
+            public readonly List<Extent> Extents = new List<Extent>();
+            public readonly List<ulong> BmbtFsbs = new List<ulong>();
+            public int BmbtLeafCount;
+
+            public int DataFormat;       // 0 dev, 1 local, 2 extents, 3 btree
+            public long DiSize;
+            public int DiNextents;
+            public int DiNblocks;
         }
 
         private sealed class DirEntryInfo
@@ -113,11 +189,12 @@ namespace NyaFs.Filesystem.Xfs
             public byte[] NameBytes;
             public uint Ino;
             public int Ftype;
-            public int SfEntrySize;
-            public int BlockEntrySize;
-            public int VirtualOffset;
-            public int Offset;
             public uint Hash;
+            public int SfEntrySize;
+            public int SfVirtualOffset;
+            public int BlockEntrySize;
+            public int BlockIndex;
+            public int BlockOffset;
         }
 
         private sealed class Chunk
@@ -135,6 +212,7 @@ namespace NyaFs.Filesystem.Xfs
         }
 
         private readonly long VolumeBytes;
+        private readonly int MaxRunBlocks;
 
         private long ImageBytes;
         private uint AgBlocks;
@@ -160,9 +238,19 @@ namespace NyaFs.Filesystem.Xfs
         private uint TotalInodes;
         private uint TotalFreeInodes;
 
-        public XfsWriter(long VolumeBytes)
+        public XfsWriter(long VolumeBytes) : this(VolumeBytes, 0)
+        {
+        }
+
+        /// <summary>
+        /// Test hook: cap the number of blocks in one allocation run so that the
+        /// multi-extent / bmbt code paths can be exercised deterministically.
+        /// 0 means "no cap" (normal behaviour).
+        /// </summary>
+        internal XfsWriter(long VolumeBytes, int MaxRunBlocks)
         {
             this.VolumeBytes = VolumeBytes;
+            this.MaxRunBlocks = MaxRunBlocks;
         }
 
         public override bool HasRawStreamData => Image != null;
@@ -281,7 +369,7 @@ namespace NyaFs.Filesystem.Xfs
             InitBitmaps();
             AllocateChunks();
             AssignInodes();
-            PrepareDirectories();
+            PrepareForks();
             AllocateData();
             BuildFreeSpace();
         }
@@ -330,7 +418,7 @@ namespace NyaFs.Filesystem.Xfs
             {
                 Name = "",
                 Path = "",
-                IsDir = true,
+                Kind = NodeKind.Directory,
                 Mode = Fs.Fs.Root.FullMode,
                 Uid = Fs.Fs.Root.User,
                 Gid = Fs.Fs.Root.Group,
@@ -338,24 +426,37 @@ namespace NyaFs.Filesystem.Xfs
                 Modified = Fs.Fs.Root.Modified
             };
 
+            CopyAttrs(Fs.Fs.Root, Root);
             Nodes.Add(Root);
             CollectDir(Fs.Fs.Root, Root);
 
             foreach (var Node in Nodes)
             {
-                if (!Node.IsDir)
+                if (Node.Kind != NodeKind.Directory)
                     continue;
 
                 int Subdirs = 0;
                 foreach (var Child in Node.Children)
-                    if (Child.IsDir)
+                    if (Child.Kind == NodeKind.Directory)
                         Subdirs++;
                 Node.Nlink = 2 + Subdirs;
             }
 
             foreach (var Node in Nodes)
-                if (!Node.IsDir)
+                if (Node.Kind != NodeKind.Directory)
                     Node.Nlink = 1;
+        }
+
+        private static void CopyAttrs(FilesystemItem Item, Node Target)
+        {
+            if ((Item?.Xattrs == null) || (Item.Xattrs.Count == 0))
+                return;
+
+            var Keys = new List<string>(Item.Xattrs.Keys);
+            Keys.Sort(StringComparer.Ordinal);
+
+            foreach (var Key in Keys)
+                Target.Attrs.Add(new AttrInfo { Name = Key, Value = Item.Xattrs[Key] ?? Array.Empty<byte>() });
         }
 
         private void CollectDir(Dir Dir, Node Parent)
@@ -386,17 +487,59 @@ namespace NyaFs.Filesystem.Xfs
                     Modified = Item.Modified
                 };
 
+                CopyAttrs(Item, Node);
+
                 switch (Item.ItemType)
                 {
                     case FilesystemItemType.Directory:
-                        Node.IsDir = true;
+                        Node.Kind = NodeKind.Directory;
                         Parent.Children.Add(Node);
                         Nodes.Add(Node);
                         CollectDir((Dir)Item, Node);
                         break;
 
                     case FilesystemItemType.File:
+                        Node.Kind = NodeKind.File;
                         Node.Content = (Item as FsFile)?.Content ?? Array.Empty<byte>();
+                        Parent.Children.Add(Node);
+                        Nodes.Add(Node);
+                        break;
+
+                    case FilesystemItemType.SymLink:
+                        Node.Kind = NodeKind.SymLink;
+                        Node.LinkTarget = Encoding.UTF8.GetBytes((Item as SymLink)?.Target ?? "");
+                        Parent.Children.Add(Node);
+                        Nodes.Add(Node);
+                        break;
+
+                    case FilesystemItemType.Character:
+                        {
+                            var Dev = (NyaFs.Filesystem.Universal.Items.Char)Item;
+                            Node.Kind = NodeKind.Character;
+                            Node.Rdev = EncodeRdev(Dev.Major, Dev.Minor);
+                            Parent.Children.Add(Node);
+                            Nodes.Add(Node);
+                        }
+                        break;
+
+                    case FilesystemItemType.Block:
+                        {
+                            var Dev = (Block)Item;
+                            Node.Kind = NodeKind.Block;
+                            Node.Rdev = EncodeRdev(Dev.Major, Dev.Minor);
+                            Parent.Children.Add(Node);
+                            Nodes.Add(Node);
+                        }
+                        break;
+
+                    case FilesystemItemType.Fifo:
+                        Node.Kind = NodeKind.Fifo;
+                        Parent.Children.Add(Node);
+                        Nodes.Add(Node);
+                        break;
+
+                    case FilesystemItemType.Socket:
+                        Node.Kind = NodeKind.Socket;
                         Parent.Children.Add(Node);
                         Nodes.Add(Node);
                         break;
@@ -405,6 +548,16 @@ namespace NyaFs.Filesystem.Xfs
                         throw new PlanException($"XFS writer has no entry for {Item.ItemType} ({Name})");
                 }
             }
+        }
+
+        private static uint EncodeRdev(uint Major, uint Minor)
+        {
+            if (Major > 0x3FFF)
+                throw new PlanException("XFS device major number is larger than 14 bits");
+            if (Minor > 0x3FFFF)
+                throw new PlanException("XFS device minor number is larger than 18 bits");
+
+            return (Major << 18) | Minor;
         }
 
         // ------------------------------------------------------------ block layout
@@ -512,60 +665,301 @@ namespace NyaFs.Filesystem.Xfs
             AllocatedInos.Add(66);
         }
 
-        // ------------------------------------------------------------ directories
+        // ------------------------------------------------------------------ forks
 
-        private void PrepareDirectories()
+        private void PrepareForks()
         {
             foreach (var Node in Nodes)
             {
-                if (!Node.IsDir)
-                    continue;
+                PrepareAttributes(Node);
 
-                Node.Entries = new List<DirEntryInfo>();
-                int SfSize = ShortFormHeaderSize;
-                int VirtualOffset = 0x60;
-                int BlockDataEnd = DirDataHeaderSize;
-
-                // Implicit "." and ".." entries consume the first two slots of the
-                // virtual block layout (the shortform offsets assume them).
-                BlockDataEnd += BlockEntrySize(1);   // "."
-                BlockDataEnd += BlockEntrySize(2);   // ".."
-
-                foreach (var Child in Node.Children)
+                switch (Node.Kind)
                 {
-                    var Info = new DirEntryInfo
-                    {
-                        Name = Child.Name,
-                        NameBytes = Encoding.UTF8.GetBytes(Child.Name),
-                        Ino = Child.Ino,
-                        Ftype = Child.IsDir ? DirFtypeDir : DirFtypeFile,
-                        Hash = HashName(Encoding.UTF8.GetBytes(Child.Name))
-                    };
+                    case NodeKind.File:
+                        break;
 
-                    Info.SfEntrySize = 8 + Info.NameBytes.Length;
-                    Info.BlockEntrySize = BlockEntrySize(Info.NameBytes.Length);
-                    Info.VirtualOffset = VirtualOffset;
-                    Info.Offset = BlockDataEnd;
+                    case NodeKind.SymLink:
+                        if (Node.LinkTarget.Length <= Node.DataForkBytes)
+                            Node.DataFormat = 1;
+                        else
+                        {
+                            if (Node.LinkTarget.Length > BlockSize - 56)
+                                throw new PlanException($"XFS remote symlink '{Node.Path}' is longer than 4040 bytes");
 
-                    VirtualOffset += Info.BlockEntrySize;
-                    BlockDataEnd += Info.BlockEntrySize;
-                    SfSize += Info.SfEntrySize;
+                            Node.Content = Node.LinkTarget;
+                        }
+                        break;
 
-                    Node.Entries.Add(Info);
+                    case NodeKind.Directory:
+                        PrepareDirectory(Node);
+                        break;
+
+                    case NodeKind.Character:
+                    case NodeKind.Block:
+                    case NodeKind.Fifo:
+                    case NodeKind.Socket:
+                        Node.DataFormat = 0;
+                        Node.DataForkBytes = 8;
+                        Node.ForkOff = 1;
+                        Node.AttrBytes = LitinoSize - 8;
+                        if (Node.HasAttrs && (Node.AttrServiceBytes > Node.AttrBytes))
+                            throw new PlanException($"XFS attributes of '{Node.Path}' do not fit the device inode");
+                        break;
+                }
+            }
+        }
+
+        private void PrepareAttributes(Node Node)
+        {
+            if (Node.Attrs.Count == 0)
+            {
+                Node.HasAttrs = false;
+                Node.AttrServiceBytes = 0;
+                Node.AttrBytes = 0;
+                Node.ForkOff = 0;
+                Node.DataForkBytes = LitinoSize;
+                return;
+            }
+
+            Node.HasAttrs = true;
+
+            int Total = 4;
+            foreach (var Attr in Node.Attrs)
+            {
+                SplitAttrName(Node.Path, Attr);
+
+                if (Attr.NameBytes.Length > 255)
+                    throw new PlanException($"XFS attribute name '{Attr.Name}' is longer than 255 bytes");
+                if (Attr.Value.Length > 255)
+                    throw new PlanException($"XFS attribute value of '{Attr.Name}' is longer than 255 bytes (shortform only)");
+
+                Total += 3 + Attr.NameBytes.Length + Attr.Value.Length;
+            }
+
+            if (Total > LitinoSize)
+                throw new PlanException($"XFS attribute set of '{Node.Path}' is too large for a shortform attribute fork");
+
+            Node.AttrServiceBytes = Total;
+
+            int AttrBytes = (Total <= AttrShortFormMinForkBytes)
+                ? AttrShortFormMinForkBytes
+                : Align8(Total);
+
+            if (AttrBytes > LitinoSize - 8)
+                throw new PlanException($"XFS attribute set of '{Node.Path}' is too large for a shortform attribute fork");
+
+            Node.AttrBytes = AttrBytes;
+            Node.DataForkBytes = LitinoSize - AttrBytes;
+            Node.ForkOff = Node.DataForkBytes / 8;
+        }
+
+        private static void SplitAttrName(string Path, AttrInfo Attr)
+        {
+            string Name = Attr.Name;
+            string Suffix;
+            byte Flags;
+
+            if (Name.StartsWith("user.", StringComparison.Ordinal))
+            {
+                Suffix = Name.Substring(5);
+                Flags = 0;
+            }
+            else if (Name.StartsWith("trusted.", StringComparison.Ordinal))
+            {
+                Suffix = Name.Substring(8);
+                Flags = AttrFlagRoot;
+            }
+            else if (Name.StartsWith("security.", StringComparison.Ordinal))
+            {
+                Suffix = Name.Substring(9);
+                Flags = AttrFlagSecure;
+            }
+            else
+            {
+                throw new PlanException($"XFS attribute namespace of '{Name}' on '{Path}' is not supported (user./trusted./security.)");
+            }
+
+            if (Suffix.Length == 0)
+                throw new PlanException($"XFS attribute name '{Name}' on '{Path}' has an empty suffix");
+
+            Attr.Name = Suffix;
+            Attr.NameBytes = Encoding.UTF8.GetBytes(Suffix);
+            Attr.Flags = Flags;
+        }
+
+        // ------------------------------------------------------------ directories
+
+        private void PrepareDirectory(Node Dir)
+        {
+            // Children sorted by hash so that data blocks, leaf entries and the
+            // shortform layout are deterministic.
+            var Children = new List<DirEntryInfo>();
+            foreach (var Child in Dir.Children)
+            {
+                var Data = Encoding.UTF8.GetBytes(Child.Name);
+                Children.Add(new DirEntryInfo
+                {
+                    Name = Child.Name,
+                    NameBytes = Data,
+                    Ino = Child.Ino,
+                    Ftype = FtypeOf(Child.Kind),
+                    Hash = HashName(Data)
+                });
+            }
+
+            Children.Sort((A, B) =>
+            {
+                int C = A.Hash.CompareTo(B.Hash);
+                if (C != 0) return C;
+                return String.CompareOrdinal(A.Name, B.Name);
+            });
+
+            int SfSize = ShortFormHeaderSize;
+            int VirtualOffset = 0x60;
+            foreach (var Entry in Children)
+            {
+                Entry.SfEntrySize = 8 + Entry.NameBytes.Length;
+                Entry.SfVirtualOffset = VirtualOffset;
+                VirtualOffset += BlockEntrySize(Entry.NameBytes.Length);
+                SfSize += Entry.SfEntrySize;
+            }
+
+            Dir.SfSize = SfSize;
+            Dir.ShortForm = SfSize <= Dir.DataForkBytes;
+
+            if (Dir.ShortForm)
+            {
+                Dir.DirFormat = 0;
+                Dir.AllEntries = Children;
+                return;
+            }
+
+            // Data blocks: "." and ".." first, then children in hash order.
+            var All = new List<DirEntryInfo>();
+            All.Add(new DirEntryInfo
+            {
+                Name = ".",
+                NameBytes = new byte[] { (byte)'.' },
+                Ino = Dir.Ino,
+                Ftype = DirFtypeDir,
+                Hash = HashName(new byte[] { (byte)'.' })
+            });
+            All.Add(new DirEntryInfo
+            {
+                Name = "..",
+                NameBytes = new byte[] { (byte)'.', (byte)'.' },
+                Ino = (Dir.Parent != null) ? Dir.Parent.Ino : Dir.Ino,
+                Ftype = DirFtypeDir,
+                Hash = HashName(new byte[] { (byte)'.', (byte)'.' })
+            });
+            All.AddRange(Children);
+
+            var Blocks = new List<List<DirEntryInfo>>();
+            var Current = new List<DirEntryInfo>();
+            int Used = 0;
+
+            foreach (var Entry in All)
+            {
+                Entry.BlockEntrySize = BlockEntrySize(Entry.NameBytes.Length);
+                if ((Current.Count > 0) && ((Used + Entry.BlockEntrySize) > DirDataCapacity))
+                {
+                    Blocks.Add(Current);
+                    Current = new List<DirEntryInfo>();
+                    Used = 0;
                 }
 
-                Node.SfSize = SfSize;
-                Node.ShortForm = SfSize <= ShortFormMaxSize;
+                Entry.BlockIndex = Blocks.Count;
+                Entry.BlockOffset = DirDataHeaderSize + Used;
+                Used += Entry.BlockEntrySize;
+                Current.Add(Entry);
+            }
+            Blocks.Add(Current);
 
-                if (Node.ShortForm)
-                    continue;
+            Dir.AllEntries = All;
+            Dir.DataBlocks = Blocks;
+            Dir.DataBlockCount = Blocks.Count;
 
-                // Single-block directory: entries + leaf array + tail must fit.
-                int Count = Node.Entries.Count + 2;
-                long Total = (long)BlockDataEnd + (long)Count * DirBlockLeafEntrySize + DirBlockTailSize;
-                if (Total > BlockSize)
-                    throw new PlanException(
-                        $"XFS directory '{Node.Path}' is too large: only shortform and single-block directories are supported");
+            int Count = All.Count;
+            int D = Blocks.Count;
+
+            // Single XDB3 block (data entries + inline leaf + tail)?
+            if ((D == 1) && (DirDataHeaderSize + (long)Used + Count * DirBlockLeafEntrySize + DirBlockTailSize <= BlockSize))
+            {
+                Dir.DirFormat = 1;
+                Dir.LeafAreaBlocks = 0;
+                Dir.LeafCount = 0;
+                Dir.FreeBlockCount = 0;
+                return;
+            }
+
+            // One leaf1 block holding all leaf entries and the bests array?
+            if (DirDataHeaderSize + (long)Count * DirBlockLeafEntrySize + 2L * D + 4 <= BlockSize)
+            {
+                Dir.DirFormat = 2;
+                Dir.LeafAreaBlocks = 1;
+                Dir.LeafCount = 0;
+                Dir.FreeBlockCount = 0;
+                return;
+            }
+
+            int Leaves = (Count + DirLeafEntryCapacity - 4 - 1) / (DirLeafEntryCapacity - 4);
+            if (Leaves > DirNodeEntryCapacity)
+                throw new PlanException($"XFS directory '{Dir.Path}' is too large: the directory leaf index would need more than two levels");
+
+            // Build the exact leaf split now so allocation and serialisation use
+            // the same number of leaf blocks (hash collision groups are kept in
+            // one leaf, which can only add leaves, never remove them).
+            var SortedEntries = new List<DirEntryInfo>(All);
+            SortedEntries.Sort((A, B) =>
+            {
+                int C = A.Hash.CompareTo(B.Hash);
+                if (C != 0) return C;
+                C = String.CompareOrdinal(A.Name, B.Name);
+                if (C != 0) return C;
+                return A.BlockIndex.CompareTo(B.BlockIndex);
+            });
+
+            var Groups = new List<List<DirEntryInfo>>();
+            int Pos = 0;
+            while (Pos < SortedEntries.Count)
+            {
+                int Take = Math.Min(DirLeafEntryCapacity - 4, SortedEntries.Count - Pos);
+                while ((Pos + Take < SortedEntries.Count) &&
+                       (SortedEntries[Pos + Take - 1].Hash == SortedEntries[Pos + Take].Hash))
+                    Take++;
+
+                if (Take > DirLeafEntryCapacity)
+                    throw new PlanException($"XFS directory '{Dir.Path}' has a hash collision group too large for a leaf block");
+
+                Groups.Add(SortedEntries.GetRange(Pos, Take));
+                Pos += Take;
+            }
+
+            if (Groups.Count > DirNodeEntryCapacity)
+                throw new PlanException($"XFS directory '{Dir.Path}' is too large: the directory leaf index would need more than two levels");
+
+            Dir.LeafGroups = Groups;
+            Dir.LeafCount = Groups.Count;
+
+            int FreeBlocks = (D + DirFreeBestCapacity - 1) / DirFreeBestCapacity;
+
+            Dir.DirFormat = 3;
+            Dir.LeafAreaBlocks = 1 + Dir.LeafCount;
+            Dir.FreeBlockCount = FreeBlocks;
+        }
+
+        private static int FtypeOf(NodeKind Kind)
+        {
+            switch (Kind)
+            {
+                case NodeKind.File: return DirFtypeFile;
+                case NodeKind.Directory: return DirFtypeDir;
+                case NodeKind.Character: return DirFtypeChar;
+                case NodeKind.Block: return DirFtypeBlock;
+                case NodeKind.Fifo: return DirFtypeFifo;
+                case NodeKind.Socket: return DirFtypeSocket;
+                case NodeKind.SymLink: return DirFtypeSymLink;
+                default: return DirFtypeFile;
             }
         }
 
@@ -577,71 +971,183 @@ namespace NyaFs.Filesystem.Xfs
         {
             foreach (var Node in Nodes)
             {
-                if (Node.IsDir)
+                switch (Node.Kind)
                 {
-                    if (Node.ShortForm)
-                        continue;
+                    case NodeKind.Directory:
+                        if (Node.ShortForm)
+                            break;
 
-                    Node.DataFsb = AllocateRun(1);
-                    Node.DataBlocks = 1;
+                        AllocateArea(Node, Node.DataBlockCount, 0);
+                        if (Node.DirFormat == 2)
+                            AllocateArea(Node, 1, DirLeafAreaOffset);
+                        else if (Node.DirFormat == 3)
+                        {
+                            AllocateArea(Node, Node.LeafAreaBlocks, DirLeafAreaOffset);
+                            if (Node.FreeBlockCount > 0)
+                                AllocateArea(Node, Node.FreeBlockCount, DirFreeAreaOffset);
+                        }
+                        break;
+
+                    case NodeKind.File:
+                    case NodeKind.SymLink:
+                        {
+                            long Length = Node.Content?.LongLength ?? 0;
+                            if (Length <= 0)
+                                break;
+
+                            long Blocks = (Length + BlockSize - 1) / BlockSize;
+                            if (Blocks > int.MaxValue)
+                                throw new PlanException($"XFS entry '{Node.Path}' is too large");
+
+                            AllocateArea(Node, (int)Blocks, 0);
+                        }
+                        break;
                 }
-                else
-                {
-                    long Size = Node.Content?.LongLength ?? 0;
-                    if (Size <= 0)
-                        continue;
 
-                    long Blocks = (Size + BlockSize - 1) / BlockSize;
-                    if (Blocks > int.MaxValue)
-                        throw new PlanException($"XFS file '{Node.Path}' is too large");
-
-                    Node.DataFsb = AllocateRun((int)Blocks);
-                    Node.DataBlocks = (int)Blocks;
-                }
+                FinishDataFork(Node);
             }
         }
 
-        private ulong AllocateRun(int Blocks)
+        private void AllocateArea(Node Node, int Blocks, ulong LogicalBase)
         {
-            if (Blocks <= 0)
-                return 0;
-
-            for (int Ag = 0; Ag < AgCount; Ag++)
+            int Done = 0;
+            while (Done < Blocks)
             {
-                int Start = FindFreeRun(Ag, Blocks);
-                if (Start < 0)
-                    continue;
+                int Want = Blocks - Done;
+                if (MaxRunBlocks > 0)
+                    Want = Math.Min(Want, MaxRunBlocks);
 
-                for (int I = 0; I < Blocks; I++)
+                if (!FindLargestRun(out int Ag, out int Start, out int Length))
+                    throw new PlanException(
+                        $"XFS image has no free space for '{Node.Path}'", true);
+
+                int Take = Math.Min(Want, Length);
+                for (int I = 0; I < Take; I++)
                     Used[Ag][Start + I] = true;
 
-                return ((ulong)Ag << AgBlkLog) | (ulong)Start;
-            }
+                Node.Extents.Add(new Extent
+                {
+                    StartOff = LogicalBase + (ulong)Done,
+                    StartBlock = ((ulong)Ag << AgBlkLog) | (ulong)Start,
+                    Blocks = (uint)Take
+                });
 
-            throw new PlanException(
-                $"XFS image has no contiguous {Blocks}-block free extent; a file would need more than one extent", true);
+                Done += Take;
+            }
         }
 
-        private int FindFreeRun(int Ag, int Blocks)
+        private bool FindLargestRun(out int Ag, out int Start, out int Length)
         {
-            if (Blocks > AgBlocks)
-                return -1;
+            Ag = -1;
+            Start = -1;
+            Length = 0;
 
-            int Run = 0;
-            for (int B = 0; B < AgBlocks; B++)
+            for (int A = 0; A < AgCount; A++)
             {
-                if (Used[Ag][B])
+                int Run = 0;
+                for (int B = 0; B < AgBlocks; B++)
                 {
-                    Run = 0;
-                    continue;
-                }
+                    if (Used[A][B])
+                    {
+                        Run = 0;
+                        continue;
+                    }
 
-                Run++;
-                if (Run == Blocks)
-                    return B - Blocks + 1;
+                    Run++;
+                    if (Run > Length)
+                    {
+                        Length = Run;
+                        Ag = A;
+                        Start = B - Run + 1;
+                    }
+                }
             }
 
-            return -1;
+            return Length > 0;
+        }
+
+        private void FinishDataFork(Node Node)
+        {
+            Node.Extents.Sort((A, B) => A.StartOff.CompareTo(B.StartOff));
+            Node.DiNextents = Node.Extents.Count;
+
+            bool LocalSymlink = (Node.Kind == NodeKind.SymLink) && (Node.Content == null) &&
+                                (Node.LinkTarget != null) && (Node.LinkTarget.Length <= Node.DataForkBytes);
+
+            if (LocalSymlink)
+            {
+                Node.DataFormat = 1;
+            }
+            else if ((Node.Kind == NodeKind.Character) || (Node.Kind == NodeKind.Block) ||
+                     (Node.Kind == NodeKind.Fifo) || (Node.Kind == NodeKind.Socket))
+            {
+                Node.DataFormat = 0;
+            }
+            else if ((Node.Kind == NodeKind.Directory) && Node.ShortForm)
+            {
+                Node.DataFormat = 1;
+            }
+            else
+            {
+                Node.DataFormat = 2;
+
+                int InlineCapacity = Node.DataForkBytes / 16;
+                if ((Node.Extents.Count > 0) && (Node.Extents.Count > InlineCapacity))
+                {
+                    if (Node.DataForkBytes < 20)
+                        throw new PlanException($"XFS entry '{Node.Path}' needs a btree data fork but the inode has no room for it");
+
+                    int MaxRecords = (Node.DataForkBytes - 4) / 16;
+                    int Leaves = (Node.Extents.Count + BmbtLeafRecordCapacity - 1) / BmbtLeafRecordCapacity;
+                    if (Leaves > MaxRecords)
+                        throw new PlanException(
+                            $"XFS entry '{Node.Path}' has too many extents for the inode btree root ({Node.Extents.Count} extents)");
+
+                    Node.BmbtLeafCount = Leaves;
+
+                    for (int I = 0; I < Leaves; I++)
+                        Node.BmbtFsbs.Add(AllocateSingleBlock());
+
+                    Node.DataFormat = 3;
+                }
+            }
+
+            // Size / block counters.
+            switch (Node.Kind)
+            {
+                case NodeKind.Directory:
+                    Node.DiSize = Node.ShortForm ? Node.SfSize
+                        : (Node.DirFormat == 1) ? BlockSize
+                        : (long)Node.DataBlockCount * BlockSize;
+                    break;
+
+                case NodeKind.File:
+                    Node.DiSize = Node.Content?.LongLength ?? 0;
+                    break;
+
+                case NodeKind.SymLink:
+                    Node.DiSize = Node.LinkTarget?.LongLength ?? 0;
+                    break;
+
+                default:
+                    Node.DiSize = 0;
+                    break;
+            }
+
+            int Blocks = 0;
+            foreach (var Extent in Node.Extents)
+                Blocks += (int)Extent.Blocks;
+
+            Node.DiNblocks = Blocks + Node.BmbtLeafCount;
+        }
+
+        private ulong AllocateSingleBlock()
+        {
+            if (!FindLargestRun(out int Ag, out int Start, out int Length))
+                throw new PlanException("XFS image has no free space", true);
+
+            Used[Ag][Start] = true;
+            return ((ulong)Ag << AgBlkLog) | (ulong)Start;
         }
 
         // -------------------------------------------------------------- counters
@@ -736,16 +1242,25 @@ namespace NyaFs.Filesystem.Xfs
 
             foreach (var Node in Nodes)
             {
-                if (Node.IsDir)
+                switch (Node.Kind)
                 {
-                    if (!Node.ShortForm)
-                        WriteDirBlock(Buffer, Node);
+                    case NodeKind.Directory:
+                        WriteDirectory(Buffer, Node);
+                        break;
+
+                    case NodeKind.File:
+                        if ((Node.DataFormat != 1) && (Node.Content != null) && (Node.Content.Length > 0))
+                            WriteNodeContent(Buffer, Node);
+                        break;
+
+                    case NodeKind.SymLink:
+                        if (Node.DataFormat != 1)
+                            WriteRemoteSymlink(Buffer, Node);
+                        break;
                 }
-                else if ((Node.Content != null) && (Node.Content.Length > 0))
-                {
-                    long Offset = FsbToByte(Node.DataFsb);
-                    Array.Copy(Node.Content, 0, Buffer, Offset, Node.Content.Length);
-                }
+
+                if (Node.BmbtLeafCount > 0)
+                    WriteBmbtLeaves(Buffer, Node);
             }
 
             foreach (var Chunk in Chunks)
@@ -767,6 +1282,372 @@ namespace NyaFs.Filesystem.Xfs
             Image = Buffer;
         }
 
+        private void WriteNodeContent(byte[] Buffer, Node Node)
+        {
+            int Done = 0;
+            foreach (var Extent in Node.Extents)
+            {
+                long Bytes = (long)Extent.Blocks * BlockSize;
+                int Length = (int)Math.Min(Bytes, Node.Content.Length - Done);
+                if (Length <= 0)
+                    break;
+
+                long Offset = FsbToByte(Extent.StartBlock);
+                System.Buffer.BlockCopy(Node.Content, Done, Buffer, (int)Offset, Length);
+                Done += Length;
+            }
+        }
+
+        /// <summary>
+        /// Remote symlink content: each fs block starts with a 56-byte
+        /// xfs_dsymlink_hdr (XSLM, offset, bytes, CRC, uuid, ino, blkno, lsn)
+        /// followed by the target bytes. Only single-block targets are written.
+        /// </summary>
+        private void WriteRemoteSymlink(byte[] Buffer, Node Node)
+        {
+            const int HeaderSize = 56;
+
+            ulong Fsb = PhysicalFsb(Node, 0);
+            var Block = new byte[BlockSize];
+
+            PutBe32(Block, 0x00, 0x58534C4D);              // XSLM
+            PutBe32(Block, 0x04, 0);                       // sl_offset
+            PutBe32(Block, 0x08, (uint)Node.LinkTarget.Length); // sl_bytes
+            System.Buffer.BlockCopy(VolumeUuid, 0, Block, 0x10, VolumeUuid.Length);
+            PutBe64(Block, 0x20, Node.Ino);                // sl_ino
+            PutBe64(Block, 0x28, Daddr(Fsb));              // sl_blkno
+            PutBe64(Block, 0x30, 0);                       // sl_lsn
+
+            System.Buffer.BlockCopy(Node.LinkTarget, 0, Block, HeaderSize, Node.LinkTarget.Length);
+
+            SetCrc(Block, 0x0C, BlockSize);
+            System.Buffer.BlockCopy(Block, 0, Buffer, (int)FsbToByte(Fsb), BlockSize);
+        }
+
+        private ulong PhysicalFsb(Node Node, ulong LogicalBlock)
+        {
+            foreach (var Extent in Node.Extents)
+            {
+                if ((LogicalBlock >= Extent.StartOff) && (LogicalBlock < Extent.StartOff + Extent.Blocks))
+                    return Extent.StartBlock + (LogicalBlock - Extent.StartOff);
+            }
+
+            throw new PlanException($"XFS internal error: missing data block {LogicalBlock} for '{Node.Path}'");
+        }
+
+        private int DataBlockFreeLength(Node Dir, int BlockIndex)
+        {
+            int Used = 0;
+            foreach (var Entry in Dir.DataBlocks[BlockIndex])
+                Used += Entry.BlockEntrySize;
+
+            int Free = BlockSize - DirDataHeaderSize - Used;
+            return (Free >= 8) ? Free : 0;
+        }
+
+        private void WriteDirectory(byte[] Buffer, Node Dir)
+        {
+            if (Dir.ShortForm)
+                return;
+
+            if (Dir.DirFormat == 1)
+            {
+                WriteBlockDirectory(Buffer, Dir);
+                return;
+            }
+
+            for (int I = 0; I < Dir.DataBlockCount; I++)
+                WriteDirDataBlock(Buffer, Dir, I);
+
+            if (Dir.DirFormat == 2)
+            {
+                WriteLeaf1(Buffer, Dir);
+                return;
+            }
+
+            WriteNodeDirectory(Buffer, Dir);
+        }
+
+        private void WriteDirDataBlock(byte[] Buffer, Node Dir, int Index)
+        {
+            var Block = new byte[BlockSize];
+            ulong Fsb = PhysicalFsb(Dir, (ulong)Index);
+
+            PutBe32(Block, 0x00, DirDataMagic);
+            PutBe64(Block, 0x08, Daddr(Fsb));
+            PutBe64(Block, 0x10, 0);
+            System.Buffer.BlockCopy(VolumeUuid, 0, Block, 0x18, VolumeUuid.Length);
+            PutBe64(Block, 0x28, Dir.Ino);
+
+            foreach (var Entry in Dir.DataBlocks[Index])
+                WriteDirDataEntry(Block, Entry);
+
+            int FreeOffset = DirDataHeaderSize;
+            foreach (var Entry in Dir.DataBlocks[Index])
+                FreeOffset += Entry.BlockEntrySize;
+
+            int FreeLength = BlockSize - FreeOffset;
+            if (FreeLength >= 8)
+            {
+                PutBe16(Block, FreeOffset, 0xFFFF);
+                PutBe16(Block, FreeOffset + 2, FreeLength);
+                PutBe16(Block, FreeOffset + FreeLength - 2, FreeOffset);
+
+                PutBe16(Block, 0x30, FreeOffset);
+                PutBe16(Block, 0x32, FreeLength);
+            }
+
+            SetCrc(Block, 0x04, BlockSize);
+            System.Buffer.BlockCopy(Block, 0, Buffer, (int)FsbToByte(Fsb), BlockSize);
+        }
+
+        private void WriteBlockDirectory(byte[] Buffer, Node Dir)
+        {
+            var Block = new byte[BlockSize];
+            ulong Fsb = PhysicalFsb(Dir, 0);
+            var Entries = Dir.AllEntries;
+
+            foreach (var Entry in Entries)
+                WriteDirDataEntry(Block, Entry);
+
+            int DataEnd = DirDataHeaderSize;
+            foreach (var Entry in Entries)
+                DataEnd += Entry.BlockEntrySize;
+
+            int LeafStart = BlockSize - DirBlockTailSize - Entries.Count * DirBlockLeafEntrySize;
+            int FreeLength = LeafStart - DataEnd;
+
+            if (FreeLength > 0)
+            {
+                PutBe16(Block, DataEnd, 0xFFFF);
+                PutBe16(Block, DataEnd + 2, FreeLength);
+                PutBe16(Block, DataEnd + FreeLength - 2, DataEnd);
+            }
+
+            WriteLeafEntries(Block, LeafStart, Entries);
+
+            PutBe32(Block, BlockSize - DirBlockTailSize, (uint)Entries.Count);
+            PutBe32(Block, BlockSize - DirBlockTailSize + 4, 0);
+
+            PutBe32(Block, 0x00, DirBlockMagic);
+            PutBe64(Block, 0x08, Daddr(Fsb));
+            PutBe64(Block, 0x10, 0);
+            System.Buffer.BlockCopy(VolumeUuid, 0, Block, 0x18, VolumeUuid.Length);
+            PutBe64(Block, 0x28, Dir.Ino);
+
+            if (FreeLength > 0)
+            {
+                PutBe16(Block, 0x30, DataEnd);
+                PutBe16(Block, 0x32, FreeLength);
+            }
+
+            SetCrc(Block, 0x04, BlockSize);
+            System.Buffer.BlockCopy(Block, 0, Buffer, (int)FsbToByte(Fsb), BlockSize);
+        }
+
+        private static void WriteDirDataEntry(byte[] Block, DirEntryInfo Entry)
+        {
+            int Offset = Entry.BlockOffset;
+            PutBe64(Block, Offset, Entry.Ino);
+            Block[Offset + 8] = (byte)Entry.NameBytes.Length;
+            System.Buffer.BlockCopy(Entry.NameBytes, 0, Block, Offset + 9, Entry.NameBytes.Length);
+            Block[Offset + 9 + Entry.NameBytes.Length] = (byte)Entry.Ftype;
+            PutBe16(Block, Offset + Entry.BlockEntrySize - 2, Offset);
+        }
+
+        private static void WriteLeafEntries(byte[] Block, int Start, List<DirEntryInfo> Entries)
+        {
+            var Leaf = new List<DirEntryInfo>(Entries);
+            Leaf.Sort((A, B) =>
+            {
+                int C = A.Hash.CompareTo(B.Hash);
+                if (C != 0) return C;
+                C = String.CompareOrdinal(A.Name, B.Name);
+                if (C != 0) return C;
+                return A.BlockOffset.CompareTo(B.BlockOffset);
+            });
+
+            int Pos = Start;
+            foreach (var Entry in Leaf)
+            {
+                PutBe32(Block, Pos, Entry.Hash);
+                PutBe32(Block, Pos + 4, (uint)((Entry.BlockIndex << 9) | (Entry.BlockOffset >> 3)));
+                Pos += DirBlockLeafEntrySize;
+            }
+        }
+
+        private void WriteLeaf1(byte[] Buffer, Node Dir)
+        {
+            var Block = new byte[BlockSize];
+            ulong Fsb = PhysicalFsb(Dir, (ulong)DirLeafAreaOffset);
+
+            WriteDa3Header(Block, DirLeaf1Magic, Fsb, Dir.Ino);
+            PutBe16(Block, 0x38, (ushort)Dir.AllEntries.Count);
+            PutBe16(Block, 0x3A, 0);
+
+            WriteLeafEntries(Block, 0x40, Dir.AllEntries);
+
+            int BestCount = Dir.DataBlockCount;
+            int BestStart = BlockSize - 4 - BestCount * 2;
+            for (int I = 0; I < BestCount; I++)
+                PutBe16(Block, BestStart + I * 2, DataBlockFreeLength(Dir, I));
+
+            PutBe32(Block, BlockSize - 4, (uint)BestCount);
+
+            SetCrc(Block, 0x0C, BlockSize);
+            System.Buffer.BlockCopy(Block, 0, Buffer, (int)FsbToByte(Fsb), BlockSize);
+        }
+
+        private void WriteNodeDirectory(byte[] Buffer, Node Dir)
+        {
+            var Leaves = Dir.LeafGroups;
+            int Nodes = Leaves.Count;
+
+            // Leafn blocks.
+            for (int I = 0; I < Nodes; I++)
+            {
+                var Block = new byte[BlockSize];
+                ulong Logical = (ulong)DirLeafAreaOffset + 1 + (ulong)I;
+                ulong Fsb = PhysicalFsb(Dir, Logical);
+
+                uint Forw = (I + 1 < Nodes)
+                    ? (uint)(DirLeafAreaOffset + 1 + I + 1)
+                    : 0;
+                uint Back = (I > 0)
+                    ? (uint)(DirLeafAreaOffset + 1 + I - 1)
+                    : 0;
+
+                PutBe32(Block, 0x00, Forw);
+                PutBe32(Block, 0x04, Back);
+                WriteDa3Header(Block, DirLeafNMagic, Fsb, Dir.Ino);
+                PutBe16(Block, 0x38, (ushort)Leaves[I].Count);
+                PutBe16(Block, 0x3A, 0);
+
+                int EntryPos = 0x40;
+                foreach (var Entry in Leaves[I])
+                {
+                    PutBe32(Block, EntryPos, Entry.Hash);
+                    PutBe32(Block, EntryPos + 4, (uint)((Entry.BlockIndex << 9) | (Entry.BlockOffset >> 3)));
+                    EntryPos += DirBlockLeafEntrySize;
+                }
+
+                SetCrc(Block, 0x0C, BlockSize);
+                System.Buffer.BlockCopy(Block, 0, Buffer, (int)FsbToByte(Fsb), BlockSize);
+            }
+
+            // Node block.
+            {
+                var Block = new byte[BlockSize];
+                ulong Fsb = PhysicalFsb(Dir, DirLeafAreaOffset);
+
+                WriteDa3Header(Block, DirNodeMagic, Fsb, Dir.Ino);
+                PutBe16(Block, 0x38, (ushort)Nodes);
+                PutBe16(Block, 0x3A, 1);
+
+                int EntryPos = 0x40;
+                for (int I = 0; I < Nodes; I++)
+                {
+                    PutBe32(Block, EntryPos, Leaves[I][Leaves[I].Count - 1].Hash);
+                    PutBe32(Block, EntryPos + 4, (uint)(DirLeafAreaOffset + 1 + I));
+                    EntryPos += 8;
+                }
+
+                SetCrc(Block, 0x0C, BlockSize);
+                System.Buffer.BlockCopy(Block, 0, Buffer, (int)FsbToByte(Fsb), BlockSize);
+            }
+
+            // Free blocks.
+            for (int I = 0; I < Dir.FreeBlockCount; I++)
+            {
+                var Block = new byte[BlockSize];
+                ulong Fsb = PhysicalFsb(Dir, (ulong)DirFreeAreaOffset + (ulong)I);
+                int First = I * DirFreeBestCapacity;
+                int Count = Math.Min(DirFreeBestCapacity, Dir.DataBlockCount - First);
+
+                PutBe32(Block, 0x00, DirFreeMagic);
+                PutBe64(Block, 0x08, Daddr(Fsb));
+                PutBe64(Block, 0x10, 0);
+                System.Buffer.BlockCopy(VolumeUuid, 0, Block, 0x18, VolumeUuid.Length);
+                PutBe64(Block, 0x28, Dir.Ino);
+                PutBe32(Block, 0x30, (uint)First);
+                PutBe32(Block, 0x34, (uint)Count);
+                PutBe32(Block, 0x38, (uint)Count);
+
+                for (int J = 0; J < Count; J++)
+                    PutBe16(Block, 0x40 + J * 2, DataBlockFreeLength(Dir, First + J));
+
+                SetCrc(Block, 0x04, BlockSize);
+                System.Buffer.BlockCopy(Block, 0, Buffer, (int)FsbToByte(Fsb), BlockSize);
+            }
+        }
+
+        private void WriteDa3Header(byte[] Block, ushort Magic, ulong Fsb, uint Owner)
+        {
+            PutBe16(Block, 0x08, Magic);
+            PutBe64(Block, 0x10, Daddr(Fsb));
+            PutBe64(Block, 0x18, 0);
+            System.Buffer.BlockCopy(VolumeUuid, 0, Block, 0x20, VolumeUuid.Length);
+            PutBe64(Block, 0x30, Owner);
+        }
+
+        // ----------------------------------------------------------------- bmbt
+
+        private void WriteBmbtLeaves(byte[] Buffer, Node Node)
+        {
+            int Records = Node.Extents.Count;
+            for (int I = 0; I < Node.BmbtLeafCount; I++)
+            {
+                var Block = new byte[BlockSize];
+                int First = I * BmbtLeafRecordCapacity;
+                int Count = Math.Min(BmbtLeafRecordCapacity, Records - First);
+                ulong Fsb = Node.BmbtFsbs[I];
+
+                PutBe32(Block, 0x00, BmbtMagic);
+                PutBe16(Block, 0x04, 0);
+                PutBe16(Block, 0x06, (ushort)Count);
+                PutBe64(Block, 0x08, (I > 0) ? Node.BmbtFsbs[I - 1] : 0xFFFFFFFFFFFFFFFFUL);
+                PutBe64(Block, 0x10, (I + 1 < Node.BmbtLeafCount) ? Node.BmbtFsbs[I + 1] : 0xFFFFFFFFFFFFFFFFUL);
+                PutBe64(Block, 0x18, Daddr(Fsb));
+                PutBe64(Block, 0x20, 0);
+                System.Buffer.BlockCopy(VolumeUuid, 0, Block, 0x28, VolumeUuid.Length);
+                PutBe64(Block, 0x38, Node.Ino);
+
+                for (int J = 0; J < Count; J++)
+                    WriteExtentRecord(Block, 0x48 + J * 16, Node.Extents[First + J]);
+
+                SetCrc(Block, 0x40, BlockSize);
+                System.Buffer.BlockCopy(Block, 0, Buffer, (int)FsbToByte(Fsb), BlockSize);
+            }
+        }
+
+        private static void WriteExtentRecord(byte[] Data, int Offset, Extent Extent)
+        {
+            ulong L0 = ((Extent.StartOff & 0x3FFFFFFFFFFFFFUL) << 9) |
+                       ((Extent.StartBlock >> 43) & 0x1FF);
+            ulong L1 = ((Extent.StartBlock & 0x7FFFFFFFFFFUL) << 21) |
+                       (Extent.Blocks & 0x1FFFFFUL);
+
+            PutBe64(Data, Offset, L0);
+            PutBe64(Data, Offset + 8, L1);
+        }
+
+        private void WriteBmbtRoot(byte[] Data, Node Node)
+        {
+            int MaxRecords = (Node.DataForkBytes - 4) / 16;
+            int Leaves = Node.BmbtLeafCount;
+
+            PutBe16(Data, 0xB0, 1);
+            PutBe16(Data, 0xB2, (ushort)Leaves);
+
+            for (int I = 0; I < Leaves; I++)
+                PutBe64(Data, 0xB0 + 4 + I * 8, Node.Extents[I * BmbtLeafRecordCapacity].StartOff);
+
+            for (int I = 0; I < Leaves; I++)
+                PutBe64(Data, 0xB0 + 4 + MaxRecords * 8 + I * 8, Node.BmbtFsbs[I]);
+        }
+
+        // ----------------------------------------------------------------- inodes
+
         private void WriteInodeChunk(byte[] Buffer, Chunk Chunk)
         {
             long Base = ByteOffset(Chunk.Agno, Chunk.AgBno);
@@ -783,7 +1664,7 @@ namespace NyaFs.Filesystem.Xfs
                 else
                     Inode = BuildBlankInode(Ino);
 
-                Array.Copy(Inode, 0, Buffer, Base + (long)Slot * InodeSize, InodeSize);
+                System.Buffer.BlockCopy(Inode, 0, Buffer, (int)(Base + (long)Slot * InodeSize), InodeSize);
             }
         }
 
@@ -794,7 +1675,7 @@ namespace NyaFs.Filesystem.Xfs
             PutBe16(Data, 0x00, InodeMagic);
             PutBe16(Data, 0x02, (int)Node.Mode);
             Data[0x04] = 3;                              // di_version
-            Data[0x05] = (byte)(Node.IsDir ? (Node.ShortForm ? 1 : 2) : 2);
+            Data[0x05] = (byte)Node.DataFormat;
             PutBe32(Data, 0x08, Node.Uid);
             PutBe32(Data, 0x0C, Node.Gid);
             PutBe32(Data, 0x10, (uint)Node.Nlink);
@@ -804,28 +1685,94 @@ namespace NyaFs.Filesystem.Xfs
             PutBe32(Data, 0x28, Seconds);                // mtime
             PutBe32(Data, 0x30, Seconds);                // ctime
 
-            ulong Size = Node.IsDir && !Node.ShortForm
-                ? (ulong)BlockSize
-                : (Node.IsDir ? (ulong)Node.SfSize : (ulong)(Node.Content?.LongLength ?? 0));
-
-            PutBe64(Data, 0x38, Size);
-            PutBe64(Data, 0x40, (ulong)Node.DataBlocks);
-            PutBe32(Data, 0x4C, (uint)((Node.DataBlocks > 0) ? 1 : 0));
-            Data[0x52] = 0;                              // di_forkoff
-            Data[0x53] = 2;                              // di_aformat (extents)
+            PutBe64(Data, 0x38, (ulong)Node.DiSize);
+            PutBe64(Data, 0x40, (ulong)Node.DiNblocks);
+            PutBe32(Data, 0x4C, (uint)Node.DiNextents);
+            Data[0x52] = (byte)Node.ForkOff;
+            Data[0x53] = (byte)(Node.HasAttrs ? 1 : 2);  // di_aformat
             PutBe32(Data, 0x5C, Node.Ino);               // di_gen
             PutBe32(Data, 0x60, 0xFFFFFFFF);             // di_next_unlinked
             PutBe64(Data, 0x68, 2);                      // di_changecount
             PutBe64(Data, 0x98, Node.Ino);               // di_ino
             System.Buffer.BlockCopy(VolumeUuid, 0, Data, 0xA0, VolumeUuid.Length);
 
-            if (Node.IsDir && Node.ShortForm)
-                WriteShortForm(Data, Node);
-            else if (Node.DataBlocks > 0)
-                WriteExtent(Data, 0, Node.DataFsb, (uint)Node.DataBlocks);
+            WriteDataFork(Data, Node);
+
+            if (Node.HasAttrs)
+                WriteAttrFork(Data, Node);
 
             SetCrc(Data, 0x64, InodeSize);
             return Data;
+        }
+
+        private void WriteDataFork(byte[] Data, Node Node)
+        {
+            switch (Node.DataFormat)
+            {
+                case 0:
+                    PutBe32(Data, 0xB0, Node.Rdev);
+                    break;
+
+                case 1:
+                    if (Node.Kind == NodeKind.Directory)
+                        WriteShortForm(Data, Node);
+                    else if (Node.Kind == NodeKind.SymLink)
+                        System.Buffer.BlockCopy(Node.LinkTarget, 0, Data, 0xB0, Node.LinkTarget.Length);
+                    break;
+
+                case 2:
+                    for (int I = 0; I < Node.Extents.Count; I++)
+                        WriteExtentRecord(Data, 0xB0 + I * 16, Node.Extents[I]);
+                    break;
+
+                case 3:
+                    WriteBmbtRoot(Data, Node);
+                    break;
+            }
+        }
+
+        private static void WriteShortForm(byte[] Data, Node Dir)
+        {
+            int Pos = 0xB0;
+
+            Data[Pos + 0] = (byte)Dir.AllEntries.Count;   // count
+            Data[Pos + 1] = 0;                            // i8count
+            uint Parent = (Dir.Parent != null) ? Dir.Parent.Ino : Dir.Ino;
+            PutBe32(Data, Pos + 2, Parent);
+            Pos += ShortFormHeaderSize;
+
+            foreach (var Entry in Dir.AllEntries)
+            {
+                Data[Pos] = (byte)Entry.NameBytes.Length;
+                PutBe16(Data, Pos + 1, Entry.SfVirtualOffset);
+                System.Buffer.BlockCopy(Entry.NameBytes, 0, Data, Pos + 3, Entry.NameBytes.Length);
+                Data[Pos + 3 + Entry.NameBytes.Length] = (byte)Entry.Ftype;
+                PutBe32(Data, Pos + 3 + Entry.NameBytes.Length + 1, Entry.Ino);
+                Pos += Entry.SfEntrySize;
+            }
+        }
+
+        private void WriteAttrFork(byte[] Data, Node Node)
+        {
+            int Pos = 0xB0 + Node.DataForkBytes;
+            int Total = 4;
+            foreach (var Attr in Node.Attrs)
+                Total += 3 + Attr.NameBytes.Length + Attr.Value.Length;
+
+            PutBe16(Data, Pos, Total);
+            Data[Pos + 2] = (byte)Node.Attrs.Count;
+            Data[Pos + 3] = 0;
+            Pos += 4;
+
+            foreach (var Attr in Node.Attrs)
+            {
+                Data[Pos + 0] = (byte)Attr.NameBytes.Length;
+                Data[Pos + 1] = (byte)Attr.Value.Length;
+                Data[Pos + 2] = Attr.Flags;
+                System.Buffer.BlockCopy(Attr.NameBytes, 0, Data, Pos + 3, Attr.NameBytes.Length);
+                System.Buffer.BlockCopy(Attr.Value, 0, Data, Pos + 3 + Attr.NameBytes.Length, Attr.Value.Length);
+                Pos += 3 + Attr.NameBytes.Length + Attr.Value.Length;
+            }
         }
 
         private byte[] BuildRealtimeInode(uint Ino, bool Bitmap)
@@ -842,8 +1789,7 @@ namespace NyaFs.Filesystem.Xfs
             PutBe32(Data, 0x28, Seconds);
             PutBe32(Data, 0x30, Seconds);
             Data[0x53] = 2;                              // aformat
-            if (Bitmap)
-                PutBe16(Data, 0x5A, DiFlagRealtime);
+            PutBe16(Data, 0x5A, Bitmap ? 0x0004 : 0x0000);
             PutBe32(Data, 0x5C, Ino);                    // gen
             PutBe32(Data, 0x60, 0xFFFFFFFF);
             PutBe64(Data, 0x68, 2);
@@ -869,127 +1815,43 @@ namespace NyaFs.Filesystem.Xfs
             return Data;
         }
 
-        private static void WriteShortForm(byte[] Data, Node Dir)
+        // ------------------------------------------------------------- internal log
+
+        /// <summary>
+        /// Write the initial clean-log record exactly like mkfs.xfs does: a
+        /// version-2 log record at log block 0 holding a single unmount
+        /// operation. Recovery then finds a clean log and starts writing at
+        /// basic block 2 (cycle 1) instead of taking the "totally zeroed log"
+        /// path, which the kernel handles poorly for larger first checkpoints.
+        /// </summary>
+        private void WriteLogInit(byte[] Buffer)
         {
-            int Pos = 0xB0;
+            long Offset = ByteOffset(1, LogStartAgBno);
 
-            Data[Pos + 0] = (byte)Dir.Entries.Count;     // count
-            Data[Pos + 1] = 0;                           // i8count
-            uint Parent = (Dir.Parent != null) ? Dir.Parent.Ino : Dir.Ino;
-            PutBe32(Data, Pos + 2, Parent);
-            Pos += ShortFormHeaderSize;
+            var Header = new byte[SectorSize];
+            PutBe32(Header, 0x000, 0xFEEDBABE);              // h_magicno
+            PutBe32(Header, 0x004, 1);                       // h_cycle
+            PutBe32(Header, 0x008, 2);                       // h_version (v2)
+            PutBe32(Header, 0x00C, SectorSize);              // h_len
+            PutBe64(Header, 0x010, 0x0000000100000000UL);    // h_lsn = (cycle 1, block 0)
+            PutBe64(Header, 0x018, 0x0000000100000000UL);    // h_tail_lsn = (cycle 1, block 0)
+            PutBe32(Header, 0x020, 0);                       // h_crc (none for the clean record)
+            PutBe32(Header, 0x024, 0xFFFFFFFF);              // h_prev_block
+            PutBe32(Header, 0x028, 1);                       // h_num_logops
+            PutBe32(Header, 0x02C, 0xB0C0D0D0);              // h_cycle_data[0]
+            PutBe32(Header, 0x12C, 1);                       // h_fmt
+            System.Buffer.BlockCopy(VolumeUuid, 0, Header, 0x130, VolumeUuid.Length);
+            PutBe32(Header, 0x140, 0x8000);                  // h_size (32 KiB log buffer)
 
-            foreach (var Entry in Dir.Entries)
-            {
-                Data[Pos] = (byte)Entry.NameBytes.Length;
-                PutBe16(Data, Pos + 1, Entry.VirtualOffset);
-                System.Buffer.BlockCopy(Entry.NameBytes, 0, Data, Pos + 3, Entry.NameBytes.Length);
-                Data[Pos + 3 + Entry.NameBytes.Length] = (byte)Entry.Ftype;
-                PutBe32(Data, Pos + 3 + Entry.NameBytes.Length + 1, Entry.Ino);
-                Pos += Entry.SfEntrySize;
-            }
-        }
+            var Data = new byte[SectorSize];
+            PutBe32(Data, 0x00, 1);                          // cycle stamp of h_lsn
+            PutBe32(Data, 0x04, 8);                          // oh_len
+            Data[0x08] = 0xAA;                               // oh_clientid (XFS_LOG)
+            Data[0x09] = 0x20;                               // oh_flags (XLOG_UNMOUNT_TRANS)
+            PutBe32(Data, 0x0C, 0x6E550000);                 // unmount payload
 
-        private static void WriteExtent(byte[] Data, int Offset, ulong Fsb, uint Blocks)
-        {
-            // startoff 0, startblock 52 bits, blockcount 21 bits.
-            ulong L0 = ((Fsb >> 43) & 0x1FF);
-            ulong L1 = ((Fsb & 0x7FFFFFFFFFFUL) << 21) | (Blocks & 0x1FFFFFUL);
-
-            PutBe64(Data, 0xB0 + Offset, L0);
-            PutBe64(Data, 0xB0 + Offset + 8, L1);
-        }
-
-        private void WriteDirBlock(byte[] Buffer, Node Dir)
-        {
-            var Block = new byte[BlockSize];
-            var Entries = new List<DirEntryInfo>(Dir.Entries);
-
-            var Dot = new DirEntryInfo
-            {
-                Name = ".",
-                NameBytes = new byte[] { (byte)'.' },
-                Ino = Dir.Ino,
-                Ftype = DirFtypeDir,
-                Hash = HashName(new byte[] { (byte)'.' }),
-                Offset = DirDataHeaderSize
-            };
-            var DotDot = new DirEntryInfo
-            {
-                Name = "..",
-                NameBytes = new byte[] { (byte)'.', (byte)'.' },
-                Ino = (Dir.Parent != null) ? Dir.Parent.Ino : Dir.Ino,
-                Ftype = DirFtypeDir,
-                Hash = HashName(new byte[] { (byte)'.', (byte)'.' }),
-                Offset = DirDataHeaderSize + BlockEntrySize(1)
-            };
-
-            Entries.Insert(0, DotDot);
-            Entries.Insert(0, Dot);
-
-            int DataEnd = DirDataHeaderSize;
-            foreach (var Entry in Entries)
-            {
-                Entry.Offset = DataEnd;
-
-                PutBe64(Block, DataEnd, Entry.Ino);
-                Block[DataEnd + 8] = (byte)Entry.NameBytes.Length;
-                System.Buffer.BlockCopy(Entry.NameBytes, 0, Block, DataEnd + 9, Entry.NameBytes.Length);
-                Block[DataEnd + 9 + Entry.NameBytes.Length] = (byte)Entry.Ftype;
-                PutBe16(Block, DataEnd + BlockEntrySize(Entry.NameBytes.Length) - 2, DataEnd);
-
-                DataEnd += BlockEntrySize(Entry.NameBytes.Length);
-            }
-
-            int LeafStart = BlockSize - DirBlockTailSize - Entries.Count * DirBlockLeafEntrySize;
-            int FreeLength = LeafStart - DataEnd;
-            if (FreeLength < 0)
-                throw new PlanException($"XFS directory '{Dir.Path}' does not fit in one block");
-
-            if (FreeLength > 0)
-            {
-                PutBe16(Block, DataEnd, 0xFFFF);
-                PutBe16(Block, DataEnd + 2, FreeLength);
-                PutBe16(Block, DataEnd + FreeLength - 2, DataEnd);
-            }
-
-            // Leaf array: sorted by hash, then name, then offset.
-            var Leaf = new List<DirEntryInfo>(Entries);
-            Leaf.Sort((A, B) =>
-            {
-                int C = A.Hash.CompareTo(B.Hash);
-                if (C != 0) return C;
-                C = String.CompareOrdinal(A.Name, B.Name);
-                if (C != 0) return C;
-                return A.Offset.CompareTo(B.Offset);
-            });
-
-            int Pos = LeafStart;
-            foreach (var Entry in Leaf)
-            {
-                PutBe32(Block, Pos, Entry.Hash);
-                PutBe32(Block, Pos + 4, (uint)(Entry.Offset >> 3));
-                Pos += DirBlockLeafEntrySize;
-            }
-
-            PutBe32(Block, BlockSize - DirBlockTailSize, (uint)Entries.Count);
-            PutBe32(Block, BlockSize - DirBlockTailSize + 4, 0);
-
-            PutBe32(Block, 0x00, DirBlockMagic);
-            PutBe64(Block, 0x08, Daddr(Dir.DataFsb));
-            PutBe64(Block, 0x10, 0);
-            System.Buffer.BlockCopy(VolumeUuid, 0, Block, 0x18, VolumeUuid.Length);
-            PutBe64(Block, 0x28, Dir.Ino);
-
-            if (FreeLength > 0)
-            {
-                PutBe16(Block, 0x30, DataEnd);
-                PutBe16(Block, 0x32, FreeLength);
-            }
-
-            SetCrc(Block, 0x04, BlockSize);
-
-            Array.Copy(Block, 0, Buffer, FsbToByte(Dir.DataFsb), BlockSize);
+            System.Buffer.BlockCopy(Header, 0, Buffer, (int)Offset, SectorSize);
+            System.Buffer.BlockCopy(Data, 0, Buffer, (int)Offset + SectorSize, SectorSize);
         }
 
         // ----------------------------------------------------------------- btrees
@@ -1069,46 +1931,7 @@ namespace NyaFs.Filesystem.Xfs
                 System.Buffer.BlockCopy(Records, 0, Block, 0x38, Bytes);
 
             SetCrc(Block, 0x34, BlockSize);
-            Array.Copy(Block, 0, Buffer, ByteOffset(Ag, AgBno), BlockSize);
-        }
-
-        // ------------------------------------------------------------- internal log
-
-        /// <summary>
-        /// Write the initial clean-log record exactly like mkfs.xfs does: a
-        /// version-2 log record at log block 0 holding a single unmount
-        /// operation. Recovery then finds a clean log and starts writing at
-        /// basic block 2 (cycle 1) instead of taking the "totally zeroed log"
-        /// path, which the kernel handles poorly for larger first checkpoints.
-        /// </summary>
-        private void WriteLogInit(byte[] Buffer)
-        {
-            long Offset = ByteOffset(1, LogStartAgBno);
-
-            var Header = new byte[SectorSize];
-            PutBe32(Header, 0x000, 0xFEEDBABE);              // h_magicno
-            PutBe32(Header, 0x004, 1);                       // h_cycle
-            PutBe32(Header, 0x008, 2);                       // h_version (v2)
-            PutBe32(Header, 0x00C, SectorSize);              // h_len
-            PutBe64(Header, 0x010, 0x0000000100000000UL);    // h_lsn = (cycle 1, block 0)
-            PutBe64(Header, 0x018, 0x0000000100000000UL);    // h_tail_lsn = (cycle 1, block 0)
-            PutBe32(Header, 0x020, 0);                       // h_crc (none for the clean record)
-            PutBe32(Header, 0x024, 0xFFFFFFFF);              // h_prev_block
-            PutBe32(Header, 0x028, 1);                       // h_num_logops
-            PutBe32(Header, 0x02C, 0xB0C0D0D0);              // h_cycle_data[0]
-            PutBe32(Header, 0x12C, 1);                       // h_fmt
-            System.Buffer.BlockCopy(VolumeUuid, 0, Header, 0x130, VolumeUuid.Length);
-            PutBe32(Header, 0x140, 0x8000);                  // h_size (32 KiB log buffer)
-
-            var Data = new byte[SectorSize];
-            PutBe32(Data, 0x00, 1);                          // cycle stamp of h_lsn
-            PutBe32(Data, 0x04, 8);                          // oh_len
-            Data[0x08] = 0xAA;                               // oh_clientid (XFS_LOG)
-            Data[0x09] = 0x20;                               // oh_flags (XLOG_UNMOUNT_TRANS)
-            PutBe32(Data, 0x0C, 0x6E550000);                 // unmount payload
-
-            System.Buffer.BlockCopy(Header, 0, Buffer, (int)Offset, SectorSize);
-            System.Buffer.BlockCopy(Data, 0, Buffer, (int)Offset + SectorSize, SectorSize);
+            System.Buffer.BlockCopy(Block, 0, Buffer, (int)ByteOffset(Ag, AgBno), BlockSize);
         }
 
         // ---------------------------------------------------------- AG structures
@@ -1137,7 +1960,7 @@ namespace NyaFs.Filesystem.Xfs
             PutBe64(Data, 0xD0, 0);                             // lsn
 
             SetCrc(Data, 0xD8, SectorSize);
-            Array.Copy(Data, 0, Buffer, ByteOffset(Ag, 0) + SectorSize, SectorSize);
+            System.Buffer.BlockCopy(Data, 0, Buffer, (int)(ByteOffset(Ag, 0) + SectorSize), SectorSize);
         }
 
         private void WriteAgi(byte[] Buffer, int Ag)
@@ -1166,7 +1989,7 @@ namespace NyaFs.Filesystem.Xfs
             PutBe32(Data, 0x154, 0);                            // fblocks
 
             SetCrc(Data, 0x138, SectorSize);
-            Array.Copy(Data, 0, Buffer, ByteOffset(Ag, 0) + 2 * SectorSize, SectorSize);
+            System.Buffer.BlockCopy(Data, 0, Buffer, (int)(ByteOffset(Ag, 0) + 2 * SectorSize), SectorSize);
         }
 
         private void WriteAgfl(byte[] Buffer, int Ag)
@@ -1186,7 +2009,7 @@ namespace NyaFs.Filesystem.Xfs
                 PutBe32(Data, 0x24 + (1 + I) * 4, (uint)(First + I));
 
             SetCrc(Data, 0x20, SectorSize);
-            Array.Copy(Data, 0, Buffer, ByteOffset(Ag, 0) + 3 * SectorSize, SectorSize);
+            System.Buffer.BlockCopy(Data, 0, Buffer, (int)(ByteOffset(Ag, 0) + 3 * SectorSize), SectorSize);
         }
 
         private void WriteSuperblock(byte[] Buffer, int Ag)
@@ -1239,7 +2062,7 @@ namespace NyaFs.Filesystem.Xfs
             PutBe64(Data, 0xF0, 0);                             // lsn
 
             SetCrc(Data, 0xE0, SectorSize);
-            Array.Copy(Data, 0, Buffer, ByteOffset(Ag, 0), SectorSize);
+            System.Buffer.BlockCopy(Data, 0, Buffer, (int)ByteOffset(Ag, 0), SectorSize);
         }
 
         // -------------------------------------------------------------- utilities

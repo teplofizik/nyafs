@@ -11,7 +11,7 @@ namespace NyaFs.Filesystem.Xfs
     /// block/leaf directory formats, extent and btree data forks, sparse files
     /// and symlinks.
     /// </summary>
-    public sealed class XfsReader : IFilesystemReader
+    public sealed class XfsReader : IFilesystemReader, IRootXattrs
     {
         private const uint SbMagic = 0x58465342; // "XFSB"
         private const ushort InodeMagic = 0x494e; // "IN"
@@ -55,6 +55,7 @@ namespace NyaFs.Filesystem.Xfs
             public int DataForkStart;
             public int DataForkLength;
             public FilesystemItemType Type;
+            public Dictionary<string, byte[]> Xattrs;
         }
 
         private sealed class DirEntry
@@ -142,7 +143,20 @@ namespace NyaFs.Filesystem.Xfs
             if ((Node == null) || (Node.Type != FilesystemItemType.SymLink))
                 return null;
 
-            return Encoding.UTF8.GetString(ReadInodeData(Node.Inode));
+            var H = Node.Inode;
+            if (H.Format == 1)
+                return Encoding.UTF8.GetString(ReadInodeData(H));
+
+            byte[] Raw = ReadExtentBlocks(H);
+            if ((Raw.Length >= 56) && (ReadBe32(Raw, 0) == 0x58534C4D))
+            {
+                uint Length = ReadBe32(Raw, 8);
+                if (Length <= Raw.Length - 56)
+                    return Encoding.UTF8.GetString(Raw, 56, (int)Length);
+            }
+
+            int Count = (int)Math.Min(H.Size, (ulong)Raw.Length);
+            return Encoding.UTF8.GetString(Raw, 0, Count);
         }
 
         public DeviceInfo ReadDevice(string Path)
@@ -156,7 +170,91 @@ namespace NyaFs.Filesystem.Xfs
                 return new DeviceInfo(0, 0);
 
             uint Rdev = ReadBe32(H.DataForkStart);
+            if (V5)
+                return new DeviceInfo(Rdev >> 18, Rdev & 0x3FFFF);
             return new DeviceInfo((Rdev >> 8) & 0xFF, Rdev & 0xFF);
+        }
+
+        public Dictionary<string, byte[]> GetRootXattrs() =>
+            (Root?.Inode != null) ? ReadXattrs(Root.Inode) : null;
+
+        private Dictionary<string, byte[]> ReadXattrs(Inode H)
+        {
+            if (H.Xattrs != null)
+                return H.Xattrs;
+
+            if ((H.ForkOff == 0) || (H.DataForkStart <= 0))
+                return null;
+
+            int CoreSize = (H.Version == 3) ? 176 : 100;
+            int Start = H.DataForkStart + H.DataForkLength;
+            int Length = (int)InodeSize - CoreSize - H.DataForkLength;
+            if ((Start <= 0) || (Length < 4) || (Start + Length > Data.Length))
+                return null;
+
+            int Total = ReadBe16(Start);
+            int Count = Data[Start + 2];
+            if ((Total < 4) || (Total > Length))
+                Total = Length;
+
+            var Result = new Dictionary<string, byte[]>(StringComparer.Ordinal);
+            int Pos = Start + 4;
+            int End = Start + Total;
+            for (int I = 0; (I < Count) && (Pos + 3 <= End); I++)
+            {
+                int NameLength = Data[Pos];
+                int ValueLength = Data[Pos + 1];
+                byte Flags = Data[Pos + 2];
+                Pos += 3;
+                if ((Pos + NameLength + ValueLength > End) || (NameLength == 0))
+                    break;
+
+                string Suffix = Encoding.UTF8.GetString(Data, Pos, NameLength);
+                Pos += NameLength;
+                var Value = new byte[ValueLength];
+                Array.Copy(Data, Pos, Value, 0, ValueLength);
+                Pos += ValueLength;
+
+                string Name;
+                if ((Flags & 0x04) != 0)
+                    Name = "security." + Suffix;
+                else if ((Flags & 0x02) != 0)
+                    Name = "trusted." + Suffix;
+                else
+                    Name = "user." + Suffix;
+                Result[Name] = Value;
+            }
+
+            H.Xattrs = Result;
+            return Result;
+        }
+
+        private byte[] ReadExtentBlocks(Inode H)
+        {
+            var Extents = GetExtents(H);
+            long Total = 0;
+            foreach (var E in Extents)
+                Total += (long)E.BlockCount * BlockSize;
+            if ((Total <= 0) || (Total > Int32.MaxValue))
+                return Array.Empty<byte>();
+
+            var Result = new byte[Total];
+            foreach (var E in Extents)
+            {
+                if (E.Hole || E.Unwritten)
+                    continue;
+
+                long Dst = (long)E.StartOff * BlockSize;
+                long Src = FsbOffset(E.StartBlock);
+                long Length = (long)E.BlockCount * BlockSize;
+                if ((Dst < 0) || (Dst >= Result.Length) || (Src < 0) || (Src >= Data.Length))
+                    continue;
+                Length = Math.Min(Length, Data.Length - Src);
+                Length = Math.Min(Length, Result.Length - Dst);
+                if (Length > 0)
+                    Array.Copy(Data, Src, Result, Dst, Length);
+            }
+            return Result;
         }
 
         public FilesystemEntry[] ReadDir(string Path)
@@ -177,6 +275,12 @@ namespace NyaFs.Filesystem.Xfs
                     H?.Gid ?? 0,
                     (uint)((H?.Mode ?? 0) & 0xFFF),
                     (Child.Type == FilesystemItemType.Directory) ? 0u : (uint)Math.Min(H?.Size ?? 0, UInt32.MaxValue));
+                if (Child.Inode != null)
+                {
+                    var Xattrs = ReadXattrs(Child.Inode);
+                    if ((Xattrs != null) && (Xattrs.Count > 0))
+                        Entry.Xattrs = Xattrs;
+                }
                 Result.Add(Entry);
             }
             return Result.ToArray();

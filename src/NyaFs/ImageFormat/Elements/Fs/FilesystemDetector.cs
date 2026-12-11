@@ -112,6 +112,7 @@ namespace NyaFs.ImageFormat.Elements.Fs
                 case Types.FsType.Ntfs: return "NTFS";
                 case Types.FsType.Hfs: return "HFS";
                 case Types.FsType.HfsPlus: return "HFS+";
+                case Types.FsType.Ocfs2: return "OCFS2";
                 default: return "Unknown";
             }
         }

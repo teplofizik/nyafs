@@ -13,7 +13,7 @@ namespace NyaFs.Processor.Scripting.Commands
 
             AddConfig(new Configs.ImageScriptArgsConfig(1, "ramfs",
                 new string[] { "cpio", "tar", "gz", "gzip", "lzma", "lz4", "bz2", "bzip2", "xz", "zstd", "legacy", "ext2", "squashfs", "cramfs", "romfs",
-                    "iso9660", "iso", "exfat", "minix", "hfs", "littlefs", "spiffs", "jeefs", "tar.gz", "tar.xz", "tar.bz2", "tar.zstd", "tar.lz4", "tar.lzma" }));
+                    "iso9660", "iso", "exfat", "minix", "hfs", "littlefs", "spiffs", "jeefs", "tar.gz", "tar.xz", "tar.bz2", "tar.zstd", "tar.lz4", "tar.lzma", "ufs", "ufs1", "ffs" }));
 
             AddConfig(new Configs.ImageScriptArgsConfig(2, "devtree",
                 new string[] { "dtb", "dts" }));

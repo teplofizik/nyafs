@@ -114,6 +114,7 @@ namespace NyaFs.ImageFormat.Elements.Fs
                 case Types.FsType.HfsPlus: return "HFS+";
                 case Types.FsType.Ocfs2: return "OCFS2";
                 case Types.FsType.Gfs2: return "GFS2";
+                case Types.FsType.Ufs: return "UFS1";
                 default: return "Unknown";
             }
         }

@@ -57,7 +57,8 @@ namespace NyaFs.ImageFormat.Plugins
             new Gfs2FilesystemPlugin(),
             new UfsFilesystemPlugin(),
             new Ufs2FilesystemPlugin(),
-            new ReiserfsFilesystemPlugin()
+            new ReiserfsFilesystemPlugin(),
+            new ApfsFilesystemPlugin()
         };
 
         public static readonly Base.KernelPlugin[] Kernels = new Base.KernelPlugin[]

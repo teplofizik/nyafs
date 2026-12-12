@@ -39,6 +39,7 @@ namespace NyaFs.ImageFormat.Types
         Gfs2,
         Ufs,
         Ufs2,
-        Reiserfs
+        Reiserfs,
+        Apfs
     }
 }

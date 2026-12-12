@@ -11,13 +11,16 @@ namespace NyaFs.Filesystem.Ufs
     ///
     /// The superblock layout is frozen by the on-disk format; the values below were
     /// verified against images written by FreeBSD <c>makefs -t ffs -o version=1</c>
-    /// (32/48/64/128 MiB) and against the way SleuthKit reads them.
+    /// (32/48/64/128 MiB) and against the way SleuthKit reads them. UFS2 uses the same
+    /// <c>struct fs</c> (only the magic, <c>fs_sblockloc</c> and a few sizes differ).
     /// </summary>
     internal static class UfsSuperblock
     {
         public const int Offset = 8192;              // SBLOCK_UFS1
+        public const int OffsetUfs2 = 65536;         // SBLOCK_UFS2
         public const int Size = 1376;                // sizeof(struct fs)
-        public const int Sbsize = 2048;              // fs_sbsize used by newfs/makefs
+        public const int Sbsize = 2048;              // fs_sbsize used by newfs/makefs (UFS1, 1 KiB frags)
+        public const int SbsizeUfs2 = 8192;          // SBLOCKSIZE: fixed superblock/boot area
 
         public const int FirstField = 0x000;
         public const int Sblkno = 0x008;
@@ -65,13 +68,17 @@ namespace NyaFs.Filesystem.Ufs
         public const int Clean = 0x0D1;
         public const int Ronly = 0x0D2;
         public const int OldFlags = 0x0D3;
-        public const int FsMnt = 0x0D4;              // MAXMNTLEN = 88
-        public const int VolName = 0x12C;            // MAXVOLLEN = 32
-        public const int CgRotor = 0x158;
+        public const int FsMnt = 0x0D4;              // MAXMNTLEN = 468
+        public const int VolName = 0x12C;            // historical (MAXMNTLEN = 88) offset
+        public const int VolNameUfs2 = 0x2A8;        // MAXMNTLEN = 468
+        public const int CgRotor = 0x2D4;
         // ... variable-size region (pointers / spare) is left as zero ...
+        public const int MaxBSize = 0x35C;
+        public const int ProviderSize = 0x368;
+        public const int MetaSpace = 0x370;
         public const int SbLockActuAlloc = 0x3E0;
-        public const int SbLockLoc = 0x3E8;
-        public const int CsTotal = 0x3F0;            // struct csum_total (6 x int64)
+        public const int SbLockLoc = 0x3E8;          // fs_sblockactualloc / fs_sblockloc
+        public const int CsTotal = 0x3F0;            // struct csum_total (8 x int64)
         public const int Time = 0x430;
         public const int Size64 = 0x438;
         public const int Dsize64 = 0x440;
@@ -127,10 +134,15 @@ namespace NyaFs.Filesystem.Ufs
         public const int Niblk = 0x074;
         public const int InitedIblk = 0x078;
         public const int Unrefs = 0x07C;
-        public const int Space = 0x0A8;              // cg_space[] start (as written by makefs)
+        public const int Space = 0x0A8;              // cg_space[] start (as written by UFS1 makefs)
+        public const int CkHash = 0x084;
+        public const int Time = 0x088;               // cg_time (ufs_time_t) for UFS2
 
         /// <summary>Used-inode map offset for 64 inodes per group (header + legacy cylinder tables).</summary>
         public const int IusedBase = 174;
+
+        /// <summary>Used-inode map offset for UFS2 (<c>fs_old_cpg</c> is zero, no legacy tables).</summary>
+        public const int IusedBaseUfs2 = 168;
     }
 
     /// <summary>Offsets inside a UFS1 on-disk inode (<c>struct ufs1_dinode</c>, 128 bytes).</summary>
@@ -161,6 +173,41 @@ namespace NyaFs.Filesystem.Ufs
         public const int SymlinkBlockBytes = 60;     // di_db + di_ib inline area
     }
 
+    /// <summary>Offsets inside a UFS2 on-disk inode (<c>struct ufs2_dinode</c>, 256 bytes).</summary>
+    internal static class Ufs2Dinode
+    {
+        public const int Size = 256;
+        public const int Mode = 0x00;
+        public const int Nlink = 0x02;
+        public const int Uid = 0x04;
+        public const int Gid = 0x08;
+        public const int BSizeField = 0x0C;
+        public const int SizeField = 0x10;           // u_int64_t
+        public const int Blocks = 0x18;              // u_int64_t (DEV_BSIZE units)
+        public const int Atime = 0x20;
+        public const int Mtime = 0x28;
+        public const int Ctime = 0x30;
+        public const int Birthtime = 0x38;
+        public const int MtimeNsec = 0x40;
+        public const int AtimeNsec = 0x44;
+        public const int CtimeNsec = 0x48;
+        public const int BirthNsec = 0x4C;
+        public const int Gen = 0x50;
+        public const int KernFlags = 0x54;
+        public const int Flags = 0x58;
+        public const int ExtSize = 0x5C;
+        public const int ExtB = 0x60;                // 2 extended attribute block pointers
+        public const int Db = 0x70;                  // 12 direct block pointers (u_int64_t)
+        public const int Ib = 0xD0;                  // 3 indirect block pointers (u_int64_t)
+        public const int ModRev = 0xE8;
+        public const int DirDepth = 0xF0;
+        public const int CkHash = 0xF4;
+
+        public const int DirectCount = 12;
+        public const int IndirectCount = 3;
+        public const int SymlinkBlockBytes = 120;    // di_db + di_ib inline area
+    }
+
     /// <summary>BSD directory entry (<c>struct direct</c>) constants.</summary>
     internal static class UfsDirect
     {
@@ -178,7 +225,7 @@ namespace NyaFs.Filesystem.Ufs
         public const int DtSock = 12;
     }
 
-    /// <summary>Parsed UFS1 inode (only the fields the reader needs).</summary>
+    /// <summary>Parsed UFS inode (only the fields the reader needs).</summary>
     internal sealed class UfsInode
     {
         public long Ino;
@@ -189,13 +236,13 @@ namespace NyaFs.Filesystem.Ufs
         public int Mtime;
         public int Ctime;
         public uint Flags;
-        public uint Blocks;
+        public long Blocks;
         public uint Gen;
         public uint Uid;
         public uint Gid;
-        public readonly uint[] Db = new uint[UfsDinode.DirectCount];
-        public readonly uint[] Ib = new uint[UfsDinode.IndirectCount];
-        public readonly byte[] Raw = new byte[UfsDinode.Size];
+        public readonly ulong[] Db = new ulong[UfsDinode.DirectCount];
+        public readonly ulong[] Ib = new ulong[UfsDinode.IndirectCount];
+        public byte[] Raw;
 
         public bool IsDirectory => (Mode & 0xF000) == 0x4000;
         public bool IsRegular => (Mode & 0xF000) == 0x8000;
@@ -207,15 +254,17 @@ namespace NyaFs.Filesystem.Ufs
     }
 
     /// <summary>
-    /// UFS1 (Berkeley Fast Filesystem) volume reader.
+    /// UFS1/UFS2 (Berkeley Fast Filesystem) volume reader.
     ///
     /// Supported: 4 KiB..64 KiB blocks with 512..8192 byte fragments, any number of
     /// cylinder groups, direct/single/double/triple indirect blocks, BSD directories
     /// (512-byte directory blocks), fast (inline) and extent backed symlinks,
-    /// character/block devices, fifos, sockets, uid/gid/mode.
+    /// character/block devices, fifos, sockets, uid/gid/mode. Both the UFS1
+    /// (128-byte inodes, 32-bit pointers, <c>SBLOCK_UFS1</c>) and the UFS2 layout
+    /// (256-byte inodes, 64-bit pointers/sizes, <c>SBLOCK_UFS2</c>) are handled.
     ///
-    /// Not supported: UFS2 (detected and reported as unsupported), soft updates
-    /// journals, extended attributes and hard link identity.
+    /// Not supported: soft updates journals, extended attributes, ACLs and hard link
+    /// identity (a hard link is read as a separate entry sharing nothing).
     /// </summary>
     public class UfsReader : IFilesystemReader, IRootFsInfo, IDirectoryIdentity, IReadCompleteness
     {
@@ -227,6 +276,8 @@ namespace NyaFs.Filesystem.Ufs
         private readonly int NIndir;
         private readonly int InodesPerBlock;
         private readonly int InodeSize;
+        private readonly int SymlinkOffset;
+        private readonly int SymlinkInlineMax;
 
         private readonly long TotalFrags;
         private readonly int Ncg;
@@ -241,21 +292,36 @@ namespace NyaFs.Filesystem.Ufs
 
         public bool IsComplete { get; private set; } = true;
 
+        /// <summary>1 for a UFS1 volume, 2 for a UFS2 volume.</summary>
+        public int Version { get; }
+
         public string VolumeName => Label;
 
         public static bool IsUfs1(byte[] Raw) => Detect(Raw) == 1;
+        public static bool IsUfs2(byte[] Raw) => Detect(Raw) == 2;
+        public static bool IsUfs(byte[] Raw) => Detect(Raw) != 0;
 
         /// <summary>Returns 1 for UFS1, 2 for UFS2 and 0 when no superblock is present.</summary>
         public static int Detect(byte[] Raw)
         {
-            if ((Raw == null) || (Raw.Length < UfsSuperblock.Offset + UfsSuperblock.Size))
+            if (Raw == null)
                 return 0;
 
-            uint Magic = ReadU32(Raw, UfsSuperblock.Offset + UfsSuperblock.Magic);
-            if (Magic == UfsConstants.MagicUfs1)
-                return 1;
-            if (Magic == UfsConstants.MagicUfs2)
-                return 2;
+            if (Raw.Length >= UfsSuperblock.OffsetUfs2 + UfsSuperblock.Size)
+            {
+                uint Magic2 = ReadU32(Raw, UfsSuperblock.OffsetUfs2 + UfsSuperblock.Magic);
+                if (Magic2 == UfsConstants.MagicUfs2)
+                    return 2;
+            }
+
+            if (Raw.Length >= UfsSuperblock.Offset + UfsSuperblock.Size)
+            {
+                uint Magic1 = ReadU32(Raw, UfsSuperblock.Offset + UfsSuperblock.Magic);
+                if (Magic1 == UfsConstants.MagicUfs1)
+                    return 1;
+                if (Magic1 == UfsConstants.MagicUfs2)
+                    return 2;
+            }
 
             return 0;
         }
@@ -267,15 +333,7 @@ namespace NyaFs.Filesystem.Ufs
 
             Data = Raw;
 
-            if (Raw.Length < UfsSuperblock.Offset + UfsSuperblock.Size)
-                throw new InvalidOperationException("UFS superblock is missing");
-
-            int Sb = UfsSuperblock.Offset;
-            uint Magic = ReadU32(Raw, Sb + UfsSuperblock.Magic);
-            if (Magic == UfsConstants.MagicUfs2)
-                throw new InvalidOperationException("UFS2 volumes are not supported (UFS1 only)");
-            if (Magic != UfsConstants.MagicUfs1)
-                throw new InvalidOperationException("UFS1 superblock signature is missing");
+            Version = DetectSuperblock(Raw, out int Sb);
 
             BSize = (int)ReadU32(Raw, Sb + UfsSuperblock.Bsize);
             FSize = (int)ReadU32(Raw, Sb + UfsSuperblock.Fsize);
@@ -285,45 +343,93 @@ namespace NyaFs.Filesystem.Ufs
             Fpg = (int)ReadU32(Raw, Sb + UfsSuperblock.Fpg);
             Iblkno = (int)ReadU32(Raw, Sb + UfsSuperblock.Iblkno);
 
-            if ((BSize < 1024) || (BSize > 65536) || ((BSize & (BSize - 1)) != 0))
-                throw new InvalidOperationException("UFS1 superblock has an invalid block size");
-            if ((FSize < 512) || (FSize > 8192) || ((FSize & (FSize - 1)) != 0))
-                throw new InvalidOperationException("UFS1 superblock has an invalid fragment size");
-            if ((Frag < 1) || (Frag > 8) || (Frag != (BSize / FSize)))
-                throw new InvalidOperationException("UFS1 superblock has an invalid fragments-per-block value");
-            if ((Ncg <= 0) || (Ipg <= 0) || (Fpg <= 0))
-                throw new InvalidOperationException("UFS1 superblock has an invalid cylinder group geometry");
-            if (Iblkno <= 0)
-                throw new InvalidOperationException("UFS1 superblock has an invalid inode area offset");
+            string Kind = (Version == 2) ? "UFS2" : "UFS1";
 
+            if ((BSize < 1024) || (BSize > 65536) || ((BSize & (BSize - 1)) != 0))
+                throw new InvalidOperationException(Kind + " superblock has an invalid block size");
+            if ((FSize < 512) || (FSize > 8192) || ((FSize & (FSize - 1)) != 0))
+                throw new InvalidOperationException(Kind + " superblock has an invalid fragment size");
+            if ((Frag < 1) || (Frag > 8) || (Frag != (BSize / FSize)))
+                throw new InvalidOperationException(Kind + " superblock has an invalid fragments-per-block value");
+            if ((Ncg <= 0) || (Ipg <= 0) || (Fpg <= 0))
+                throw new InvalidOperationException(Kind + " superblock has an invalid cylinder group geometry");
+            if (Iblkno <= 0)
+                throw new InvalidOperationException(Kind + " superblock has an invalid inode area offset");
+
+            int DefaultInodeSize = (Version == 2) ? Ufs2Dinode.Size : UfsDinode.Size;
             int Inopb = (int)ReadU32(Raw, Sb + UfsSuperblock.Inopb);
             if ((Inopb <= 0) || ((BSize % Inopb) != 0))
-                Inopb = BSize / UfsDinode.Size;
+                Inopb = BSize / DefaultInodeSize;
 
             InodeSize = BSize / Inopb;
             InodesPerBlock = Inopb;
-            if ((InodeSize < UfsDinode.Size) || ((InodeSize % UfsDinode.Size) != 0))
+            if (Version == 2)
+            {
+                if (InodeSize != Ufs2Dinode.Size)
+                    throw new InvalidOperationException(
+                        "UFS2 volumes require 256 byte inodes (superblock reports " + InodeSize + ")");
+            }
+            else if ((InodeSize < UfsDinode.Size) || ((InodeSize % UfsDinode.Size) != 0))
+            {
                 throw new InvalidOperationException("UFS1 volumes with variable inode size are not supported");
+            }
 
-            NIndir = BSize / 4;
+            NIndir = BSize / ((Version == 2) ? 8 : 4);
 
             long Size64 = (long)ReadU64(Raw, Sb + UfsSuperblock.Size64);
             if (Size64 <= 0)
                 Size64 = (long)ReadU32(Raw, Sb + UfsSuperblock.OldSize);
             if (Size64 <= 0)
-                throw new InvalidOperationException("UFS1 superblock has no volume size");
+                throw new InvalidOperationException(Kind + " superblock has no volume size");
 
             long MaxFrags = (long)Raw.Length / FSize;
             TotalFrags = Math.Min(Size64, MaxFrags > 0 ? MaxFrags : Size64);
             if (TotalFrags < Size64)
                 IsComplete = false;
 
-            int SymlinkLen = (int)ReadU32(Raw, Sb + UfsSuperblock.MaxSymlinkLen);
-            MaxSymlinkLen = ((SymlinkLen < 0) || (SymlinkLen > UfsDinode.SymlinkBlockBytes))
-                ? UfsDinode.SymlinkBlockBytes
-                : SymlinkLen;
+            SymlinkOffset = (Version == 2) ? Ufs2Dinode.Db : UfsDinode.Db;
+            SymlinkInlineMax = (Version == 2) ? Ufs2Dinode.SymlinkBlockBytes : UfsDinode.SymlinkBlockBytes;
 
-            Label = ReadCString(Raw, Sb + UfsSuperblock.VolName, 32);
+            int SymlinkLen = (int)ReadU32(Raw, Sb + UfsSuperblock.MaxSymlinkLen);
+            if ((SymlinkLen < 0) || (SymlinkLen > SymlinkInlineMax))
+                MaxSymlinkLen = SymlinkInlineMax;
+            else if ((SymlinkLen == 0) && (Version == 2))
+                MaxSymlinkLen = SymlinkInlineMax;      // UFS2 always uses inline symlinks
+            else
+                MaxSymlinkLen = SymlinkLen;            // UFS1: 0 means "block backed only"
+
+            Label = (Version == 2)
+                ? ReadCString(Raw, Sb + UfsSuperblock.VolNameUfs2, 32)
+                : ReadCString(Raw, Sb + UfsSuperblock.VolName, 32);
+        }
+
+        private static int DetectSuperblock(byte[] Raw, out int Sb)
+        {
+            Sb = 0;
+
+            if (Raw.Length >= UfsSuperblock.OffsetUfs2 + UfsSuperblock.Size)
+            {
+                uint Magic2 = ReadU32(Raw, UfsSuperblock.OffsetUfs2 + UfsSuperblock.Magic);
+                if (Magic2 == UfsConstants.MagicUfs2)
+                {
+                    Sb = UfsSuperblock.OffsetUfs2;
+                    return 2;
+                }
+            }
+
+            if (Raw.Length >= UfsSuperblock.Offset + UfsSuperblock.Size)
+            {
+                uint Magic1 = ReadU32(Raw, UfsSuperblock.Offset + UfsSuperblock.Magic);
+                if (Magic1 == UfsConstants.MagicUfs1)
+                {
+                    Sb = UfsSuperblock.Offset;
+                    return 1;
+                }
+                if (Magic1 == UfsConstants.MagicUfs2)
+                    throw new InvalidOperationException("UFS2 superblock is missing at offset 65536");
+            }
+
+            throw new InvalidOperationException("UFS superblock signature is missing");
         }
 
         // ---------------------------------------------------------------- inode
@@ -342,7 +448,7 @@ namespace NyaFs.Filesystem.Ufs
             if (InodeCache.TryGetValue(Ino, out UfsInode Cached))
                 return Cached;
 
-            var Res = new UfsInode { Ino = Ino };
+            var Res = new UfsInode { Ino = Ino, Raw = new byte[InodeSize] };
 
             if ((Ino < 0) || ((Ino / Ipg) >= Ncg))
             {
@@ -352,31 +458,19 @@ namespace NyaFs.Filesystem.Ufs
             }
 
             long Off = InodeOffset(Ino);
-            if ((Off < 0) || (Off + UfsDinode.Size > Data.LongLength))
+            if ((Off < 0) || (Off + InodeSize > Data.LongLength))
             {
                 IsComplete = false;
                 InodeCache[Ino] = Res;
                 return Res;
             }
 
-            Array.Copy(Data, Off, Res.Raw, 0, UfsDinode.Size);
+            Array.Copy(Data, Off, Res.Raw, 0, InodeSize);
 
-            Res.Mode = ReadU16(Res.Raw, UfsDinode.Mode);
-            Res.Nlink = ReadI16(Res.Raw, UfsDinode.Nlink);
-            Res.Size = (long)ReadU64(Res.Raw, UfsDinode.SizeField);
-            Res.Atime = (int)ReadU32(Res.Raw, UfsDinode.Atime);
-            Res.Mtime = (int)ReadU32(Res.Raw, UfsDinode.Mtime);
-            Res.Ctime = (int)ReadU32(Res.Raw, UfsDinode.Ctime);
-            Res.Flags = ReadU32(Res.Raw, UfsDinode.Flags);
-            Res.Blocks = ReadU32(Res.Raw, UfsDinode.Blocks);
-            Res.Gen = ReadU32(Res.Raw, UfsDinode.Gen);
-            Res.Uid = ReadU32(Res.Raw, UfsDinode.Uid);
-            Res.Gid = ReadU32(Res.Raw, UfsDinode.Gid);
-
-            for (int I = 0; I < UfsDinode.DirectCount; I++)
-                Res.Db[I] = ReadU32(Res.Raw, UfsDinode.Db + I * 4);
-            for (int I = 0; I < UfsDinode.IndirectCount; I++)
-                Res.Ib[I] = ReadU32(Res.Raw, UfsDinode.Ib + I * 4);
+            if (Version == 2)
+                ReadInodeUfs2(Res);
+            else
+                ReadInodeUfs1(Res);
 
             if (Res.Size < 0)
             {
@@ -388,19 +482,67 @@ namespace NyaFs.Filesystem.Ufs
             return Res;
         }
 
+        private static void ReadInodeUfs1(UfsInode Res)
+        {
+            byte[] Raw = Res.Raw;
+
+            Res.Mode = ReadU16(Raw, UfsDinode.Mode);
+            Res.Nlink = ReadI16(Raw, UfsDinode.Nlink);
+            Res.Size = (long)ReadU64(Raw, UfsDinode.SizeField);
+            Res.Atime = (int)ReadU32(Raw, UfsDinode.Atime);
+            Res.Mtime = (int)ReadU32(Raw, UfsDinode.Mtime);
+            Res.Ctime = (int)ReadU32(Raw, UfsDinode.Ctime);
+            Res.Flags = ReadU32(Raw, UfsDinode.Flags);
+            Res.Blocks = ReadU32(Raw, UfsDinode.Blocks);
+            Res.Gen = ReadU32(Raw, UfsDinode.Gen);
+            Res.Uid = ReadU32(Raw, UfsDinode.Uid);
+            Res.Gid = ReadU32(Raw, UfsDinode.Gid);
+
+            for (int I = 0; I < UfsDinode.DirectCount; I++)
+                Res.Db[I] = ReadU32(Raw, UfsDinode.Db + I * 4);
+            for (int I = 0; I < UfsDinode.IndirectCount; I++)
+                Res.Ib[I] = ReadU32(Raw, UfsDinode.Ib + I * 4);
+        }
+
+        private static void ReadInodeUfs2(UfsInode Res)
+        {
+            byte[] Raw = Res.Raw;
+
+            Res.Mode = ReadU16(Raw, Ufs2Dinode.Mode);
+            Res.Nlink = ReadI16(Raw, Ufs2Dinode.Nlink);
+            Res.Uid = ReadU32(Raw, Ufs2Dinode.Uid);
+            Res.Gid = ReadU32(Raw, Ufs2Dinode.Gid);
+            Res.Size = (long)ReadU64(Raw, Ufs2Dinode.SizeField);
+            Res.Blocks = (long)ReadU64(Raw, Ufs2Dinode.Blocks);
+            Res.Atime = (int)ReadU64(Raw, Ufs2Dinode.Atime);
+            Res.Mtime = (int)ReadU64(Raw, Ufs2Dinode.Mtime);
+            Res.Ctime = (int)ReadU64(Raw, Ufs2Dinode.Ctime);
+            Res.Gen = ReadU32(Raw, Ufs2Dinode.Gen);
+            Res.Flags = ReadU32(Raw, Ufs2Dinode.Flags);
+
+            for (int I = 0; I < Ufs2Dinode.DirectCount; I++)
+                Res.Db[I] = ReadU64(Raw, Ufs2Dinode.Db + I * 8);
+            for (int I = 0; I < Ufs2Dinode.IndirectCount; I++)
+                Res.Ib[I] = ReadU64(Raw, Ufs2Dinode.Ib + I * 8);
+        }
+
         // --------------------------------------------------------------- blocks
 
-        private uint ReadPointer(ulong BlockFrag, long Index)
+        private ulong ReadPointer(ulong BlockFrag, long Index)
         {
-            long Off = (long)BlockFrag * FSize + Index * 4;
-            if ((BlockFrag == 0) || (Off < 0) || (Off + 4 > Data.LongLength))
+            if (BlockFrag == 0)
                 return 0;
 
-            return ReadU32(Data, (int)Off);
+            int Width = (Version == 2) ? 8 : 4;
+            long Off = (long)BlockFrag * FSize + Index * Width;
+            if ((Off < 0) || (Off + Width > Data.LongLength))
+                return 0;
+
+            return (Version == 2) ? ReadU64(Data, (int)Off) : ReadU32(Data, (int)Off);
         }
 
         /// <summary>Data fragment address of a logical file block, or 0 for a hole.</summary>
-        private uint GetBlockFrag(UfsInode Inode, long LogicalBlock)
+        private ulong GetBlockFrag(UfsInode Inode, long LogicalBlock)
         {
             if (LogicalBlock < UfsDinode.DirectCount)
                 return Inode.Db[LogicalBlock];
@@ -437,7 +579,7 @@ namespace NyaFs.Filesystem.Ufs
 
             if (Size > int.MaxValue)
             {
-                Log.Error(0, "UFS1 file is too large to materialize: " + Size + " bytes");
+                Log.Error(0, "UFS file is too large to materialize: " + Size + " bytes");
                 IsComplete = false;
                 Size = int.MaxValue;
             }
@@ -454,7 +596,7 @@ namespace NyaFs.Filesystem.Ufs
 
             for (long I = 0; I < Blocks; I++)
             {
-                uint FragAddr = GetBlockFrag(Inode, I);
+                ulong FragAddr = GetBlockFrag(Inode, I);
                 if (FragAddr == 0)
                     continue;
 
@@ -480,11 +622,11 @@ namespace NyaFs.Filesystem.Ufs
         /// <summary>Content of a fast (inline) symlink, or null when the inode is not fast.</summary>
         internal byte[] ReadFastSymlink(UfsInode Inode)
         {
-            if ((Inode.Size <= 0) || (Inode.Size > UfsDinode.SymlinkBlockBytes))
+            if ((Inode.Size <= 0) || (Inode.Size > SymlinkInlineMax))
                 return null;
 
             byte[] Res = new byte[Inode.Size];
-            Array.Copy(Inode.Raw, UfsDinode.Db, Res, 0, (int)Inode.Size);
+            Array.Copy(Inode.Raw, SymlinkOffset, Res, 0, (int)Inode.Size);
             return Res;
         }
 
@@ -628,8 +770,8 @@ namespace NyaFs.Filesystem.Ufs
             return DecodeDevice(Inode.Db[0]);
         }
 
-        internal static DeviceInfo DecodeDevice(uint Rdev) =>
-            new DeviceInfo((Rdev >> 8) & 0xFFFFFFu, Rdev & 0xFFu);
+        internal static DeviceInfo DecodeDevice(ulong Rdev) =>
+            new DeviceInfo((uint)((Rdev >> 8) & 0xFFFFFFu), (uint)(Rdev & 0xFFu));
 
         public FilesystemEntry[] ReadDir(string Path)
         {

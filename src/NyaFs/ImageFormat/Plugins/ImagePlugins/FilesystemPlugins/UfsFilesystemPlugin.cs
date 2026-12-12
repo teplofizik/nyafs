@@ -10,7 +10,7 @@ namespace NyaFs.ImageFormat.Plugins.ImagePlugins.FilesystemPlugins
     ///
     /// The writer produces a fresh 8 KiB/1 KiB UFS1 volume with the same cylinder
     /// group layout <c>makefs -t ffs -o version=1</c> creates, so SleuthKit and the
-    /// FreeBSD FFS code can read it. UFS2 volumes are detected but not written.
+    /// FreeBSD FFS code can read it. UFS2 volumes are handled by the separate <c>fs.ufs2</c> plugin.
     /// </summary>
     class UfsFilesystemPlugin : Base.FilesystemPlugin
     {

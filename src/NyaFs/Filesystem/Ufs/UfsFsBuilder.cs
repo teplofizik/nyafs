@@ -8,31 +8,28 @@ using NyaFs.Filesystem.Universal.Types;
 namespace NyaFs.Filesystem.Ufs
 {
     /// <summary>
-    /// Builder for fresh UFS1 (Berkeley Fast Filesystem) volumes.
+    /// Builder for fresh UFS1/UFS2 (Berkeley Fast Filesystem) volumes.
     ///
-    /// Geometry follows the classic <c>newfs</c> / <c>makefs -t ffs -o version=1</c>
-    /// layout: 8 KiB blocks with 1 KiB fragments (8 fragments per block), a
-    /// superblock at offset 8192 plus a backup copy inside every cylinder group,
-    /// 128 byte inodes and a block/inode bitmap per cylinder group. The cylinder
-    /// group summary area lives at <c>fs_csaddr</c> and every group descriptor
-    /// carries its own copy of the summary.
+    /// Geometry follows the classic <c>newfs</c> / <c>makefs -t ffs</c> layout:
+    /// 8 KiB blocks with 1 KiB fragments (8 fragments per block), a superblock at
+    /// offset 8192 (UFS1) or 65536 (UFS2) plus a backup copy inside every cylinder
+    /// group, 128 byte (UFS1) or 256 byte (UFS2) inodes and a block/inode bitmap per
+    /// cylinder group. The cylinder group summary area lives at <c>fs_csaddr</c> and
+    /// every group descriptor carries its own copy of the summary.
     ///
     /// Supported: regular files (direct plus single/double/triple indirect blocks),
     /// directories (512 byte directory blocks with <c>.</c> and <c>..</c>), fast
     /// (inline) and extent backed symlinks, character/block devices, fifos,
     /// sockets, uid/gid and file modes, names up to 255 bytes.
     ///
-    /// Not supported: UFS2, soft updates/journal, extended attributes, ACLs and
-    /// hard link identity (a hard link is stored as a separate file).
+    /// Not supported: soft updates/journal, extended attributes, ACLs and hard link
+    /// identity (a hard link is stored as a separate file).
     /// </summary>
     public sealed class UfsFsBuilder : IFilesystemBuilder
     {
         public const int BlockSize = UfsFsConstants.BlockSize;
         public const int FragmentSize = UfsFsConstants.FragmentSize;
         public const int FragsPerBlock = UfsFsConstants.FragsPerBlock;
-        public const int InodeSize = UfsDinode.Size;
-        public const int InodesPerBlock = BlockSize / InodeSize;
-        public const int NIndir = BlockSize / 4;
         public const int ContigSumSize = 8;
 
         /// <summary>Smallest volume this builder produces for the classic geometry.</summary>
@@ -41,12 +38,12 @@ namespace NyaFs.Filesystem.Ufs
         /// <summary>Largest image handled by the byte[] based pipeline.</summary>
         public const long MaximumBytes = 2L << 30;
 
-        private const int Sblkno = 16;
-        private const int Cblkno = 24;
-        private const int Iblkno = 32;
         private const int MaxNameLength = UfsDirect.MaxNameLength;
 
         private const byte FsFlagsUpdated = 0x80;
+
+        /// <summary>SBLOCKSIZE: the fixed-size superblock/boot area in front of the first data block.</summary>
+        private const int SblockArea = UfsSuperblock.SbsizeUfs2;
 
         private sealed class PlanException : Exception
         {
@@ -72,7 +69,7 @@ namespace NyaFs.Filesystem.Ufs
         private sealed class PointerBlock
         {
             public int Frag;
-            public uint[] Entries;
+            public ulong[] Entries;
         }
 
         private sealed class Node
@@ -95,8 +92,8 @@ namespace NyaFs.Filesystem.Ufs
             public byte[] Payload;
             public bool FastSymlink;
             public uint[] BlockMap;
-            public readonly uint[] Db = new uint[UfsDinode.DirectCount];
-            public readonly uint[] Ib = new uint[UfsDinode.IndirectCount];
+            public readonly ulong[] Db = new ulong[UfsDinode.DirectCount];
+            public readonly ulong[] Ib = new ulong[UfsDinode.IndirectCount];
             public readonly List<PointerBlock> Pointers = new List<PointerBlock>();
             public long BlocksSectors;
             public ushort Nlink = 1;
@@ -123,6 +120,27 @@ namespace NyaFs.Filesystem.Ufs
         private readonly string Label;
         private readonly Random Rng = new Random();
 
+        /// <summary>On-disk format version: 1 (UFS1) or 2 (UFS2).</summary>
+        public readonly int Version;
+
+        /// <summary>On-disk inode size (128 for UFS1, 256 for UFS2).</summary>
+        public readonly int InodeSize;
+
+        /// <summary>Inodes that fit into one block.</summary>
+        public readonly int InodesPerBlock;
+
+        private readonly int NIndir;
+        private readonly int PointerWidth;
+        private readonly int SymlinkInlineMax;
+        private readonly int SymlinkOffset;
+
+        // Superblock / cylinder group placement.
+        private readonly int SbOffset;
+        private readonly int SbFieldSize;
+        private readonly int Sblkno;
+        private readonly int Cblkno;
+        private readonly int Iblkno;
+
         private readonly List<Node> Nodes = new List<Node>();
         private readonly Dictionary<string, Node> NodeByPath = new Dictionary<string, Node>(StringComparer.Ordinal);
         private readonly List<CgState> Cgs = new List<CgState>();
@@ -144,10 +162,32 @@ namespace NyaFs.Filesystem.Ufs
         private int AllocCg;
         private long TimeSeconds;
 
-        public UfsFsBuilder(long RequestedBytes, string Label = null)
+        public UfsFsBuilder(long RequestedBytes, string Label = null, int Version = 1)
         {
+            if ((Version != 1) && (Version != 2))
+                throw new ArgumentOutOfRangeException(nameof(Version), "UFS version must be 1 or 2");
+
             this.RequestedBytes = RequestedBytes;
             this.Label = string.IsNullOrEmpty(Label) ? UfsFsConstants.DefaultLabel : Label;
+            this.Version = Version;
+
+            InodeSize = (Version == 2) ? Ufs2Dinode.Size : UfsDinode.Size;
+            InodesPerBlock = BlockSize / InodeSize;
+            PointerWidth = (Version == 2) ? 8 : 4;
+            NIndir = BlockSize / PointerWidth;
+            SymlinkInlineMax = (Version == 2) ? Ufs2Dinode.SymlinkBlockBytes : UfsDinode.SymlinkBlockBytes;
+            SymlinkOffset = (Version == 2) ? Ufs2Dinode.Db : UfsDinode.Db;
+
+            SbOffset = (Version == 2) ? UfsSuperblock.OffsetUfs2 : UfsSuperblock.Offset;
+            // fs_sbsize = fragroundup(sizeof(struct fs)) capped at SBLOCKSIZE.
+            SbFieldSize = RoundUp(UfsSuperblock.Size, FragmentSize);
+
+            // fs_sblkno: first fragment after the boot area + superblock, block aligned.
+            // Both newfs and makefs use SBLOCKSIZE (8192), not fs_sbsize, here.
+            int SuperFrags = (SbOffset + SblockArea + FragmentSize - 1) / FragmentSize;
+            Sblkno = RoundUp(SuperFrags, FragsPerBlock);
+            Cblkno = Sblkno + RoundUp((SblockArea + FragmentSize - 1) / FragmentSize, FragsPerBlock);
+            Iblkno = Cblkno + FragsPerBlock;
         }
 
         // ------------------------------------------------------------------ model
@@ -362,7 +402,7 @@ namespace NyaFs.Filesystem.Ufs
                 {
                     if ((N.Minor > 0xFFu) || (N.Major > 0xFFFFFFu))
                         throw new PlanException(
-                            $"device '{N.Path}' has a major/minor number that does not fit UFS1 " +
+                            $"device '{N.Path}' has a major/minor number that does not fit UFS " +
                             "(minor must be <= 255)");
                 }
             }
@@ -547,20 +587,35 @@ namespace NyaFs.Filesystem.Ufs
 
         private static int RoundUp(int Value, int To) => ((Value + To - 1) / To) * To;
 
-        private static int RoundUpInodes(int Value) =>
+        private int RoundUpInodes(int Value) =>
             Math.Max(InodesPerBlock, RoundUp(Value, InodesPerBlock));
 
-        private static void MapOffsets(int FpgValue, int IpgValue,
-            out int IusedOff, out int FreeOff, out int ClusterSumOff, out int ClusterOff, out int NextFreeOff)
+        private void MapOffsets(int FpgValue, int IpgValue,
+            out int IusedOff, out int FreeOff, out int ClusterSumField, out int ClusterOff, out int NextFreeOff)
         {
-            IusedOff = UfsCylinderGroup.IusedBase;
+            int FreeBytes = HowMany(FpgValue, 8);
+
+            IusedOff = (Version == 2) ? UfsCylinderGroup.IusedBaseUfs2 : UfsCylinderGroup.IusedBase;
             FreeOff = IusedOff + HowMany(IpgValue, 8);
-            ClusterSumOff = FreeOff + HowMany(FpgValue, 8);
-            ClusterOff = ClusterSumOff + (ContigSumSize + 1) * 4;
+
+            if (Version == 2)
+            {
+                // FreeBSD initcg(): cg_clustersumoff is four bytes before the end of
+                // the free bitmap (its slot 0 is never stored), cg_clusteroff follows
+                // contigsumsize + 1 slots.
+                ClusterSumField = FreeOff + FreeBytes - 4;
+                ClusterOff = ClusterSumField + (ContigSumSize + 1) * 4;
+            }
+            else
+            {
+                ClusterSumField = FreeOff + FreeBytes;
+                ClusterOff = ClusterSumField + (ContigSumSize + 1) * 4;
+            }
+
             NextFreeOff = ClusterOff + HowMany(FpgValue / FragsPerBlock, 8);
         }
 
-        private static int MaxFragmentsPerGroup(int IpgValue)
+        private int MaxFragmentsPerGroup(int IpgValue)
         {
             int Lo = 0;
             int Hi = 1 << 20;
@@ -634,7 +689,7 @@ namespace NyaFs.Filesystem.Ufs
             CsAddr = Dblkno;
 
             MapOffsets(Fpg, Ipg, out _, out _, out _, out _, out int NextFree);
-            CgSize = RoundUp(NextFree, 512);
+            CgSize = RoundUp(NextFree, (Version == 2) ? FragmentSize : 512);
             if (CgSize > BlockSize)
                 CgSize = BlockSize;
 
@@ -705,7 +760,7 @@ namespace NyaFs.Filesystem.Ufs
                     case NodeKind.SymLink:
                         {
                             byte[] Target = N.Target ?? Array.Empty<byte>();
-                            if (Target.LongLength < UfsDinode.SymlinkBlockBytes)
+                            if (Target.LongLength < SymlinkInlineMax)
                             {
                                 N.FastSymlink = true;
                                 N.Payload = Array.Empty<byte>();
@@ -941,13 +996,27 @@ namespace NyaFs.Filesystem.Ufs
             long Blocks = (N.Size + BlockSize - 1) / BlockSize;
             var Data = new uint[Blocks];
             long Frags = 0;
+            long MetaFrags = 0;
 
             for (long I = 0; I < Blocks; I++)
             {
                 long Remain = N.Size - I * BlockSize;
-                int Count = (Remain >= BlockSize)
-                    ? FragsPerBlock
-                    : (int)((Remain + FragmentSize - 1) / FragmentSize);
+
+                int Count;
+                if (Version == 2)
+                {
+                    // FFS only allocates fragments for the tail of a *direct* block;
+                    // every indirect-referenced data block occupies a full block.
+                    Count = ((I >= UfsDinode.DirectCount) || (Remain >= BlockSize))
+                        ? FragsPerBlock
+                        : (int)((Remain + FragmentSize - 1) / FragmentSize);
+                }
+                else
+                {
+                    Count = (Remain >= BlockSize)
+                        ? FragsPerBlock
+                        : (int)((Remain + FragmentSize - 1) / FragmentSize);
+                }
                 if (Count < 1)
                     Count = 1;
 
@@ -955,7 +1024,7 @@ namespace NyaFs.Filesystem.Ufs
                 Data[I] = (uint)Addr;
                 Frags += Count;
                 if (I < UfsDinode.DirectCount)
-                    N.Db[I] = (uint)Addr;
+                    N.Db[I] = (ulong)Addr;
             }
 
             long Index = UfsDinode.DirectCount;
@@ -966,7 +1035,7 @@ namespace NyaFs.Filesystem.Ufs
             if (Left > 0)
             {
                 long Count = Math.Min(NIndir, Left);
-                N.Ib[0] = (uint)BuildIndirect(N, 1, Index, Count, ref Frags);
+                N.Ib[0] = (ulong)BuildIndirect(N, 1, Index, Count, ref Frags, ref MetaFrags);
                 Index += Count;
                 Left -= Count;
             }
@@ -974,7 +1043,7 @@ namespace NyaFs.Filesystem.Ufs
             if (Left > 0)
             {
                 long Count = Math.Min((long)NIndir * NIndir, Left);
-                N.Ib[1] = (uint)BuildIndirect(N, 2, Index, Count, ref Frags);
+                N.Ib[1] = (ulong)BuildIndirect(N, 2, Index, Count, ref Frags, ref MetaFrags);
                 Index += Count;
                 Left -= Count;
             }
@@ -982,24 +1051,31 @@ namespace NyaFs.Filesystem.Ufs
             if (Left > 0)
             {
                 long Count = Math.Min((long)NIndir * NIndir * NIndir, Left);
-                N.Ib[2] = (uint)BuildIndirect(N, 3, Index, Count, ref Frags);
+                N.Ib[2] = (ulong)BuildIndirect(N, 3, Index, Count, ref Frags, ref MetaFrags);
                 Index += Count;
                 Left -= Count;
             }
 
             if (Left > 0)
-                throw new PlanException($"file '{N.Path}' is too large for a UFS1 inode");
+                throw new PlanException($"file '{N.Path}' is too large for a UFS inode");
 
             N.BlockMap = Data;
-            N.BlocksSectors = Frags * (FragmentSize / 512);
+
+            // UFS2/FFS counts indirect metadata blocks in di_blocks; UFS1 output keeps
+            // the historical (data only) value this builder has always produced.
+            N.BlocksSectors = (Version == 2)
+                ? (Frags + MetaFrags) * (FragmentSize / 512)
+                : Frags * (FragmentSize / 512);
         }
 
-        private int BuildIndirect(Node N, int Level, long FirstBlock, long Count, ref long Frags)
+        private int BuildIndirect(Node N, int Level, long FirstBlock, long Count,
+            ref long Frags, ref long MetaFrags)
         {
             int Frag = AllocFrags(FragsPerBlock);
             Frags += FragsPerBlock;
+            MetaFrags += FragsPerBlock;
 
-            var Entries = new uint[NIndir];
+            var Entries = new ulong[NIndir];
             long PerChild = 1;
             for (int I = 1; I < Level; I++)
                 PerChild *= NIndir;
@@ -1016,8 +1092,8 @@ namespace NyaFs.Filesystem.Ufs
                 while (Left > 0)
                 {
                     long Take = Math.Min(PerChild, Left);
-                    Entries[Child] = (uint)BuildIndirect(N, Level - 1,
-                        FirstBlock + (long)Child * PerChild, Take, ref Frags);
+                    Entries[Child] = (ulong)BuildIndirect(N, Level - 1,
+                        FirstBlock + (long)Child * PerChild, Take, ref Frags, ref MetaFrags);
                     Child++;
                     Left -= Take;
                 }
@@ -1126,7 +1202,12 @@ namespace NyaFs.Filesystem.Ufs
                 {
                     long Off = (long)P.Frag * FragmentSize;
                     for (int I = 0; I < NIndir; I++)
-                        WriteU32(Image, Off + I * 4, P.Entries[I]);
+                    {
+                        if (PointerWidth == 8)
+                            WriteU64(Image, Off + I * 8, P.Entries[I]);
+                        else
+                            WriteU32(Image, Off + I * 4, (uint)P.Entries[I]);
+                    }
                 }
             }
         }
@@ -1139,38 +1220,86 @@ namespace NyaFs.Filesystem.Ufs
                 if ((Off < 0) || (Off + InodeSize > Image.LongLength))
                     throw new PlanException("UFS inode does not fit the volume");
 
-                WriteU16(Image, Off + UfsDinode.Mode, (ushort)(TypeBits(N.Kind) | (N.Perm & 0xFFF)));
-                WriteU16(Image, Off + UfsDinode.Nlink, N.Nlink);
-                WriteU32(Image, Off + UfsDinode.OldId, N.Uid);
-                WriteU64(Image, Off + UfsDinode.SizeField, (ulong)N.Size);
-
-                WriteU32(Image, Off + UfsDinode.Atime, (uint)TimeSeconds);
-                WriteU32(Image, Off + UfsDinode.Mtime, (uint)TimeSeconds);
-                WriteU32(Image, Off + UfsDinode.Ctime, (uint)TimeSeconds);
-
-                if (N.FastSymlink)
-                {
-                    byte[] Target = N.Target ?? Array.Empty<byte>();
-                    Array.Copy(Target, 0, Image, Off + UfsDinode.Db,
-                        Math.Min(Target.Length, UfsDinode.SymlinkBlockBytes));
-                }
+                if (Version == 2)
+                    WriteInodeUfs2(N, Off);
                 else
-                {
-                    for (int I = 0; I < UfsDinode.DirectCount; I++)
-                        WriteU32(Image, Off + UfsDinode.Db + I * 4, N.Db[I]);
-                    for (int I = 0; I < UfsDinode.IndirectCount; I++)
-                        WriteU32(Image, Off + UfsDinode.Ib + I * 4, N.Ib[I]);
-                }
-
-                if ((N.Kind == NodeKind.Character) || (N.Kind == NodeKind.Block))
-                    WriteU32(Image, Off + UfsDinode.Db, EncodeDevice(N.Major, N.Minor));
-
-                WriteU32(Image, Off + UfsDinode.Flags, 0);
-                WriteU32(Image, Off + UfsDinode.Blocks, (uint)N.BlocksSectors);
-                WriteU32(Image, Off + UfsDinode.Gen, (uint)(N.Ino & 0xFFFF));
-                WriteU32(Image, Off + UfsDinode.Uid, N.Uid);
-                WriteU32(Image, Off + UfsDinode.Gid, N.Gid);
+                    WriteInodeUfs1(N, Off);
             }
+        }
+
+        private void WriteInodeUfs1(Node N, long Off)
+        {
+            WriteU16(Image, Off + UfsDinode.Mode, (ushort)(TypeBits(N.Kind) | (N.Perm & 0xFFF)));
+            WriteU16(Image, Off + UfsDinode.Nlink, N.Nlink);
+            WriteU32(Image, Off + UfsDinode.OldId, N.Uid);
+            WriteU64(Image, Off + UfsDinode.SizeField, (ulong)N.Size);
+
+            WriteU32(Image, Off + UfsDinode.Atime, (uint)TimeSeconds);
+            WriteU32(Image, Off + UfsDinode.Mtime, (uint)TimeSeconds);
+            WriteU32(Image, Off + UfsDinode.Ctime, (uint)TimeSeconds);
+
+            if (N.FastSymlink)
+            {
+                byte[] Target = N.Target ?? Array.Empty<byte>();
+                Array.Copy(Target, 0, Image, Off + UfsDinode.Db,
+                    Math.Min(Target.Length, UfsDinode.SymlinkBlockBytes));
+            }
+            else
+            {
+                for (int I = 0; I < UfsDinode.DirectCount; I++)
+                    WriteU32(Image, Off + UfsDinode.Db + I * 4, (uint)N.Db[I]);
+                for (int I = 0; I < UfsDinode.IndirectCount; I++)
+                    WriteU32(Image, Off + UfsDinode.Ib + I * 4, (uint)N.Ib[I]);
+            }
+
+            if ((N.Kind == NodeKind.Character) || (N.Kind == NodeKind.Block))
+                WriteU32(Image, Off + UfsDinode.Db, EncodeDevice(N.Major, N.Minor));
+
+            WriteU32(Image, Off + UfsDinode.Flags, 0);
+            WriteU32(Image, Off + UfsDinode.Blocks, (uint)N.BlocksSectors);
+            WriteU32(Image, Off + UfsDinode.Gen, (uint)(N.Ino & 0xFFFF));
+            WriteU32(Image, Off + UfsDinode.Uid, N.Uid);
+            WriteU32(Image, Off + UfsDinode.Gid, N.Gid);
+        }
+
+        private void WriteInodeUfs2(Node N, long Off)
+        {
+            WriteU16(Image, Off + Ufs2Dinode.Mode, (ushort)(TypeBits(N.Kind) | (N.Perm & 0xFFF)));
+            WriteU16(Image, Off + Ufs2Dinode.Nlink, N.Nlink);
+            WriteU32(Image, Off + Ufs2Dinode.Uid, N.Uid);
+            WriteU32(Image, Off + Ufs2Dinode.Gid, N.Gid);
+            WriteU32(Image, Off + Ufs2Dinode.BSizeField, (uint)BlockSize);
+            WriteU64(Image, Off + Ufs2Dinode.SizeField, (ulong)N.Size);
+            WriteU64(Image, Off + Ufs2Dinode.Blocks, (ulong)N.BlocksSectors);
+
+            WriteU64(Image, Off + Ufs2Dinode.Atime, (ulong)TimeSeconds);
+            WriteU64(Image, Off + Ufs2Dinode.Mtime, (ulong)TimeSeconds);
+            WriteU64(Image, Off + Ufs2Dinode.Ctime, (ulong)TimeSeconds);
+            WriteU64(Image, Off + Ufs2Dinode.Birthtime, (ulong)TimeSeconds);
+
+            if (N.FastSymlink)
+            {
+                byte[] Target = N.Target ?? Array.Empty<byte>();
+                Array.Copy(Target, 0, Image, Off + Ufs2Dinode.Db,
+                    Math.Min(Target.Length, Ufs2Dinode.SymlinkBlockBytes));
+            }
+            else
+            {
+                for (int I = 0; I < Ufs2Dinode.DirectCount; I++)
+                    WriteU64(Image, Off + Ufs2Dinode.Db + I * 8, N.Db[I]);
+                for (int I = 0; I < Ufs2Dinode.IndirectCount; I++)
+                    WriteU64(Image, Off + Ufs2Dinode.Ib + I * 8, N.Ib[I]);
+            }
+
+            if ((N.Kind == NodeKind.Character) || (N.Kind == NodeKind.Block))
+                WriteU64(Image, Off + Ufs2Dinode.Db, EncodeDevice(N.Major, N.Minor));
+
+            WriteU32(Image, Off + Ufs2Dinode.Gen, (uint)(N.Ino & 0xFFFF));
+            WriteU32(Image, Off + Ufs2Dinode.KernFlags, 0);
+            WriteU32(Image, Off + Ufs2Dinode.Flags, 0);
+            WriteU32(Image, Off + Ufs2Dinode.ExtSize, 0);
+            WriteU64(Image, Off + Ufs2Dinode.ExtB, 0);
+            WriteU64(Image, Off + Ufs2Dinode.ExtB + 8, 0);
         }
 
         internal static uint EncodeDevice(uint Major, uint Minor) =>
@@ -1194,10 +1323,13 @@ namespace NyaFs.Filesystem.Ufs
 
                 WriteU32(Image, Off + UfsCylinderGroup.FirstField, 0);
                 WriteU32(Image, Off + UfsCylinderGroup.Magic, UfsConstants.CgMagic);
-                WriteU32(Image, Off + UfsCylinderGroup.OldTime, (uint)TimeSeconds);
+                WriteU32(Image, Off + UfsCylinderGroup.OldTime, (Version == 2) ? 0u : (uint)TimeSeconds);
                 WriteU32(Image, Off + UfsCylinderGroup.Cgx, (uint)G);
-                WriteU16(Image, Off + UfsCylinderGroup.OldNcyl, 1);
-                WriteU16(Image, Off + UfsCylinderGroup.OldNiblk, (ushort)Math.Min(Ipg, 32767));
+                WriteU16(Image, Off + UfsCylinderGroup.OldNcyl, (Version == 2) ? (ushort)0 : (ushort)1);
+                if (Version == 2)
+                    WriteU16(Image, Off + UfsCylinderGroup.OldNiblk, 0);
+                else
+                    WriteU16(Image, Off + UfsCylinderGroup.OldNiblk, (ushort)Math.Min(Ipg, 32767));
                 WriteU32(Image, Off + UfsCylinderGroup.NDblk, (uint)Cg.NDblk);
 
                 WriteU32(Image, Off + UfsCylinderGroup.Cs + 0, (uint)Cg.NDir);
@@ -1213,18 +1345,43 @@ namespace NyaFs.Filesystem.Ufs
                     WriteU32(Image, Off + UfsCylinderGroup.FrSum + I * 4, (uint)Cg.FrSum[I]);
 
                 MapOffsets(Fpg, Ipg, out int IusedOff, out int FreeOff,
-                    out int ClusterSumOff, out int ClusterOff, out int NextFreeOff);
+                    out int ClusterSumField, out int ClusterOff, out int NextFreeOff);
 
-                WriteU32(Image, Off + UfsCylinderGroup.BtotOff, UfsCylinderGroup.Space);
-                WriteU32(Image, Off + UfsCylinderGroup.Boff, UfsCylinderGroup.Space + 4);
+                int FreeBytes = HowMany(Fpg, 8);
+                int ClusterSumBase = FreeOff + FreeBytes;
+
+                if (Version == 2)
+                {
+                    // UFS2 has no legacy rotation tables: cg_old_btotoff/cg_old_boff are zero.
+                    WriteU32(Image, Off + UfsCylinderGroup.BtotOff, 0);
+                    WriteU32(Image, Off + UfsCylinderGroup.Boff, 0);
+                }
+                else
+                {
+                    WriteU32(Image, Off + UfsCylinderGroup.BtotOff, UfsCylinderGroup.Space);
+                    WriteU32(Image, Off + UfsCylinderGroup.Boff, UfsCylinderGroup.Space + 4);
+                }
                 WriteU32(Image, Off + UfsCylinderGroup.IusedOff, (uint)IusedOff);
                 WriteU32(Image, Off + UfsCylinderGroup.FreeOff, (uint)FreeOff);
                 WriteU32(Image, Off + UfsCylinderGroup.NextFreeOff, (uint)NextFreeOff);
-                WriteU32(Image, Off + UfsCylinderGroup.ClusterSumOff, (uint)ClusterSumOff);
+                WriteU32(Image, Off + UfsCylinderGroup.ClusterSumOff, (uint)ClusterSumField);
                 WriteU32(Image, Off + UfsCylinderGroup.ClusterOff, (uint)ClusterOff);
                 WriteU32(Image, Off + UfsCylinderGroup.NClusterBlks, (uint)(Cg.NDblk / FragsPerBlock));
-                WriteU32(Image, Off + UfsCylinderGroup.Niblk, (uint)(Ipg / InodesPerBlock));
-                WriteU32(Image, Off + UfsCylinderGroup.InitedIblk, (uint)Ipg);
+                WriteU32(Image, Off + UfsCylinderGroup.Niblk,
+                    (Version == 2) ? (uint)Ipg : (uint)(Ipg / InodesPerBlock));
+                if (Version == 2)
+                {
+                    // All inodes below the CG's high-water mark must be marked initialized.
+                    int Inited = Math.Min(Ipg, RoundUp(Cg.LastInode + 1, InodesPerBlock));
+                    if (Inited < InodesPerBlock)
+                        Inited = InodesPerBlock;
+                    WriteU32(Image, Off + UfsCylinderGroup.InitedIblk, (uint)Inited);
+                    WriteU64(Image, Off + UfsCylinderGroup.Time, (ulong)TimeSeconds);
+                }
+                else
+                {
+                    WriteU32(Image, Off + UfsCylinderGroup.InitedIblk, (uint)Ipg);
+                }
                 WriteU32(Image, Off + UfsCylinderGroup.Unrefs, 0);
 
                 Array.Copy(Cg.InodeUsed, 0, Image, Off + IusedOff,
@@ -1232,8 +1389,17 @@ namespace NyaFs.Filesystem.Ufs
                 Array.Copy(Cg.Free, 0, Image, Off + FreeOff,
                     Math.Min(Cg.Free.Length, Image.Length - Off - FreeOff));
 
-                for (int I = 0; I < Cg.ClusterSum.Length; I++)
-                    WriteU32(Image, Off + ClusterSumOff + I * 4, (uint)Cg.ClusterSum[I]);
+                if (Version == 2)
+                {
+                    // Slot 0 is never stored: it overlaps the free bitmap tail.
+                    for (int I = 1; I <= ContigSumSize; I++)
+                        WriteU32(Image, Off + ClusterSumBase + (I - 1) * 4, (uint)Cg.ClusterSum[I]);
+                }
+                else
+                {
+                    for (int I = 0; I < Cg.ClusterSum.Length; I++)
+                        WriteU32(Image, Off + ClusterSumField + I * 4, (uint)Cg.ClusterSum[I]);
+                }
 
                 Array.Copy(Cg.ClusterFree, 0, Image, Off + ClusterOff,
                     Math.Min(Cg.ClusterFree.Length, Image.Length - Off - ClusterOff));
@@ -1242,7 +1408,7 @@ namespace NyaFs.Filesystem.Ufs
 
         private void WriteSuperblocks()
         {
-            WriteSuperblockAt(UfsSuperblock.Offset);
+            WriteSuperblockAt(SbOffset);
             WriteSuperblockAt(Sblkno * FragmentSize);
 
             for (int G = 1; G < Ncg; G++)
@@ -1259,41 +1425,41 @@ namespace NyaFs.Filesystem.Ufs
             WriteU32(Image, Sb + UfsSuperblock.Iblkno, (uint)Iblkno);
             WriteU32(Image, Sb + UfsSuperblock.Dblkno, (uint)Dblkno);
 
-            WriteU32(Image, Sb + UfsSuperblock.OldTime, (uint)TimeSeconds);
-            WriteU32(Image, Sb + UfsSuperblock.OldSize, (uint)TotalFrags);
-            WriteU32(Image, Sb + UfsSuperblock.OldDsize, (uint)ComputeDsize());
+            WriteU32(Image, Sb + UfsSuperblock.OldTime, (Version == 2) ? 0u : (uint)TimeSeconds);
+            WriteU32(Image, Sb + UfsSuperblock.OldSize, (Version == 2) ? 0u : (uint)TotalFrags);
+            WriteU32(Image, Sb + UfsSuperblock.OldDsize, (Version == 2) ? 0u : (uint)ComputeDsize());
             WriteU32(Image, Sb + UfsSuperblock.Ncg, (uint)Ncg);
             WriteU32(Image, Sb + UfsSuperblock.Bsize, BlockSize);
             WriteU32(Image, Sb + UfsSuperblock.Fsize, FragmentSize);
             WriteU32(Image, Sb + UfsSuperblock.Frag, FragsPerBlock);
-            WriteU32(Image, Sb + UfsSuperblock.MinFree, 5);
+            WriteU32(Image, Sb + UfsSuperblock.MinFree, (Version == 2) ? 8u : 5u);
             WriteU32(Image, Sb + UfsSuperblock.RotDelay, 0);
-            WriteU32(Image, Sb + UfsSuperblock.Rps, 60);
+            WriteU32(Image, Sb + UfsSuperblock.Rps, (Version == 2) ? 0u : 60u);
             WriteU32(Image, Sb + UfsSuperblock.Bmask, unchecked((uint)-BlockSize));
             WriteU32(Image, Sb + UfsSuperblock.Fmask, unchecked((uint)-FragmentSize));
             WriteU32(Image, Sb + UfsSuperblock.Bshift, 13);
             WriteU32(Image, Sb + UfsSuperblock.Fshift, 10);
             WriteU32(Image, Sb + UfsSuperblock.MaxContig, FragsPerBlock);
-            WriteU32(Image, Sb + UfsSuperblock.MaxBpg, NIndir);
+            WriteU32(Image, Sb + UfsSuperblock.MaxBpg, (uint)NIndir);
             WriteU32(Image, Sb + UfsSuperblock.FragShift, 3);
             WriteU32(Image, Sb + UfsSuperblock.FsToDbShift, 1);
-            WriteU32(Image, Sb + UfsSuperblock.SbSizeField, UfsSuperblock.Sbsize);
-            WriteU32(Image, Sb + UfsSuperblock.NIndir, NIndir);
-            WriteU32(Image, Sb + UfsSuperblock.Inopb, InodesPerBlock);
-            WriteU32(Image, Sb + UfsSuperblock.OldNsPf, FragmentSize / 512);
+            WriteU32(Image, Sb + UfsSuperblock.SbSizeField, (uint)SbFieldSize);
+            WriteU32(Image, Sb + UfsSuperblock.NIndir, (uint)NIndir);
+            WriteU32(Image, Sb + UfsSuperblock.Inopb, (uint)InodesPerBlock);
+            WriteU32(Image, Sb + UfsSuperblock.OldNsPf, (Version == 2) ? 0u : (uint)(FragmentSize / 512));
             WriteU32(Image, Sb + UfsSuperblock.Optim, 0);
-            WriteU32(Image, Sb + UfsSuperblock.OldNpsect, (uint)(Fpg * 2));
-            WriteU32(Image, Sb + UfsSuperblock.OldInterleave, 1);
+            WriteU32(Image, Sb + UfsSuperblock.OldNpsect, (Version == 2) ? 0u : (uint)(Fpg * 2));
+            WriteU32(Image, Sb + UfsSuperblock.OldInterleave, (Version == 2) ? 0u : 1u);
             WriteU32(Image, Sb + UfsSuperblock.OldTrackSkew, 0);
             WriteU32(Image, Sb + UfsSuperblock.FsId, (uint)TimeSeconds);
             WriteU32(Image, Sb + UfsSuperblock.FsId + 4, (uint)Rng.Next());
-            WriteU32(Image, Sb + UfsSuperblock.OldCsAddr, (uint)CsAddr);
+            WriteU32(Image, Sb + UfsSuperblock.OldCsAddr, (Version == 2) ? 0u : (uint)CsAddr);
             WriteU32(Image, Sb + UfsSuperblock.CsSize, (uint)CsSize);
             WriteU32(Image, Sb + UfsSuperblock.CgSize, (uint)CgSize);
-            WriteU32(Image, Sb + UfsSuperblock.OldNsect, (uint)(Fpg * 2));
-            WriteU32(Image, Sb + UfsSuperblock.OldSpc, (uint)(Fpg * 2));
-            WriteU32(Image, Sb + UfsSuperblock.OldNcyl, (uint)Ncg);
-            WriteU32(Image, Sb + UfsSuperblock.OldCpg, 1);
+            WriteU32(Image, Sb + UfsSuperblock.OldNsect, (Version == 2) ? 0u : (uint)(Fpg * 2));
+            WriteU32(Image, Sb + UfsSuperblock.OldSpc, (Version == 2) ? 0u : (uint)(Fpg * 2));
+            WriteU32(Image, Sb + UfsSuperblock.OldNcyl, (Version == 2) ? 0u : (uint)Ncg);
+            WriteU32(Image, Sb + UfsSuperblock.OldCpg, (Version == 2) ? 0u : 1u);
             WriteU32(Image, Sb + UfsSuperblock.Ipg, (uint)Ipg);
             WriteU32(Image, Sb + UfsSuperblock.Fpg, (uint)Fpg);
 
@@ -1307,17 +1473,23 @@ namespace NyaFs.Filesystem.Ufs
             Image[Sb + UfsSuperblock.Ronly] = 0;
             Image[Sb + UfsSuperblock.OldFlags] = FsFlagsUpdated;
 
-            byte[] VolName = Encoding.UTF8.GetBytes(Label);
-            Array.Copy(VolName, 0, Image, Sb + UfsSuperblock.VolName,
-                Math.Min(VolName.Length, UfsFsConstants.MaxVolumeName));
+            if (Version == 2)
+            {
+                WriteVolumeName(Sb + UfsSuperblock.VolNameUfs2);
+            }
+            else
+            {
+                WriteVolumeName(Sb + UfsSuperblock.VolName);
+            }
 
-            WriteU64(Image, Sb + UfsSuperblock.SbLockActuAlloc, 0);
-            WriteU64(Image, Sb + UfsSuperblock.SbLockLoc, UfsSuperblock.Offset);
+            WriteU64(Image, Sb + UfsSuperblock.SbLockActuAlloc, (ulong)SbOffset);
+            WriteU64(Image, Sb + UfsSuperblock.SbLockLoc, (ulong)SbOffset);
 
             WriteU64(Image, Sb + UfsSuperblock.CsTotal + 0, (ulong)SumDirs());
             WriteU64(Image, Sb + UfsSuperblock.CsTotal + 8, (ulong)SumFreeBlocks());
             WriteU64(Image, Sb + UfsSuperblock.CsTotal + 16, (ulong)SumFreeInodes());
             WriteU64(Image, Sb + UfsSuperblock.CsTotal + 24, (ulong)SumFreeFrags());
+            WriteU64(Image, Sb + UfsSuperblock.CsTotal + 32, 0);
 
             WriteU64(Image, Sb + UfsSuperblock.Time, (uint)TimeSeconds);
             WriteU64(Image, Sb + UfsSuperblock.Size64, (ulong)TotalFrags);
@@ -1328,20 +1500,35 @@ namespace NyaFs.Filesystem.Ufs
             WriteU32(Image, Sb + UfsSuperblock.AvgFpDir, 64);
             WriteU32(Image, Sb + UfsSuperblock.Mtime, (uint)TimeSeconds);
 
+            if (Version == 2)
+            {
+                WriteU32(Image, Sb + UfsSuperblock.MaxBSize, 65536);
+                WriteU64(Image, Sb + UfsSuperblock.ProviderSize, (ulong)TotalFrags);
+                WriteU64(Image, Sb + UfsSuperblock.MetaSpace, (ulong)ComputeMetaSpace());
+            }
+
             WriteU32(Image, Sb + UfsSuperblock.Flags, 0);
             WriteU32(Image, Sb + UfsSuperblock.ContigSumSize, ContigSumSize);
-            WriteU32(Image, Sb + UfsSuperblock.MaxSymlinkLen, UfsDinode.SymlinkBlockBytes);
-            WriteU32(Image, Sb + UfsSuperblock.OldInodeFmt, 2);
+            WriteU32(Image, Sb + UfsSuperblock.MaxSymlinkLen, (uint)SymlinkInlineMax);
+            WriteU32(Image, Sb + UfsSuperblock.OldInodeFmt, (Version == 2) ? 0u : 2u);
             WriteU64(Image, Sb + UfsSuperblock.MaxFileSize, MaxFileSize);
             WriteU64(Image, Sb + UfsSuperblock.QbMask, unchecked((ulong)(-BlockSize)));
             WriteU64(Image, Sb + UfsSuperblock.QfMask, unchecked((ulong)(-FragmentSize)));
             WriteU32(Image, Sb + UfsSuperblock.State, 0);
-            WriteU32(Image, Sb + UfsSuperblock.OldPostBlFormat, 1);
-            WriteU32(Image, Sb + UfsSuperblock.OldNrPos, 1);
-            WriteU32(Image, Sb + UfsSuperblock.Magic, UfsConstants.MagicUfs1);
+            WriteU32(Image, Sb + UfsSuperblock.OldPostBlFormat, (Version == 2) ? 0u : 1u);
+            WriteU32(Image, Sb + UfsSuperblock.OldNrPos, (Version == 2) ? 0u : 1u);
+            WriteU32(Image, Sb + UfsSuperblock.Magic,
+                (Version == 2) ? UfsConstants.MagicUfs2 : UfsConstants.MagicUfs1);
         }
 
-        private static readonly ulong MaxFileSize =
+        private void WriteVolumeName(int Offset)
+        {
+            byte[] VolName = Encoding.UTF8.GetBytes(Label);
+            Array.Copy(VolName, 0, Image, Offset,
+                Math.Min(VolName.Length, UfsFsConstants.MaxVolumeName));
+        }
+
+        private ulong MaxFileSize =>
             (ulong)BlockSize * (ulong)((long)UfsDinode.DirectCount + NIndir +
                                       (long)NIndir * NIndir + (long)NIndir * NIndir * NIndir) - 1;
 
@@ -1366,6 +1553,12 @@ namespace NyaFs.Filesystem.Ufs
                 Meta += (G == 0) ? (Dblkno + CsFrags) : (Dblkno - Sblkno);
 
             return TotalFrags - Meta;
+        }
+
+        private long ComputeMetaSpace()
+        {
+            long PerGroup = (long)Fpg * 8 / 200 / FragsPerBlock * FragsPerBlock;
+            return PerGroup;
         }
 
         private int SumDirs() => Cgs.Sum(C => C.NDir);

@@ -60,6 +60,10 @@ namespace NyaFs.Filesystem.Apfs
         public string Name;
         public ushort Flags;
         public byte[] Data;
+        public ulong StreamId;
+        public long StreamSize;
+
+        public bool IsStream => (Flags & 0x1) != 0;
     }
 
     /// <summary>
@@ -67,10 +71,11 @@ namespace NyaFs.Filesystem.Apfs
     ///
     /// Supports the container superblock and checkpoints, the container and
     /// volume object maps, catalog (fs) trees with inode, directory, file
-    /// extent, data stream and extended attribute records, and symlinks stored
-    /// in the <c>com.apple.fs.symlink</c> attribute.  Encryption, snapshots,
-    /// clones and multiple volumes are not provided; they are reported
-    /// through <see cref="IsComplete"/> where they affect the loaded data.
+    /// extent, data stream and extended attribute records, extended attributes
+    /// stored as data streams, and symlinks stored in the
+    /// <c>com.apple.fs.symlink</c> attribute.  Encryption, snapshots, clones
+    /// and multiple volumes are not provided; they are reported through
+    /// <see cref="IsComplete"/> where they affect the loaded data.
     /// </summary>
     public sealed class ApfsReader : IFilesystemReader, IRootFsInfo, IReadCompleteness, IDirectoryIdentity, IRootXattrs
     {
@@ -620,6 +625,22 @@ namespace NyaFs.Filesystem.Apfs
                                 if (Len > 0)
                                     Array.Copy(Val, 4, X.Data, 0, Len);
 
+                                if ((Flags & 0x1) != 0)
+                                {
+                                    // The value is a dstream: xattr_obj_id
+                                    // followed by the 40-byte dstream struct.
+                                    if (Len < 48)
+                                    {
+                                        IsComplete = false;
+                                        break;
+                                    }
+
+                                    X.StreamId = ApfsUtil.ReadU64(Val, 4);
+                                    X.StreamSize = (long)Math.Min(
+                                        ApfsUtil.ReadU64(Val, 12), (ulong)long.MaxValue);
+                                    X.Data = new byte[0];
+                                }
+
                                 if (!Xattrs.TryGetValue(Parsed.ObjectId, out List<ApfsXattr> List))
                                 {
                                     List = new List<ApfsXattr>();
@@ -871,6 +892,33 @@ namespace NyaFs.Filesystem.Apfs
             return Res;
         }
 
+        /// <summary>
+        /// Resolve an xattr value; stream-backed values are read from the
+        /// extents of their data stream.
+        /// </summary>
+        private byte[] XattrData(ApfsXattr X)
+        {
+            if (!X.IsStream)
+                return X.Data;
+
+            if ((X.StreamSize < 0) || (X.StreamSize > int.MaxValue))
+            {
+                IsComplete = false;
+                return null;
+            }
+
+            if (X.StreamSize == 0)
+                return new byte[0];
+
+            if (!Extents.ContainsKey(X.StreamId))
+            {
+                IsComplete = false;
+                return null;
+            }
+
+            return ReadFileData(X.StreamId, X.StreamSize);
+        }
+
         public string ReadLink(string Path)
         {
             if (!EnsureLoaded())
@@ -886,7 +934,10 @@ namespace NyaFs.Filesystem.Apfs
             if (Xattrs.TryGetValue(Id, out List<ApfsXattr> List))
                 foreach (var X in List)
                     if (X.Name == SymlinkXattr)
-                        return Encoding.UTF8.GetString(X.Data);
+                    {
+                        var Data = XattrData(X);
+                        return (Data == null) ? null : Encoding.UTF8.GetString(Data);
+                    }
 
             IsComplete = false;
             return null;
@@ -973,14 +1024,16 @@ namespace NyaFs.Filesystem.Apfs
                 Dictionary<string, byte[]> Reported = null;
                 foreach (var X in List)
                 {
-                    if ((X.Flags & 0x1) != 0)       // APFS_XATTR_DATA_STREAM
-                        continue;
                     if (X.Name == SymlinkXattr)
                         continue;                   // exposed via ReadLink
 
+                    var Value = XattrData(X);
+                    if (Value == null)
+                        continue;
+
                     if (Reported == null)
                         Reported = new Dictionary<string, byte[]>(StringComparer.Ordinal);
-                    Reported[X.Name] = X.Data;
+                    Reported[X.Name] = Value;
                 }
 
                 if ((Reported != null) && (Reported.Count > 0))
@@ -1018,8 +1071,12 @@ namespace NyaFs.Filesystem.Apfs
 
             if (Xattrs.TryGetValue(RootInodeNumber, out List<ApfsXattr> List))
                 foreach (var X in List)
-                    if ((X.Flags & 0x1) == 0)
-                        Res[X.Name] = X.Data;
+                    if (X.Name != SymlinkXattr)
+                    {
+                        var Value = XattrData(X);
+                        if (Value != null)
+                            Res[X.Name] = Value;
+                    }
 
             return Res;
         }

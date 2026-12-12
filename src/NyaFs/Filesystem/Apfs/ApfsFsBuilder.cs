@@ -20,9 +20,10 @@ namespace NyaFs.Filesystem.Apfs
     /// Populated volumes are supported: regular files with data extents (split
     /// into multiple extents when configured), directories with hashed names,
     /// symlinks stored in the <c>com.apple.fs.symlink</c> attribute, character
-    /// and block devices, fifos, sockets, ownership/mode bits, timestamps and
-    /// inline extended attributes.  Snapshots, clones, encryption, hard link
-    /// identity and multiple volumes are not implemented.
+    /// and block devices, fifos, sockets, ownership/mode bits, timestamps,
+    /// inline extended attributes and extended attributes stored as data
+    /// streams.  Snapshots, clones, encryption, hard link identity and multiple
+    /// volumes are not implemented.
     /// </summary>
     public sealed class ApfsFsBuilder : IFilesystemBuilder, IXattrBuilder
     {
@@ -44,6 +45,9 @@ namespace NyaFs.Filesystem.Apfs
 
         /// <summary>First object id handed out to additional catalog tree nodes.</summary>
         private const ulong CatNodeOidBase = 0x4000;
+
+        /// <summary>First object id handed out to extended attribute data streams.</summary>
+        private const ulong FirstXattrStreamId = 0x100000;
 
         private const uint ObjEphemeral = 0x80000000;
         private const uint ObjPhysical = 0x40000000;
@@ -155,6 +159,7 @@ namespace NyaFs.Filesystem.Apfs
             public readonly SortedDictionary<string, byte[]> Xattrs =
                 new SortedDictionary<string, byte[]>(StringComparer.Ordinal);
             public readonly List<Extent> Extents = new List<Extent>();
+            public readonly List<XattrStream> XattrStreams = new List<XattrStream>();
 
             public bool IsDirectory => (Mode & 0xF000) == SIfDir;
             public bool IsRegular => (Mode & 0xF000) == SIfReg;
@@ -168,6 +173,17 @@ namespace NyaFs.Filesystem.Apfs
             public long Logical;
             public int Blocks;
             public int Paddr;
+        }
+
+        /// <summary>An extended attribute value stored as its own data stream.</summary>
+        private sealed class XattrStream
+        {
+            public string Name;
+            public byte[] Value;
+            public ulong Id;
+            public readonly List<Extent> Extents = new List<Extent>();
+
+            public int Blocks => (Value.Length + BlockSize - 1) / BlockSize;
         }
 
         private static string NormPath(string Path)
@@ -313,7 +329,7 @@ namespace NyaFs.Filesystem.Apfs
             if ((Fs != null) && (Fs.Fs != null) && (Fs.Fs.Root != null))
             {
                 long Entries = CountEntries(Fs.Fs.Root);
-                long Content = CountContent(Fs.Fs.Root);
+                long Content = CountContent(Fs.Fs.Root) + CountXattrs(Fs.Fs.Root.Xattrs);
                 Size = Math.Max(MinimumBytes, Content + Entries * 512 + (2L << 20));
             }
 
@@ -341,11 +357,21 @@ namespace NyaFs.Filesystem.Apfs
             long Res = 0;
             foreach (var Item in Dir.Items)
             {
+                Res += CountXattrs(Item.Xattrs);
                 if (Item is Universal.Items.File File)
                     Res += ((File.Content?.LongLength ?? 0) + BlockSize - 1) & ~(long)(BlockSize - 1);
                 else if (Item is Universal.Items.Dir Sub)
                     Res += CountContent(Sub);
             }
+
+            return Res;
+        }
+
+        private static long CountXattrs(Dictionary<string, byte[]> Xattrs)
+        {
+            long Res = 0;
+            foreach (var X in Xattrs)
+                Res += ((X.Value?.LongLength ?? 0) + BlockSize - 1) & ~(long)(BlockSize - 1);
 
             return Res;
         }
@@ -789,6 +815,15 @@ namespace NyaFs.Filesystem.Apfs
             return BtreeNodeHeaderSize + BtreeInfoSize + 128 + Key + Val <= BlockSize;
         }
 
+        /// <summary>
+        /// Values up to <see cref="MaxInlineXattr"/> bytes are embedded in the
+        /// xattr record; anything larger (or too large for one catalog node)
+        /// gets a data stream of its own.
+        /// </summary>
+        private static bool XattrUsesStream(string Name, byte[] Value) =>
+            (Value.Length > MaxInlineXattr) ||
+            !FitsInlineRecord(Encoding.UTF8.GetByteCount(Name), Value.Length);
+
         private BuildPlan CreatePlan(out string Error)
         {
             Error = BuildError;
@@ -876,6 +911,7 @@ namespace NyaFs.Filesystem.Apfs
 
             // ------------------------------------------------------ file extents
             var Files = new List<Node>();
+            var Nodes = new List<Node> { Root, Private };
             var Queue = new Queue<Node>();
             Queue.Enqueue(Root);
             while (Queue.Count > 0)
@@ -883,6 +919,7 @@ namespace NyaFs.Filesystem.Apfs
                 var N = Queue.Dequeue();
                 foreach (var C in N.Children)
                 {
+                    Nodes.Add(C);
                     if (C.IsRegular)
                         Files.Add(C);
                     Queue.Enqueue(C);
@@ -908,6 +945,41 @@ namespace NyaFs.Filesystem.Apfs
                 }
             }
 
+            // ---------------------------------------------- xattr data streams
+            var Streams = new List<XattrStream>();
+            ulong NextStreamId = FirstXattrStreamId;
+            foreach (var N in Nodes)
+            {
+                N.XattrStreams.Clear();
+                foreach (var X in N.Xattrs)
+                {
+                    if (!XattrUsesStream(X.Key, X.Value))
+                        continue;
+
+                    var S = new XattrStream
+                    {
+                        Name = X.Key,
+                        Value = X.Value,
+                        Id = NextStreamId++
+                    };
+
+                    int Left = S.Blocks;
+                    int Limit = (MaxExtentBlocks > 0) ? MaxExtentBlocks : Left;
+                    long Logical = 0;
+                    while (Left > 0)
+                    {
+                        int Take = Math.Min(Left, Limit);
+                        S.Extents.Add(new Extent { Logical = Logical, Blocks = Take });
+                        Logical += (long)Take * BlockSize;
+                        Left -= Take;
+                    }
+
+                    TotalDataBlocks += S.Blocks;
+                    N.XattrStreams.Add(S);
+                    Streams.Add(S);
+                }
+            }
+
             // -------------------------------------------------- catalog records
             var ExtentRecs = new Dictionary<Extent, Rec>();
             var CatalogRecords = BuildCatalogRecords(ExtentRecs);
@@ -916,6 +988,8 @@ namespace NyaFs.Filesystem.Apfs
             int ExtentCount = 0;
             foreach (var File in Files)
                 ExtentCount += File.Extents.Count;
+            foreach (var S in Streams)
+                ExtentCount += S.Extents.Count;
 
             // Temporary trees are used only to learn the node counts.
             var DummyExtents = new List<Rec>();
@@ -952,6 +1026,13 @@ namespace NyaFs.Filesystem.Apfs
                     Cursor += E.Blocks;
                 }
 
+            foreach (var S in Streams)
+                foreach (var E in S.Extents)
+                {
+                    E.Paddr = Cursor;
+                    Cursor += E.Blocks;
+                }
+
             foreach (var Pair in ExtentRecs)
                 Pair.Value.Value = FileExtentValue(Pair.Key.Blocks, Pair.Key.Paddr);
 
@@ -970,6 +1051,9 @@ namespace NyaFs.Filesystem.Apfs
                 foreach (var File in Files)
                     foreach (var E in File.Extents)
                         All.Add((E.Paddr, E.Blocks, File.Ino));
+                foreach (var S in Streams)
+                    foreach (var E in S.Extents)
+                        All.Add((E.Paddr, E.Blocks, S.Id));
                 All.Sort((A, B) => A.Paddr.CompareTo(B.Paddr));
                 foreach (var E in All)
                     RealExtents.Add(new Rec
@@ -1046,6 +1130,9 @@ namespace NyaFs.Filesystem.Apfs
             foreach (var File in Files)
                 foreach (var E in File.Extents)
                     MarkUsed(P, E.Paddr, E.Blocks);
+            foreach (var S in Streams)
+                foreach (var E in S.Extents)
+                    MarkUsed(P, E.Paddr, E.Blocks);
 
             P.ChunkUsed = new int[P.Chunks];
             for (int I = 0; I < P.UsedChunksEnd; I++)
@@ -1064,23 +1151,15 @@ namespace NyaFs.Filesystem.Apfs
 
             // --------------------------------------------------------- counts
             ulong MaxOid = CatNodeOidBase + (ulong)P.Catalog.Count;
+            if (Streams.Count > 0)
+                MaxOid = Math.Max(MaxOid, FirstXattrStreamId + (ulong)Streams.Count);
             P.NextObjId = Math.Max(MaxOid + 1, NextIno) + 64;
 
-            var AllNodes = new List<Node>();
-            var Walk = new Queue<Node>();
-            Walk.Enqueue(Root);
-            while (Walk.Count > 0)
+            foreach (var N in Nodes)
             {
-                var N = Walk.Dequeue();
-                foreach (var C in N.Children)
-                {
-                    AllNodes.Add(C);
-                    Walk.Enqueue(C);
-                }
-            }
+                if (ReferenceEquals(N, Root) || ReferenceEquals(N, Private))
+                    continue;
 
-            foreach (var N in AllNodes)
-            {
                 if (N.IsRegular)
                     P.NumFiles++;
                 else if (N.IsDirectory)
@@ -1169,16 +1248,10 @@ namespace NyaFs.Filesystem.Apfs
                         Error = $"APFS extended attribute name '{X.Key}' on '{N.Path}' is invalid";
                         return false;
                     }
-                    if (X.Value.Length > MaxInlineXattr)
+                    if (X.Value.Length > MaximumBytes)
                     {
-                        Error = $"APFS extended attribute '{X.Key}' on '{N.Path}' is too large " +
-                                $"(inline attributes are limited to {MaxInlineXattr} bytes)";
-                        return false;
-                    }
-                    if (!FitsInlineRecord(Encoding.UTF8.GetByteCount(X.Key), X.Value.Length))
-                    {
-                        Error = $"APFS extended attribute '{X.Key}' on '{N.Path}' does not " +
-                                "fit in a catalog node";
+                        Error = $"APFS extended attribute '{X.Key}' on '{N.Path}' is larger " +
+                                "than the volume";
                         return false;
                     }
                 }
@@ -1210,8 +1283,8 @@ namespace NyaFs.Filesystem.Apfs
             Res.Add(DrecRecord(1, "private-dir", Private));
             Res.Add(DrecRecord(1, "root", Root));
 
-            AddXattrs(Res, Root);
-            AddXattrs(Res, Private);
+            AddXattrs(Res, Root, ExtentRecs);
+            AddXattrs(Res, Private, ExtentRecs);
 
             foreach (var Child in Root.Children)
                 Res.Add(DrecRecord(Root.Ino, Child.Name, Child));
@@ -1233,7 +1306,7 @@ namespace NyaFs.Filesystem.Apfs
                     Item.IsDirectory ? (uint)Item.Children.Count : 1u)
             });
 
-            AddXattrs(Res, Item);
+            AddXattrs(Res, Item, ExtentRecs);
 
             if (Item.IsRegular)
             {
@@ -1286,13 +1359,67 @@ namespace NyaFs.Filesystem.Apfs
             };
         }
 
-        private void AddXattrs(List<Rec> Res, Node Item)
+        private void AddXattrs(List<Rec> Res, Node Item, Dictionary<Extent, Rec> ExtentRecs)
         {
             if (Item.IsSymlink)
                 AddXattr(Res, Item, SymlinkXattr, 0x02 | 0x04, Encoding.UTF8.GetBytes(Item.Link));
 
             foreach (var X in Item.Xattrs)
-                AddXattr(Res, Item, X.Key, 0x02, X.Value);
+            {
+                var S = FindStream(Item, X.Key);
+                if (S == null)
+                    AddXattr(Res, Item, X.Key, 0x02, X.Value);
+                else
+                    AddStreamXattr(Res, Item, X.Key, S);
+            }
+
+            foreach (var S in Item.XattrStreams)
+                foreach (var E in S.Extents)
+                {
+                    var Rec = new Rec
+                    {
+                        Order = new Order
+                        {
+                            Id = S.Id,
+                            Type = ExtentType,
+                            Number = (ulong)E.Logical
+                        },
+                        Key = ExtentKey(S.Id, E.Logical),
+                        Value = FileExtentValue(E.Blocks, E.Paddr)
+                    };
+                    Res.Add(Rec);
+                    ExtentRecs[E] = Rec;
+                }
+        }
+
+        private static XattrStream FindStream(Node Item, string Name)
+        {
+            foreach (var S in Item.XattrStreams)
+                if (S.Name == Name)
+                    return S;
+
+            return null;
+        }
+
+        private void AddStreamXattr(List<Rec> Res, Node Item, string Name, XattrStream S)
+        {
+            var Xdata = new byte[48];
+            PutU64(Xdata, 0, S.Id);
+            PutU64(Xdata, 8, (ulong)S.Value.Length);
+            PutU64(Xdata, 16, (ulong)((long)S.Blocks * BlockSize));
+
+            Res.Add(new Rec
+            {
+                Order = new Order
+                {
+                    Id = Item.Ino,
+                    Type = XattrType,
+                    Number = 0,
+                    Name = Encoding.UTF8.GetBytes(Name)
+                },
+                Key = XattrKey(Item.Ino, Name),
+                Value = XattrValue(0x01, Xdata)
+            });
         }
 
         private void AddXattr(List<Rec> Res, Node Item, string Name, ushort Flags, byte[] Value)
@@ -2008,33 +2135,38 @@ namespace NyaFs.Filesystem.Apfs
         {
             var Queue = new Queue<Node>();
             Queue.Enqueue(Root);
+            Queue.Enqueue(Private);
             while (Queue.Count > 0)
             {
                 var N = Queue.Dequeue();
-                foreach (var C in N.Children)
-                {
-                    if (C.IsRegular && (C.Content != null))
-                    {
-                        foreach (var E in C.Extents)
-                        {
-                            long Left = (long)E.Blocks * BlockSize;
-                            long Source = E.Logical;
-                            long Destination = (long)E.Paddr * BlockSize;
-                            while (Left > 0)
-                            {
-                                int Take = (int)Math.Min(Left, BlockSize);
-                                long Available = Math.Max(0,
-                                    Math.Min(Take, C.Content.LongLength - Source));
-                                if (Available > 0)
-                                    Array.Copy(C.Content, Source, Img, Destination, Available);
-                                Source += Take;
-                                Destination += Take;
-                                Left -= Take;
-                            }
-                        }
-                    }
+                if (N.IsRegular && (N.Content != null))
+                    WriteContent(Img, N.Content, N.Extents);
 
+                foreach (var S in N.XattrStreams)
+                    WriteContent(Img, S.Value, S.Extents);
+
+                foreach (var C in N.Children)
                     Queue.Enqueue(C);
+            }
+        }
+
+        private static void WriteContent(byte[] Img, byte[] Content, List<Extent> Extents)
+        {
+            foreach (var E in Extents)
+            {
+                long Left = (long)E.Blocks * BlockSize;
+                long Source = E.Logical;
+                long Destination = (long)E.Paddr * BlockSize;
+                while (Left > 0)
+                {
+                    int Take = (int)Math.Min(Left, BlockSize);
+                    long Available = Math.Max(0,
+                        Math.Min(Take, Content.LongLength - Source));
+                    if (Available > 0)
+                        Array.Copy(Content, Source, Img, Destination, Available);
+                    Source += Take;
+                    Destination += Take;
+                    Left -= Take;
                 }
             }
         }

@@ -116,6 +116,7 @@ namespace NyaFs.ImageFormat.Elements.Fs
                 case Types.FsType.Gfs2: return "GFS2";
                 case Types.FsType.Ufs: return "UFS1";
                 case Types.FsType.Ufs2: return "UFS2";
+                case Types.FsType.Reiserfs: return "ReiserFS";
                 default: return "Unknown";
             }
         }

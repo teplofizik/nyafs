@@ -73,9 +73,16 @@ namespace NyaFs.Filesystem.Apfs
     /// volume object maps, catalog (fs) trees with inode, directory, file
     /// extent, data stream and extended attribute records, extended attributes
     /// stored as data streams, and symlinks stored in the
-    /// <c>com.apple.fs.symlink</c> attribute.  Encryption, snapshots, clones
-    /// and multiple volumes are not provided; they are reported through
-    /// <see cref="IsComplete"/> where they affect the loaded data.
+    /// <c>com.apple.fs.symlink</c> attribute.
+    ///
+    /// A container with a single volume is exposed directly, exactly like a
+    /// single-volume image.  A container with several volumes is exposed
+    /// through a synthetic root directory (mode 0755) that has one directory
+    /// per volume; file/directory access below such a directory is routed to
+    /// that volume's catalog tree.
+    ///
+    /// Encryption, snapshots and clones are not provided; they are reported
+    /// through <see cref="IsComplete"/> where they affect the loaded data.
     /// </summary>
     public sealed class ApfsReader : IFilesystemReader, IRootFsInfo, IReadCompleteness, IDirectoryIdentity, IRootXattrs
     {
@@ -96,6 +103,8 @@ namespace NyaFs.Filesystem.Apfs
         private const int XattrType = 4;
         private const int DstreamType = 6;
 
+        private const int MaxVolumes = 100;
+
         private const string SymlinkXattr = "com.apple.fs.symlink";
 
         private readonly byte[] Data;
@@ -103,32 +112,46 @@ namespace NyaFs.Filesystem.Apfs
         private readonly ulong BlockCount;
 
         private bool Loaded;
+        private bool CompleteState = true;
+        private ulong ContainerXid = 1;
+        private int DeclaredVolumeCount;
 
-        private ulong VolumeOid;
-        private ulong VolumeBlock;
-        private ulong VolumeXid = 1;
-        private uint VolumeIncompat;
-        private string VolumeLabel = "";
-        private ulong RootTreeOid;
-        private ulong VolumeOmapOid;
-        private bool RootTreeVirtual = true;
-        private bool HashedDirNames;
+        private readonly List<VolumeReader> Volumes = new List<VolumeReader>();
 
-        private readonly Dictionary<ulong, ApfsInode> Inodes = new Dictionary<ulong, ApfsInode>();
-        private readonly List<ApfsDirEntry> Entries = new List<ApfsDirEntry>();
-        private readonly Dictionary<ulong, List<ApfsExtent>> Extents = new Dictionary<ulong, List<ApfsExtent>>();
-        private readonly Dictionary<ulong, List<ApfsXattr>> Xattrs = new Dictionary<ulong, List<ApfsXattr>>();
-        private readonly Dictionary<ulong, ulong> OmapCache = new Dictionary<ulong, ulong>();
-        private readonly Dictionary<string, ulong> PathCache = new Dictionary<string, ulong>(StringComparer.Ordinal);
+        public bool IsComplete
+        {
+            get
+            {
+                EnsureLoaded();
+                return CompleteState;
+            }
+        }
 
-        public bool IsComplete { get; private set; } = true;
+        /// <summary>Number of volumes in the container.</summary>
+        public int VolumeCount
+        {
+            get { EnsureLoaded(); return Volumes.Count; }
+        }
+
+        /// <summary>Synthetic directory names of all volumes (one per volume).</summary>
+        public string[] VolumeNames
+        {
+            get
+            {
+                EnsureLoaded();
+                var Res = new string[Volumes.Count];
+                for (int I = 0; I < Volumes.Count; I++)
+                    Res[I] = Volumes[I].DirName;
+                return Res;
+            }
+        }
 
         public string VolumeName
         {
             get
             {
                 EnsureLoaded();
-                return VolumeLabel;
+                return (Volumes.Count > 0) ? Volumes[0].Label : "";
             }
         }
 
@@ -138,12 +161,12 @@ namespace NyaFs.Filesystem.Apfs
 
         public ulong VolumeXidValue
         {
-            get { EnsureLoaded(); return VolumeXid; }
+            get { EnsureLoaded(); return ContainerXid; }
         }
 
         public ulong VolumeOidValue
         {
-            get { EnsureLoaded(); return VolumeOid; }
+            get { EnsureLoaded(); return (Volumes.Count > 0) ? Volumes[0].VolumeOid : 0; }
         }
 
         public ulong RootInode => RootInodeNumber;
@@ -152,17 +175,38 @@ namespace NyaFs.Filesystem.Apfs
 
         public int InodeCount
         {
-            get { EnsureLoaded(); return Inodes.Count; }
+            get
+            {
+                EnsureLoaded();
+                int Res = 0;
+                foreach (var V in Volumes)
+                    Res += V.Inodes.Count;
+                return Res;
+            }
         }
 
         public int DirectoryEntryCount
         {
-            get { EnsureLoaded(); return Entries.Count; }
+            get
+            {
+                EnsureLoaded();
+                int Res = 0;
+                foreach (var V in Volumes)
+                    Res += V.Entries.Count;
+                return Res;
+            }
         }
 
         public bool HasPrivateDir
         {
-            get { EnsureLoaded(); return Inodes.ContainsKey(PrivateDirInodeNumber); }
+            get
+            {
+                EnsureLoaded();
+                foreach (var V in Volumes)
+                    if (V.Inodes.ContainsKey(PrivateDirInodeNumber))
+                        return true;
+                return false;
+            }
         }
 
         // --------------------------------------------------------------- detect
@@ -226,9 +270,13 @@ namespace NyaFs.Filesystem.Apfs
             if (!LoadContainer())
                 return false;
 
-            LoadCatalog();
+            foreach (var V in Volumes)
+                V.LoadCatalog();
+
             return true;
         }
+
+        private void MarkIncomplete() => CompleteState = false;
 
         // ------------------------------------------------------------ container
 
@@ -237,7 +285,7 @@ namespace NyaFs.Filesystem.Apfs
             int Need = Math.Min(Data.Length, Math.Max(VolumeBlockSize, 0x580));
             if (Need < 0x40)
             {
-                IsComplete = false;
+                MarkIncomplete();
                 return false;
             }
 
@@ -266,77 +314,103 @@ namespace NyaFs.Filesystem.Apfs
                 }
             }
 
-            VolumeXid = BestXid;
-
-            ulong FsOid = 0;
-            uint MaxFs = ApfsUtil.ReadU32(Nx, 0xB4);
-            if (MaxFs > 100)
-                MaxFs = 100;
-            for (uint I = 0; I < MaxFs; I++)
-            {
-                ulong Oid = ApfsUtil.ReadU64(Nx, 0xB8 + (int)I * 8);
-                if (Oid != 0)
-                {
-                    FsOid = Oid;
-                    break;
-                }
-            }
-
-            if (FsOid == 0)
-            {
-                IsComplete = false;
-                return false;
-            }
+            ContainerXid = BestXid;
 
             ulong ContainerOmap = ApfsUtil.ReadU64(Nx, 0xA0);
-            Dictionary<ulong, ulong> ContainerMap = ReadOmap(ContainerOmap, false);
-            if (ContainerMap == null)
+            Dictionary<ulong, ulong> ContainerMap = ReadOmap(ContainerOmap, ContainerXid, null);
+
+            // Collect the volume ids.  Newer containers keep a count in
+            // nx_fs_cnt; the array itself stops at the first unused slot, but
+            // tolerate holes the way apfsck does.
+            var Oids = new List<ulong>();
+            for (int I = 0; I < MaxVolumes; I++)
             {
-                IsComplete = false;
-                return false;
+                ulong Oid = ApfsUtil.ReadU64(Nx, 0xB8 + I * 8);
+                Oids.Add(Oid);
+                if (Oid != 0)
+                    DeclaredVolumeCount++;
             }
 
-            VolumeOid = FsOid;
-            if (!ResolveOid(ContainerMap, FsOid, VolumeXid, out VolumeBlock))
+            for (int I = 0; I < Oids.Count; I++)
             {
-                // Some containers store the volume superblock as a physical object.
-                if (BlockInRange(FsOid) && IsVolumeBlock(ApfsUtil.ReadU32(Data, BlockOffset(FsOid) + 0x20)))
-                    VolumeBlock = FsOid;
-                else
+                ulong FsOid = Oids[I];
+                if (FsOid == 0)
+                    continue;
+
+                ulong VolumeBlock;
+                if (!ResolveOid(ContainerMap, FsOid, out VolumeBlock))
                 {
-                    IsComplete = false;
-                    return false;
+                    // Some containers store the volume superblock as a physical object.
+                    if (BlockInRange(FsOid) &&
+                        IsVolumeBlock(ApfsUtil.ReadU32(Data, BlockOffset(FsOid) + 0x20)))
+                        VolumeBlock = FsOid;
+                    else
+                    {
+                        MarkIncomplete();
+                        continue;
+                    }
                 }
+
+                if (!BlockInRange(VolumeBlock))
+                {
+                    MarkIncomplete();
+                    continue;
+                }
+
+                int VOff = BlockOffset(VolumeBlock);
+                if (!IsVolumeBlock(ApfsUtil.ReadU32(Data, VOff + 0x20)))
+                {
+                    MarkIncomplete();
+                    continue;
+                }
+
+                var Volume = new VolumeReader(this, I, FsOid, VolumeBlock, ContainerXid);
+                Volumes.Add(Volume);
             }
 
-            int VOff = BlockOffset(VolumeBlock);
-            if (!IsVolumeBlock(ApfsUtil.ReadU32(Data, VOff + 0x20)))
+            if (Volumes.Count == 0)
             {
-                IsComplete = false;
+                MarkIncomplete();
                 return false;
             }
 
-            VolumeXid = Math.Max(VolumeXid, ApfsUtil.ReadU64(Data, VOff + 0x10));
-            VolumeIncompat = (uint)ApfsUtil.ReadU64(Data, VOff + 0x38);
-            VolumeLabel = ApfsUtil.ReadCString(Data, VOff + 0x2C0, 256);
-            VolumeOmapOid = ApfsUtil.ReadU64(Data, VOff + 0x80);
-            RootTreeOid = ApfsUtil.ReadU64(Data, VOff + 0x88);
-
-            // Catalog roots are virtual objects; the object map is always
-            // consulted first and physical roots fall back to their block id.
-            RootTreeVirtual = true;
-
-            // Hashed directory keys are used by case-insensitive/normalization
-            // insensitive volumes; a fully sensitive volume uses fixed names.
-            HashedDirNames = (VolumeIncompat & 0x9) != 0;
-
-            if (RootTreeOid == 0)
-            {
-                IsComplete = false;
-                return false;
-            }
-
+            AssignDirectoryNames();
             return true;
+        }
+
+        private void AssignDirectoryNames()
+        {
+            var Used = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var V in Volumes)
+            {
+                string Name = SanitizeDirectoryName(V.Label);
+                if ((Name.Length == 0) || Used.Contains(Name))
+                {
+                    int N = V.Index + 1;
+                    do
+                    {
+                        Name = "volume" + N.ToString();
+                        N++;
+                    }
+                    while (Used.Contains(Name));
+                }
+
+                V.DirName = Name;
+                Used.Add(Name);
+            }
+        }
+
+        private static string SanitizeDirectoryName(string Label)
+        {
+            if (string.IsNullOrEmpty(Label))
+                return "";
+
+            var Text = new StringBuilder(Label.Length);
+            foreach (char C in Label)
+                Text.Append(((C == '/') || (C == '\0')) ? '_' : C);
+
+            string Res = Text.ToString();
+            return (Res.Trim().Length == 0) ? "" : Res;
         }
 
         private static bool IsVolumeBlock(uint Magic) => Magic == VolumeMagic;
@@ -356,7 +430,7 @@ namespace NyaFs.Filesystem.Apfs
         // ----------------------------------------------------------------- omap
 
         /// <summary>Read an object map B-tree into an oid to physical block map.</summary>
-        private Dictionary<ulong, ulong> ReadOmap(ulong OmapPaddr, bool Volume)
+        private Dictionary<ulong, ulong> ReadOmap(ulong OmapPaddr, ulong MaxXid, VolumeReader Volume)
         {
             var Res = new Dictionary<ulong, ulong>();
             if (OmapPaddr == 0)
@@ -364,14 +438,14 @@ namespace NyaFs.Filesystem.Apfs
 
             if (!BlockInRange(OmapPaddr))
             {
-                IsComplete = false;
+                MarkIncomplete();
                 return Res;
             }
 
             int Off = BlockOffset(OmapPaddr);
             if (ApfsUtil.ReadU32(Data, Off + 0x18) != 0x4000000B)
             {
-                IsComplete = false;
+                MarkIncomplete();
                 return Res;
             }
 
@@ -379,9 +453,8 @@ namespace NyaFs.Filesystem.Apfs
             if (TreeOid == 0)
                 return Res;
 
-            var Best = new Dictionary<ulong, ulong>();
             var Seen = new HashSet<ulong>();
-            CollectTree(TreeOid, false, false, Seen,
+            CollectTree(TreeOid, false, false, Seen, Volume,
                 (Key, Val) =>
                 {
                     if (Val.Length < 16)
@@ -393,7 +466,7 @@ namespace NyaFs.Filesystem.Apfs
                     if ((Flags & 0x1) != 0)     // OMAP_VAL_DELETED
                         return;
 
-                    if (Xid > VolumeXid)
+                    if (Xid > MaxXid)
                         return;
 
                     ulong Paddr = ApfsUtil.ReadU64(Val, 8);
@@ -403,9 +476,9 @@ namespace NyaFs.Filesystem.Apfs
             return Res;
         }
 
-        private bool ResolveOid(Dictionary<ulong, ulong> Map, ulong Oid, ulong Xid, out ulong Paddr)
+        private static bool ResolveOid(Dictionary<ulong, ulong> Map, ulong Oid, out ulong Paddr)
         {
-            if (Map != null && Map.TryGetValue(Oid, out Paddr))
+            if ((Map != null) && Map.TryGetValue(Oid, out Paddr))
                 return true;
 
             Paddr = 0;
@@ -416,30 +489,30 @@ namespace NyaFs.Filesystem.Apfs
 
         /// <summary>Enumerate all leaf records of a B-tree.</summary>
         private void CollectTree(ulong RootOid, bool VirtualTree, bool Catalog,
-            HashSet<ulong> Seen, Action<byte[], byte[]> OnRecord)
+            HashSet<ulong> Seen, VolumeReader Volume, Action<byte[], byte[]> OnRecord)
         {
-            if (!EnsureRootBlock(RootOid, VirtualTree, out ulong Root))
+            if (!EnsureRootBlock(RootOid, VirtualTree, Volume, out ulong Root))
                 return;
 
             if (!BlockInRange(Root))
             {
-                IsComplete = false;
+                MarkIncomplete();
                 return;
             }
 
             int Info = BlockOffset(Root) + VolumeBlockSize - BtreeInfoSize;
             int KeySize = (int)ApfsUtil.ReadU32(Data, Info + 8);
             int ValSize = (int)ApfsUtil.ReadU32(Data, Info + 12);
-            CollectNode(Root, true, VirtualTree, Catalog, Seen, OnRecord, 0, KeySize, ValSize);
+            CollectNode(Root, true, VirtualTree, Catalog, Seen, Volume, OnRecord, 0, KeySize, ValSize);
         }
 
-        private bool EnsureRootBlock(ulong RootOid, bool VirtualTree, out ulong Paddr)
+        private bool EnsureRootBlock(ulong RootOid, bool VirtualTree, VolumeReader Volume, out ulong Paddr)
         {
             Paddr = RootOid;
             if (!VirtualTree)
                 return BlockInRange(Paddr);
 
-            Dictionary<ulong, ulong> Map = VolumeOmap();
+            Dictionary<ulong, ulong> Map = Volume?.VolumeOmap();
             if ((Map != null) && Map.TryGetValue(RootOid, out ulong Resolved))
             {
                 Paddr = Resolved;
@@ -450,38 +523,29 @@ namespace NyaFs.Filesystem.Apfs
             return BlockInRange(Paddr);
         }
 
-        private Dictionary<ulong, ulong> VolumeOmapCache;
-
-        private Dictionary<ulong, ulong> VolumeOmap()
-        {
-            if (VolumeOmapCache == null)
-                VolumeOmapCache = ReadOmap(VolumeOmapOid, true);
-
-            return VolumeOmapCache;
-        }
-
         private void CollectNode(ulong Paddr, bool IsRoot, bool VirtualTree, bool Catalog,
-            HashSet<ulong> Seen, Action<byte[], byte[]> OnRecord, int Depth, int KeySize, int ValSize)
+            HashSet<ulong> Seen, VolumeReader Volume, Action<byte[], byte[]> OnRecord,
+            int Depth, int KeySize, int ValSize)
         {
             if ((Depth > 32) || !Seen.Add(Paddr) || !BlockInRange(Paddr))
             {
-                IsComplete = false;
+                MarkIncomplete();
                 return;
             }
 
             int Off = BlockOffset(Paddr);
             if (!ApfsUtil.HasValidChecksum(Data, Off, VolumeBlockSize))
-                IsComplete = false;
+                MarkIncomplete();
 
             int Flags = ApfsUtil.ReadU16(Data, Off + 0x20);
-            int Level = ApfsUtil.ReadU16(Data, Off + 0x22);
             uint NKeys = ApfsUtil.ReadU32(Data, Off + 0x24);
+            int Level = ApfsUtil.ReadU16(Data, Off + 0x22);
             int TableLen = ApfsUtil.ReadU16(Data, Off + 0x2A);
             bool Fixed = (Flags & 0x4) != 0;
 
             if (NKeys > 100000)
             {
-                IsComplete = false;
+                MarkIncomplete();
                 return;
             }
 
@@ -512,7 +576,7 @@ namespace NyaFs.Filesystem.Apfs
                 if ((KOff < 0) || (KLen <= 0) || (KeyStart + KOff + KLen > Off + VolumeBlockSize) ||
                     (VLen < 0) || (ValEnd - VOff < Off) || (ValEnd - VOff + VLen > ValEnd))
                 {
-                    IsComplete = false;
+                    MarkIncomplete();
                     continue;
                 }
 
@@ -520,7 +584,7 @@ namespace NyaFs.Filesystem.Apfs
                 int VPos = ValEnd - VOff;
                 if (VPos < 0)
                 {
-                    IsComplete = false;
+                    MarkIncomplete();
                     continue;
                 }
 
@@ -528,17 +592,18 @@ namespace NyaFs.Filesystem.Apfs
                 {
                     if (VLen < 8)
                     {
-                        IsComplete = false;
+                        MarkIncomplete();
                         continue;
                     }
 
                     ulong Child = ApfsUtil.ReadU64(Data, VPos);
                     ulong ChildPaddr = Child;
-                    if (VirtualTree && (VolumeOmap() is Dictionary<ulong, ulong> Map) &&
+                    if (VirtualTree && (Volume?.VolumeOmap() is Dictionary<ulong, ulong> Map) &&
                         Map.TryGetValue(Child, out ulong Resolved))
                         ChildPaddr = Resolved;
 
-                    CollectNode(ChildPaddr, false, VirtualTree, Catalog, Seen, OnRecord, Depth + 1, KeySize, ValSize);
+                    CollectNode(ChildPaddr, false, VirtualTree, Catalog, Seen, Volume, OnRecord,
+                        Depth + 1, KeySize, ValSize);
                 }
                 else
                 {
@@ -551,271 +616,50 @@ namespace NyaFs.Filesystem.Apfs
             }
         }
 
-        // -------------------------------------------------------------- catalog
-
-        private void LoadCatalog()
-        {
-            var Seen = new HashSet<ulong>();
-            CollectTree(RootTreeOid, RootTreeVirtual, true, Seen,
-                (Key, Val) =>
-                {
-                    if (Key.Length < 8)
-                        return;
-
-                    ApfsKey Parsed = ParseKey(Key);
-                    switch (Parsed.Type)
-                    {
-                        case InodeType:
-                            ParseInode(Parsed.ObjectId, Val);
-                            break;
-
-                        case DirRecType:
-                            if (!string.IsNullOrEmpty(Parsed.Name))
-                            {
-                                var Entry = new ApfsDirEntry
-                                {
-                                    Parent = Parsed.ObjectId,
-                                    Name = Parsed.Name,
-                                    Child = (Val.Length >= 8) ? ApfsUtil.ReadU64(Val, 0) : 0,
-                                    Flags = (Val.Length >= 18) ? ApfsUtil.ReadU16(Val, 16) : (ushort)0
-                                };
-                                Entries.Add(Entry);
-                            }
-                            break;
-
-                        case FileExtentType:
-                            if (Val.Length >= 24)
-                            {
-                                var Ext = new ApfsExtent
-                                {
-                                    Logical = Parsed.Logical,
-                                    Length = ApfsUtil.ReadU64(Val, 0) & 0x0FFFFFFFFFFFFFFFUL,
-                                    Paddr = ApfsUtil.ReadU64(Val, 8),
-                                    CryptoId = ApfsUtil.ReadU64(Val, 16)
-                                };
-
-                                if (!Extents.TryGetValue(Parsed.ObjectId, out List<ApfsExtent> List))
-                                {
-                                    List = new List<ApfsExtent>();
-                                    Extents[Parsed.ObjectId] = List;
-                                }
-                                List.Add(Ext);
-                            }
-                            break;
-
-                        case DstreamType:
-                            // Dstream id records carry a reference count; the
-                            // logical size lives in the inode dstream xfield.
-                            break;
-
-                        case XattrType:
-                            if (!string.IsNullOrEmpty(Parsed.Name))
-                            {
-                                ushort Flags = (Val.Length >= 2) ? ApfsUtil.ReadU16(Val, 0) : (ushort)0;
-                                int Len = (Val.Length >= 4) ? ApfsUtil.ReadU16(Val, 2) : 0;
-                                if (Len > Val.Length - 4)
-                                    Len = Val.Length - 4;
-                                var X = new ApfsXattr
-                                {
-                                    ObjectId = Parsed.ObjectId,
-                                    Name = Parsed.Name,
-                                    Flags = Flags,
-                                    Data = new byte[Len]
-                                };
-                                if (Len > 0)
-                                    Array.Copy(Val, 4, X.Data, 0, Len);
-
-                                if ((Flags & 0x1) != 0)
-                                {
-                                    // The value is a dstream: xattr_obj_id
-                                    // followed by the 40-byte dstream struct.
-                                    if (Len < 48)
-                                    {
-                                        IsComplete = false;
-                                        break;
-                                    }
-
-                                    X.StreamId = ApfsUtil.ReadU64(Val, 4);
-                                    X.StreamSize = (long)Math.Min(
-                                        ApfsUtil.ReadU64(Val, 12), (ulong)long.MaxValue);
-                                    X.Data = new byte[0];
-                                }
-
-                                if (!Xattrs.TryGetValue(Parsed.ObjectId, out List<ApfsXattr> List))
-                                {
-                                    List = new List<ApfsXattr>();
-                                    Xattrs[Parsed.ObjectId] = List;
-                                }
-                                List.Add(X);
-                            }
-                            break;
-                    }
-                });
-        }
-
-        private ApfsKey ParseKey(byte[] Key)
-        {
-            ulong Header = ApfsUtil.ReadU64(Key, 0);
-            var Res = new ApfsKey
-            {
-                ObjectId = Header & 0x0FFFFFFFFFFFFFFFUL,
-                Type = (int)(Header >> 60)
-            };
-
-            switch (Res.Type)
-            {
-                case DirRecType:
-                    if (HashedDirNames && (Key.Length >= 12))
-                    {
-                        uint LenHash = ApfsUtil.ReadU32(Key, 8);
-                        int Len = (int)(LenHash & 0x3FF);
-                        Res.Name = ReadName(Key, 12, Len);
-                    }
-                    else if (Key.Length >= 10)
-                    {
-                        int Len = ApfsUtil.ReadU16(Key, 8);
-                        Res.Name = ReadName(Key, 10, Len);
-                    }
-                    break;
-
-                case FileExtentType:
-                    if (Key.Length >= 16)
-                        Res.Logical = ApfsUtil.ReadU64(Key, 8);
-                    break;
-
-                case XattrType:
-                    if (Key.Length >= 10)
-                    {
-                        int Len = ApfsUtil.ReadU16(Key, 8);
-                        Res.Name = ReadName(Key, 10, Len);
-                    }
-                    break;
-            }
-
-            return Res;
-        }
-
-        private static string ReadName(byte[] Key, int Offset, int Length)
-        {
-            if ((Length <= 0) || (Offset + Length > Key.Length))
-                return null;
-
-            int End = Offset + Length;
-            int Nul = Offset;
-            while ((Nul < End) && (Key[Nul] != 0))
-                Nul++;
-
-            return Encoding.UTF8.GetString(Key, Offset, Nul - Offset);
-        }
-
-        private void ParseInode(ulong Id, byte[] Val)
-        {
-            if (Val.Length < 0x5C)
-                return;
-
-            var Inode = new ApfsInode
-            {
-                Id = Id,
-                ParentId = ApfsUtil.ReadU64(Val, 0x00),
-                PrivateId = ApfsUtil.ReadU64(Val, 0x08),
-                CreateTime = (long)ApfsUtil.ReadU64(Val, 0x10),
-                ModTime = (long)ApfsUtil.ReadU64(Val, 0x18),
-                Uid = ApfsUtil.ReadU32(Val, 0x48),
-                Gid = ApfsUtil.ReadU32(Val, 0x4C),
-                Mode = ApfsUtil.ReadU16(Val, 0x50)
-            };
-
-            // Extended fields: inode values end with the name and other xfields.
-            if (Val.Length >= 0x60)
-            {
-                int Count = ApfsUtil.ReadU16(Val, 0x5C);
-                int Used = ApfsUtil.ReadU16(Val, 0x5E);
-                int HeaderPos = 0x60;
-                int DataPos = HeaderPos + Count * 4;
-                int DataEnd = Math.Min(Val.Length, DataPos + Used);
-                for (int I = 0; I < Count; I++)
-                {
-                    int H = HeaderPos + I * 4;
-                    if (H + 4 > Val.Length)
-                        break;
-
-                    int Type = Val[H];
-                    int Size = ApfsUtil.ReadU16(Val, H + 2);
-                    if ((Type == 8) && (DataPos + Size <= Val.Length) && (Size >= 8))
-                        Inode.Size = (long)Math.Min(ApfsUtil.ReadU64(Val, DataPos), (ulong)long.MaxValue);
-                    else if ((Type == 14) && (DataPos + Size <= Val.Length) && (Size >= 4))
-                    {
-                        Inode.Rdev = ApfsUtil.ReadU32(Val, DataPos);
-                        Inode.HasRdev = true;
-                    }
-
-                    DataPos += (Size + 7) & ~7;
-                    if (DataPos > DataEnd)
-                        break;
-                }
-            }
-
-            Inodes[Id] = Inode;
-        }
-
         // ------------------------------------------------------------ path walk
 
-        private static string GetParent(string Path)
+        private static string NormPath(string Path)
         {
-            int Pos = Path.LastIndexOf('/');
-            if (Pos <= 0)
+            if (string.IsNullOrEmpty(Path))
                 return "/";
-            return Path.Substring(0, Pos);
+
+            var Parts = new List<string>();
+            foreach (var Part in Path.Replace('\\', '/').Split('/'))
+                if ((Part.Length > 0) && (Part != "."))
+                    Parts.Add(Part);
+
+            return "/" + string.Join("/", Parts);
         }
 
-        private ulong Resolve(string Path)
+        private bool MultiVolume => (DeclaredVolumeCount > 1) || (Volumes.Count > 1);
+
+        /// <summary>
+        /// Map a public path to a volume and a volume-relative path.  The
+        /// synthetic container root maps to no volume.
+        /// </summary>
+        private VolumeReader ResolvePath(string Path, out string Relative)
         {
-            if (string.IsNullOrEmpty(Path) || (Path == "/"))
-                return RootInodeNumber;
+            string Norm = NormPath(Path);
+            Relative = Norm;
 
-            if (PathCache.TryGetValue(Path, out ulong Cached))
-                return Cached;
+            if (!MultiVolume)
+                return (Volumes.Count > 0) ? Volumes[0] : null;
 
-            string Normalized = Path.TrimEnd('/');
-            if (Normalized.Length == 0)
-                return RootInodeNumber;
+            if (Norm == "/")
+                return null;
 
-            ulong Current = RootInodeNumber;
-            foreach (string Part in Normalized.Substring(1).Split('/'))
-            {
-                if (Part.Length == 0)
-                    continue;
+            string Rest = Norm.Substring(1);
+            int Slash = Rest.IndexOf('/');
+            string Head = (Slash < 0) ? Rest : Rest.Substring(0, Slash);
 
-                if (!Inodes.TryGetValue(Current, out ApfsInode Inode) || !Inode.IsDirectory)
-                    return 0;
+            foreach (var V in Volumes)
+                if (string.Equals(V.DirName, Head, StringComparison.Ordinal))
+                {
+                    Relative = (Slash < 0) ? "/" : Norm.Substring(1 + Head.Length);
+                    return V;
+                }
 
-                ulong Next = FindChild(Current, Part);
-                if (Next == 0)
-                    return 0;
-
-                Current = Next;
-            }
-
-            PathCache[Path] = Current;
-            return Current;
-        }
-
-        private ulong FindChild(ulong Parent, string Name)
-        {
-            ulong Res = FindChildExact(Parent, Name);
-            if ((Res == 0) && (Parent == RootInodeNumber))
-                Res = FindChildExact(1, Name);
-
-            return Res;
-        }
-
-        private ulong FindChildExact(ulong Parent, string Name)
-        {
-            foreach (var Entry in Entries)
-                if ((Entry.Parent == Parent) && (Entry.Name == Name) && (Entry.Child != 0))
-                    return Entry.Child;
-
-            return 0;
+            return null;
         }
 
         // ------------------------------------------------------ IFilesystemReader
@@ -825,98 +669,8 @@ namespace NyaFs.Filesystem.Apfs
             if (!EnsureLoaded())
                 return null;
 
-            ulong Id = Resolve(Path);
-            if (Id == 0)
-                return null;
-
-            if (!Inodes.TryGetValue(Id, out ApfsInode Inode) || !Inode.IsRegular)
-                return null;
-
-            return ReadFileData(Id, Inode.Size);
-        }
-
-        private byte[] ReadFileData(ulong Id, long Size)
-        {
-            if (Size < 0)
-            {
-                IsComplete = false;
-                return null;
-            }
-            if (Size > int.MaxValue)
-            {
-                IsComplete = false;
-                return null;
-            }
-
-            var Res = new byte[Size];
-            if (Size == 0)
-                return Res;
-
-            if (!Extents.TryGetValue(Id, out List<ApfsExtent> List))
-            {
-                IsComplete = false;
-                return Res;
-            }
-
-            List.Sort((A, B) => A.Logical.CompareTo(B.Logical));
-            foreach (var Ext in List)
-            {
-                if (Ext.Logical >= (ulong)Size)
-                    continue;
-
-                if (Ext.CryptoId != 0)
-                {
-                    IsComplete = false;
-                    continue;
-                }
-
-                long Logical = (long)Ext.Logical;
-                long Len = (long)Math.Min(Ext.Length, (ulong)(Size - Logical));
-                long Done = 0;
-                while (Done < Len)
-                {
-                    ulong Paddr = Ext.Paddr + (ulong)(Done / VolumeBlockSize);
-                    int InBlock = (int)(Done % VolumeBlockSize);
-                    int Chunk = (int)Math.Min(VolumeBlockSize - InBlock, Len - Done);
-                    if (!BlockInRange(Paddr))
-                    {
-                        IsComplete = false;
-                        break;
-                    }
-
-                    Array.Copy(Data, BlockOffset(Paddr) + InBlock, Res, Logical + Done, Chunk);
-                    Done += Chunk;
-                }
-            }
-
-            return Res;
-        }
-
-        /// <summary>
-        /// Resolve an xattr value; stream-backed values are read from the
-        /// extents of their data stream.
-        /// </summary>
-        private byte[] XattrData(ApfsXattr X)
-        {
-            if (!X.IsStream)
-                return X.Data;
-
-            if ((X.StreamSize < 0) || (X.StreamSize > int.MaxValue))
-            {
-                IsComplete = false;
-                return null;
-            }
-
-            if (X.StreamSize == 0)
-                return new byte[0];
-
-            if (!Extents.ContainsKey(X.StreamId))
-            {
-                IsComplete = false;
-                return null;
-            }
-
-            return ReadFileData(X.StreamId, X.StreamSize);
+            var V = ResolvePath(Path, out string Relative);
+            return V?.Read(Relative);
         }
 
         public string ReadLink(string Path)
@@ -924,23 +678,8 @@ namespace NyaFs.Filesystem.Apfs
             if (!EnsureLoaded())
                 return null;
 
-            ulong Id = Resolve(Path);
-            if (Id == 0)
-                return null;
-
-            if (!Inodes.TryGetValue(Id, out ApfsInode Inode) || !Inode.IsSymlink)
-                return null;
-
-            if (Xattrs.TryGetValue(Id, out List<ApfsXattr> List))
-                foreach (var X in List)
-                    if (X.Name == SymlinkXattr)
-                    {
-                        var Data = XattrData(X);
-                        return (Data == null) ? null : Encoding.UTF8.GetString(Data);
-                    }
-
-            IsComplete = false;
-            return null;
+            var V = ResolvePath(Path, out string Relative);
+            return V?.ReadLink(Relative);
         }
 
         public DeviceInfo ReadDevice(string Path)
@@ -948,17 +687,8 @@ namespace NyaFs.Filesystem.Apfs
             if (!EnsureLoaded())
                 return null;
 
-            ulong Id = Resolve(Path);
-            if (Id == 0)
-                return null;
-
-            if (!Inodes.TryGetValue(Id, out ApfsInode Inode) || !Inode.HasRdev)
-                return null;
-
-            uint Rdev = Inode.Rdev;
-            uint Major = (Rdev >> 24) & 0xFF;
-            uint Minor = Rdev & 0xFFFFFF;
-            return new DeviceInfo(Major, Minor);
+            var V = ResolvePath(Path, out string Relative);
+            return V?.ReadDevice(Relative);
         }
 
         public FilesystemEntry[] ReadDir(string Path)
@@ -966,81 +696,38 @@ namespace NyaFs.Filesystem.Apfs
             if (!EnsureLoaded())
                 return null;
 
-            ulong Id = Resolve(Path);
-            if (Id == 0)
+            string Norm = NormPath(Path);
+            if (MultiVolume && (Norm == "/"))
+                return SyntheticRootEntries();
+
+            var V = ResolvePath(Norm, out string Relative);
+            if (V == null)
                 return null;
 
-            if (!Inodes.TryGetValue(Id, out ApfsInode Dir) || !Dir.IsDirectory)
-                return null;
-
-            var Res = new List<FilesystemEntry>();
-            var Seen = new HashSet<string>(StringComparer.Ordinal);
-            int Count = 0;
-
-            foreach (var Entry in Entries)
-            {
-                if (Entry.Parent != Id)
-                    continue;
-
-                AddEntry(Res, Seen, Path, Entry);
-                Count++;
-            }
-
-            // An empty APFS root exposes the volume's synthetic entries
-            // ("root" and "private-dir"), which live under object id 1.
-            if ((Count == 0) && (Id == RootInodeNumber) && (Path == "/"))
-                foreach (var Entry in Entries)
-                    if (Entry.Parent == 1)
-                        AddEntry(Res, Seen, Path, Entry);
-
-            return Res.ToArray();
+            string Prefix = MultiVolume ? ("/" + V.DirName) : "";
+            return V.ReadDir(Relative, Prefix);
         }
 
-        private void AddEntry(List<FilesystemEntry> Res, HashSet<string> Seen, string DirPath, ApfsDirEntry Entry)
+        private FilesystemEntry[] SyntheticRootEntries()
         {
-            if (!Seen.Add(Entry.Name))
-                return;
-
-            if (!Inodes.TryGetValue(Entry.Child, out ApfsInode Inode))
+            var Res = new List<FilesystemEntry>();
+            foreach (var V in Volumes)
             {
-                IsComplete = false;
-                return;
+                V.GetRootItem(out uint User, out uint Group, out uint Mode);
+                if ((Mode & 0xF000) != 0x4000)
+                    Mode = 0x1ED;
+
+                var Entry = new FilesystemEntry(FilesystemItemType.Directory,
+                    "/" + V.DirName, User, Group, Mode & 0xFFF, 0);
+
+                var RootXattrs = V.GetRootXattrs();
+                if (RootXattrs.Count > 0)
+                    Entry.Xattrs = RootXattrs;
+
+                Res.Add(Entry);
             }
 
-            FilesystemItemType Type = Universal.Helper.FsHelper.GetFsNodeType(Inode.Mode);
-            if (Type == FilesystemItemType.Unknown)
-            {
-                IsComplete = false;
-                return;
-            }
-
-            string ChildPath = (DirPath == "/") ? ("/" + Entry.Name) : (DirPath.TrimEnd('/') + "/" + Entry.Name);
-            uint Size = (uint)Math.Min(Math.Max(Inode.Size, 0), (long)uint.MaxValue);
-            var Result = new FilesystemEntry(Type, ChildPath, Inode.Uid, Inode.Gid,
-                (uint)(Inode.Mode & 0xFFF), Size);
-
-            if (Xattrs.TryGetValue(Inode.Id, out List<ApfsXattr> List))
-            {
-                Dictionary<string, byte[]> Reported = null;
-                foreach (var X in List)
-                {
-                    if (X.Name == SymlinkXattr)
-                        continue;                   // exposed via ReadLink
-
-                    var Value = XattrData(X);
-                    if (Value == null)
-                        continue;
-
-                    if (Reported == null)
-                        Reported = new Dictionary<string, byte[]>(StringComparer.Ordinal);
-                    Reported[X.Name] = Value;
-                }
-
-                if ((Reported != null) && (Reported.Count > 0))
-                    Result.Xattrs = Reported;
-            }
-
-            Res.Add(Result);
+            return Res.ToArray();
         }
 
         // ----------------------------------------------------------- optional
@@ -1054,13 +741,16 @@ namespace NyaFs.Filesystem.Apfs
             if (!EnsureLoaded())
                 return false;
 
-            if (!Inodes.TryGetValue(RootInodeNumber, out ApfsInode Inode))
+            if (MultiVolume)
+            {
+                Mode = 0x1ED;
+                return true;
+            }
+
+            if (Volumes.Count == 0)
                 return false;
 
-            User = Inode.Uid;
-            Group = Inode.Gid;
-            Mode = (uint)(Inode.Mode & 0xFFF);
-            return true;
+            return Volumes[0].GetRootItem(out User, out Group, out Mode);
         }
 
         public Dictionary<string, byte[]> GetRootXattrs()
@@ -1069,16 +759,10 @@ namespace NyaFs.Filesystem.Apfs
             if (!EnsureLoaded())
                 return Res;
 
-            if (Xattrs.TryGetValue(RootInodeNumber, out List<ApfsXattr> List))
-                foreach (var X in List)
-                    if (X.Name != SymlinkXattr)
-                    {
-                        var Value = XattrData(X);
-                        if (Value != null)
-                            Res[X.Name] = Value;
-                    }
+            if (MultiVolume || (Volumes.Count == 0))
+                return Res;
 
-            return Res;
+            return Volumes[0].GetRootXattrs();
         }
 
         public string GetDirectoryIdentity(string Path)
@@ -1086,8 +770,598 @@ namespace NyaFs.Filesystem.Apfs
             if (!EnsureLoaded())
                 return null;
 
-            ulong Id = Resolve(Path);
-            return (Id == 0) ? null : ("apfs:" + Id.ToString());
+            string Norm = NormPath(Path);
+            if (MultiVolume && (Norm == "/"))
+                return "apfs:container";
+
+            var V = ResolvePath(Norm, out string Relative);
+            if (V == null)
+                return null;
+
+            ulong Id = V.Resolve(Relative);
+            if (Id == 0)
+                return null;
+
+            return MultiVolume ? ("apfs:" + V.Index.ToString() + ":" + Id.ToString())
+                : ("apfs:" + Id.ToString());
+        }
+
+        // ---------------------------------------------------------- single volume
+
+        /// <summary>APFS volume state: one catalog tree per volume.</summary>
+        private sealed class VolumeReader
+        {
+            private readonly ApfsReader Owner;
+
+            public readonly int Index;
+            public readonly ulong VolumeOid;
+            public readonly ulong VolumeBlock;
+            public readonly ulong Xid;
+            public readonly uint Incompat;
+            public readonly string Label;
+            public readonly ulong RootTreeOid;
+            public readonly ulong VolumeOmapOid;
+            public readonly bool HashedDirNames;
+
+            public string DirName = "";
+
+            public readonly Dictionary<ulong, ApfsInode> Inodes =
+                new Dictionary<ulong, ApfsInode>();
+            public readonly List<ApfsDirEntry> Entries = new List<ApfsDirEntry>();
+            public readonly Dictionary<ulong, List<ApfsExtent>> Extents =
+                new Dictionary<ulong, List<ApfsExtent>>();
+            public readonly Dictionary<ulong, List<ApfsXattr>> Xattrs =
+                new Dictionary<ulong, List<ApfsXattr>>();
+            public readonly Dictionary<string, ulong> PathCache =
+                new Dictionary<string, ulong>(StringComparer.Ordinal);
+
+            private Dictionary<ulong, ulong> OmapCache;
+
+            public VolumeReader(ApfsReader Owner, int Index, ulong VolumeOid,
+                ulong VolumeBlock, ulong ContainerXid)
+            {
+                this.Owner = Owner;
+                this.Index = Index;
+                this.VolumeOid = VolumeOid;
+                this.VolumeBlock = VolumeBlock;
+
+                byte[] Data = Owner.Data;
+                int Off = Owner.BlockOffset(VolumeBlock);
+                Xid = Math.Max(ContainerXid, ApfsUtil.ReadU64(Data, Off + 0x10));
+                Incompat = (uint)ApfsUtil.ReadU64(Data, Off + 0x38);
+                Label = ApfsUtil.ReadCString(Data, Off + 0x2C0, 256);
+                VolumeOmapOid = ApfsUtil.ReadU64(Data, Off + 0x80);
+                RootTreeOid = ApfsUtil.ReadU64(Data, Off + 0x88);
+
+                // Hashed directory keys are used by case-insensitive/normalization
+                // insensitive volumes; a fully sensitive volume uses fixed names.
+                HashedDirNames = (Incompat & 0x9) != 0;
+
+                if (RootTreeOid == 0)
+                    Owner.MarkIncomplete();
+            }
+
+            public Dictionary<ulong, ulong> VolumeOmap()
+            {
+                if (OmapCache == null)
+                    OmapCache = Owner.ReadOmap(VolumeOmapOid, Xid, null);
+
+                return OmapCache;
+            }
+
+            // ---------------------------------------------------------- catalog
+
+            public void LoadCatalog()
+            {
+                if (RootTreeOid == 0)
+                {
+                    Owner.MarkIncomplete();
+                    return;
+                }
+
+                var Seen = new HashSet<ulong>();
+                Owner.CollectTree(RootTreeOid, true, true, Seen, this,
+                    (Key, Val) =>
+                    {
+                        if (Key.Length < 8)
+                            return;
+
+                        ApfsKey Parsed = ParseKey(Key);
+                        switch (Parsed.Type)
+                        {
+                            case InodeType:
+                                ParseInode(Parsed.ObjectId, Val);
+                                break;
+
+                            case DirRecType:
+                                if (!string.IsNullOrEmpty(Parsed.Name))
+                                {
+                                    var Entry = new ApfsDirEntry
+                                    {
+                                        Parent = Parsed.ObjectId,
+                                        Name = Parsed.Name,
+                                        Child = (Val.Length >= 8) ? ApfsUtil.ReadU64(Val, 0) : 0,
+                                        Flags = (Val.Length >= 18) ? ApfsUtil.ReadU16(Val, 16) : (ushort)0
+                                    };
+                                    Entries.Add(Entry);
+                                }
+                                break;
+
+                            case FileExtentType:
+                                if (Val.Length >= 24)
+                                {
+                                    var Ext = new ApfsExtent
+                                    {
+                                        Logical = Parsed.Logical,
+                                        Length = ApfsUtil.ReadU64(Val, 0) & 0x0FFFFFFFFFFFFFFFUL,
+                                        Paddr = ApfsUtil.ReadU64(Val, 8),
+                                        CryptoId = ApfsUtil.ReadU64(Val, 16)
+                                    };
+
+                                    if (!Extents.TryGetValue(Parsed.ObjectId, out List<ApfsExtent> List))
+                                    {
+                                        List = new List<ApfsExtent>();
+                                        Extents[Parsed.ObjectId] = List;
+                                    }
+                                    List.Add(Ext);
+                                }
+                                break;
+
+                            case DstreamType:
+                                // Dstream id records carry a reference count; the
+                                // logical size lives in the inode dstream xfield.
+                                break;
+
+                            case XattrType:
+                                if (!string.IsNullOrEmpty(Parsed.Name))
+                                {
+                                    ushort Flags = (Val.Length >= 2) ? ApfsUtil.ReadU16(Val, 0) : (ushort)0;
+                                    int Len = (Val.Length >= 4) ? ApfsUtil.ReadU16(Val, 2) : 0;
+                                    if (Len > Val.Length - 4)
+                                        Len = Val.Length - 4;
+                                    var X = new ApfsXattr
+                                    {
+                                        ObjectId = Parsed.ObjectId,
+                                        Name = Parsed.Name,
+                                        Flags = Flags,
+                                        Data = new byte[Len]
+                                    };
+                                    if (Len > 0)
+                                        Array.Copy(Val, 4, X.Data, 0, Len);
+
+                                    if ((Flags & 0x1) != 0)
+                                    {
+                                        // The value is a dstream: xattr_obj_id
+                                        // followed by the 40-byte dstream struct.
+                                        if (Len < 48)
+                                        {
+                                            Owner.MarkIncomplete();
+                                            break;
+                                        }
+
+                                        X.StreamId = ApfsUtil.ReadU64(Val, 4);
+                                        X.StreamSize = (long)Math.Min(
+                                            ApfsUtil.ReadU64(Val, 12), (ulong)long.MaxValue);
+                                        X.Data = new byte[0];
+                                    }
+
+                                    if (!Xattrs.TryGetValue(Parsed.ObjectId, out List<ApfsXattr> List))
+                                    {
+                                        List = new List<ApfsXattr>();
+                                        Xattrs[Parsed.ObjectId] = List;
+                                    }
+                                    List.Add(X);
+                                }
+                                break;
+                        }
+                    });
+            }
+
+            private ApfsKey ParseKey(byte[] Key)
+            {
+                ulong Header = ApfsUtil.ReadU64(Key, 0);
+                var Res = new ApfsKey
+                {
+                    ObjectId = Header & 0x0FFFFFFFFFFFFFFFUL,
+                    Type = (int)(Header >> 60)
+                };
+
+                switch (Res.Type)
+                {
+                    case DirRecType:
+                        if (HashedDirNames && (Key.Length >= 12))
+                        {
+                            uint LenHash = ApfsUtil.ReadU32(Key, 8);
+                            int Len = (int)(LenHash & 0x3FF);
+                            Res.Name = ReadName(Key, 12, Len);
+                        }
+                        else if (Key.Length >= 10)
+                        {
+                            int Len = ApfsUtil.ReadU16(Key, 8);
+                            Res.Name = ReadName(Key, 10, Len);
+                        }
+                        break;
+
+                    case FileExtentType:
+                        if (Key.Length >= 16)
+                            Res.Logical = ApfsUtil.ReadU64(Key, 8);
+                        break;
+
+                    case XattrType:
+                        if (Key.Length >= 10)
+                        {
+                            int Len = ApfsUtil.ReadU16(Key, 8);
+                            Res.Name = ReadName(Key, 10, Len);
+                        }
+                        break;
+                }
+
+                return Res;
+            }
+
+            private static string ReadName(byte[] Key, int Offset, int Length)
+            {
+                if ((Length <= 0) || (Offset + Length > Key.Length))
+                    return null;
+
+                int End = Offset + Length;
+                int Nul = Offset;
+                while ((Nul < End) && (Key[Nul] != 0))
+                    Nul++;
+
+                return Encoding.UTF8.GetString(Key, Offset, Nul - Offset);
+            }
+
+            private void ParseInode(ulong Id, byte[] Val)
+            {
+                if (Val.Length < 0x5C)
+                    return;
+
+                var Inode = new ApfsInode
+                {
+                    Id = Id,
+                    ParentId = ApfsUtil.ReadU64(Val, 0x00),
+                    PrivateId = ApfsUtil.ReadU64(Val, 0x08),
+                    CreateTime = (long)ApfsUtil.ReadU64(Val, 0x10),
+                    ModTime = (long)ApfsUtil.ReadU64(Val, 0x18),
+                    Uid = ApfsUtil.ReadU32(Val, 0x48),
+                    Gid = ApfsUtil.ReadU32(Val, 0x4C),
+                    Mode = ApfsUtil.ReadU16(Val, 0x50)
+                };
+
+                // Extended fields: inode values end with the name and other xfields.
+                if (Val.Length >= 0x60)
+                {
+                    int Count = ApfsUtil.ReadU16(Val, 0x5C);
+                    int Used = ApfsUtil.ReadU16(Val, 0x5E);
+                    int HeaderPos = 0x60;
+                    int DataPos = HeaderPos + Count * 4;
+                    int DataEnd = Math.Min(Val.Length, DataPos + Used);
+                    for (int I = 0; I < Count; I++)
+                    {
+                        int H = HeaderPos + I * 4;
+                        if (H + 4 > Val.Length)
+                            break;
+
+                        int Type = Val[H];
+                        int Size = ApfsUtil.ReadU16(Val, H + 2);
+                        if ((Type == 8) && (DataPos + Size <= Val.Length) && (Size >= 8))
+                            Inode.Size = (long)Math.Min(ApfsUtil.ReadU64(Val, DataPos), (ulong)long.MaxValue);
+                        else if ((Type == 14) && (DataPos + Size <= Val.Length) && (Size >= 4))
+                        {
+                            Inode.Rdev = ApfsUtil.ReadU32(Val, DataPos);
+                            Inode.HasRdev = true;
+                        }
+
+                        DataPos += (Size + 7) & ~7;
+                        if (DataPos > DataEnd)
+                            break;
+                    }
+                }
+
+                Inodes[Id] = Inode;
+            }
+
+            // --------------------------------------------------------- path walk
+
+            public ulong Resolve(string Path)
+            {
+                if (string.IsNullOrEmpty(Path) || (Path == "/"))
+                    return RootInodeNumber;
+
+                if (PathCache.TryGetValue(Path, out ulong Cached))
+                    return Cached;
+
+                string Normalized = Path.TrimEnd('/');
+                if (Normalized.Length == 0)
+                    return RootInodeNumber;
+
+                ulong Current = RootInodeNumber;
+                foreach (string Part in Normalized.Substring(1).Split('/'))
+                {
+                    if (Part.Length == 0)
+                        continue;
+
+                    if (!Inodes.TryGetValue(Current, out ApfsInode Inode) || !Inode.IsDirectory)
+                        return 0;
+
+                    ulong Next = FindChild(Current, Part);
+                    if (Next == 0)
+                        return 0;
+
+                    Current = Next;
+                }
+
+                PathCache[Path] = Current;
+                return Current;
+            }
+
+            private ulong FindChild(ulong Parent, string Name)
+            {
+                ulong Res = FindChildExact(Parent, Name);
+                if ((Res == 0) && (Parent == RootInodeNumber))
+                    Res = FindChildExact(1, Name);
+
+                return Res;
+            }
+
+            private ulong FindChildExact(ulong Parent, string Name)
+            {
+                foreach (var Entry in Entries)
+                    if ((Entry.Parent == Parent) && (Entry.Name == Name) && (Entry.Child != 0))
+                        return Entry.Child;
+
+                return 0;
+            }
+
+            // ------------------------------------------------------------ content
+
+            public byte[] Read(string Path)
+            {
+                ulong Id = Resolve(Path);
+                if (Id == 0)
+                    return null;
+
+                if (!Inodes.TryGetValue(Id, out ApfsInode Inode) || !Inode.IsRegular)
+                    return null;
+
+                return ReadFileData(Id, Inode.Size);
+            }
+
+            private byte[] ReadFileData(ulong Id, long Size)
+            {
+                if (Size < 0)
+                {
+                    Owner.MarkIncomplete();
+                    return null;
+                }
+                if (Size > int.MaxValue)
+                {
+                    Owner.MarkIncomplete();
+                    return null;
+                }
+
+                var Res = new byte[Size];
+                if (Size == 0)
+                    return Res;
+
+                if (!Extents.TryGetValue(Id, out List<ApfsExtent> List))
+                {
+                    Owner.MarkIncomplete();
+                    return Res;
+                }
+
+                List.Sort((A, B) => A.Logical.CompareTo(B.Logical));
+                foreach (var Ext in List)
+                {
+                    if (Ext.Logical >= (ulong)Size)
+                        continue;
+
+                    if (Ext.CryptoId != 0)
+                    {
+                        Owner.MarkIncomplete();
+                        continue;
+                    }
+
+                    long Logical = (long)Ext.Logical;
+                    long Len = (long)Math.Min(Ext.Length, (ulong)(Size - Logical));
+                    long Done = 0;
+                    while (Done < Len)
+                    {
+                        ulong Paddr = Ext.Paddr + (ulong)(Done / Owner.VolumeBlockSize);
+                        int InBlock = (int)(Done % Owner.VolumeBlockSize);
+                        int Chunk = (int)Math.Min(Owner.VolumeBlockSize - InBlock, Len - Done);
+                        if (!Owner.BlockInRange(Paddr))
+                        {
+                            Owner.MarkIncomplete();
+                            break;
+                        }
+
+                        Array.Copy(Owner.Data, Owner.BlockOffset(Paddr) + InBlock, Res, Logical + Done, Chunk);
+                        Done += Chunk;
+                    }
+                }
+
+                return Res;
+            }
+
+            /// <summary>
+            /// Resolve an xattr value; stream-backed values are read from the
+            /// extents of their data stream.
+            /// </summary>
+            private byte[] XattrData(ApfsXattr X)
+            {
+                if (!X.IsStream)
+                    return X.Data;
+
+                if ((X.StreamSize < 0) || (X.StreamSize > int.MaxValue))
+                {
+                    Owner.MarkIncomplete();
+                    return null;
+                }
+
+                if (X.StreamSize == 0)
+                    return new byte[0];
+
+                if (!Extents.ContainsKey(X.StreamId))
+                {
+                    Owner.MarkIncomplete();
+                    return null;
+                }
+
+                return ReadFileData(X.StreamId, X.StreamSize);
+            }
+
+            public string ReadLink(string Path)
+            {
+                ulong Id = Resolve(Path);
+                if (Id == 0)
+                    return null;
+
+                if (!Inodes.TryGetValue(Id, out ApfsInode Inode) || !Inode.IsSymlink)
+                    return null;
+
+                if (Xattrs.TryGetValue(Id, out List<ApfsXattr> List))
+                    foreach (var X in List)
+                        if (X.Name == SymlinkXattr)
+                        {
+                            var Data = XattrData(X);
+                            return (Data == null) ? null : Encoding.UTF8.GetString(Data);
+                        }
+
+                Owner.MarkIncomplete();
+                return null;
+            }
+
+            public DeviceInfo ReadDevice(string Path)
+            {
+                ulong Id = Resolve(Path);
+                if (Id == 0)
+                    return null;
+
+                if (!Inodes.TryGetValue(Id, out ApfsInode Inode) || !Inode.HasRdev)
+                    return null;
+
+                uint Rdev = Inode.Rdev;
+                uint Major = (Rdev >> 24) & 0xFF;
+                uint Minor = Rdev & 0xFFFFFF;
+                return new DeviceInfo(Major, Minor);
+            }
+
+            public FilesystemEntry[] ReadDir(string Path, string Prefix)
+            {
+                ulong Id = Resolve(Path);
+                if (Id == 0)
+                    return null;
+
+                if (!Inodes.TryGetValue(Id, out ApfsInode Dir) || !Dir.IsDirectory)
+                    return null;
+
+                var Res = new List<FilesystemEntry>();
+                var Seen = new HashSet<string>(StringComparer.Ordinal);
+                int Count = 0;
+
+                foreach (var Entry in Entries)
+                {
+                    if (Entry.Parent != Id)
+                        continue;
+
+                    AddEntry(Res, Seen, Path, Prefix, Entry);
+                    Count++;
+                }
+
+                // An empty APFS root exposes the volume's synthetic entries
+                // ("root" and "private-dir"), which live under object id 1.
+                if ((Count == 0) && (Id == RootInodeNumber) && (Path == "/"))
+                    foreach (var Entry in Entries)
+                        if (Entry.Parent == 1)
+                            AddEntry(Res, Seen, Path, Prefix, Entry);
+
+                return Res.ToArray();
+            }
+
+            private void AddEntry(List<FilesystemEntry> Res, HashSet<string> Seen,
+                string DirPath, string Prefix, ApfsDirEntry Entry)
+            {
+                if (!Seen.Add(Entry.Name))
+                    return;
+
+                if (!Inodes.TryGetValue(Entry.Child, out ApfsInode Inode))
+                {
+                    Owner.MarkIncomplete();
+                    return;
+                }
+
+                FilesystemItemType Type = Universal.Helper.FsHelper.GetFsNodeType(Inode.Mode);
+                if (Type == FilesystemItemType.Unknown)
+                {
+                    Owner.MarkIncomplete();
+                    return;
+                }
+
+                string ChildPath = (DirPath == "/")
+                    ? (Prefix + "/" + Entry.Name)
+                    : (Prefix + DirPath.TrimEnd('/') + "/" + Entry.Name);
+                uint Size = (uint)Math.Min(Math.Max(Inode.Size, 0), (long)uint.MaxValue);
+                var Result = new FilesystemEntry(Type, ChildPath, Inode.Uid, Inode.Gid,
+                    (uint)(Inode.Mode & 0xFFF), Size);
+
+                if (Xattrs.TryGetValue(Inode.Id, out List<ApfsXattr> List))
+                {
+                    Dictionary<string, byte[]> Reported = null;
+                    foreach (var X in List)
+                    {
+                        if (X.Name == SymlinkXattr)
+                            continue;                   // exposed via ReadLink
+
+                        var Value = XattrData(X);
+                        if (Value == null)
+                            continue;
+
+                        if (Reported == null)
+                            Reported = new Dictionary<string, byte[]>(StringComparer.Ordinal);
+                        Reported[X.Name] = Value;
+                    }
+
+                    if ((Reported != null) && (Reported.Count > 0))
+                        Result.Xattrs = Reported;
+                }
+
+                Res.Add(Result);
+            }
+
+            // ------------------------------------------------------------ root
+
+            public bool GetRootItem(out uint User, out uint Group, out uint Mode)
+            {
+                User = 0;
+                Group = 0;
+                Mode = 0x1ED;
+
+                if (!Inodes.TryGetValue(RootInodeNumber, out ApfsInode Inode))
+                    return false;
+
+                User = Inode.Uid;
+                Group = Inode.Gid;
+                Mode = (uint)(Inode.Mode & 0xFFF);
+                return true;
+            }
+
+            public Dictionary<string, byte[]> GetRootXattrs()
+            {
+                var Res = new Dictionary<string, byte[]>(StringComparer.Ordinal);
+
+                if (Xattrs.TryGetValue(RootInodeNumber, out List<ApfsXattr> List))
+                    foreach (var X in List)
+                        if (X.Name != SymlinkXattr)
+                        {
+                            var Value = XattrData(X);
+                            if (Value != null)
+                                Res[X.Name] = Value;
+                        }
+
+                return Res;
+            }
         }
     }
 

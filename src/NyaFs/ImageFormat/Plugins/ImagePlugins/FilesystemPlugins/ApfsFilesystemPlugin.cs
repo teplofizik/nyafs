@@ -7,15 +7,18 @@ namespace NyaFs.ImageFormat.Plugins.ImagePlugins.FilesystemPlugins
     /// <summary>
     /// APFS container reader and writer.
     ///
-    /// The writer produces a fresh, single-volume APFS container equivalent to
+    /// The writer produces a fresh APFS container equivalent to
     /// <c>mkapfs</c>: 4096 byte blocks, the container and volume object maps, a
     /// catalog tree with the <c>root</c> and <c>private-dir</c> inodes,
     /// extent-reference and snapshot metadata trees and a valid checkpoint.
     ///
     /// Volume content is written as well: files and their data extents,
     /// directories, symlinks, character/block devices, fifos, sockets,
-    /// ownership/mode bits and inline extended attributes.  Snapshots, clones,
-    /// encryption, hard link identity and multiple volumes are not supported.
+    /// ownership/mode bits and inline extended attributes.  With
+    /// <c>split-volumes</c> every direct child directory of the universal root
+    /// becomes a separate APFS volume; otherwise the container has a single
+    /// volume.  Snapshots, clones, encryption and hard link identity are not
+    /// supported.
     /// </summary>
     class ApfsFilesystemPlugin : Base.FilesystemPlugin
     {
@@ -37,7 +40,9 @@ namespace NyaFs.ImageFormat.Plugins.ImagePlugins.FilesystemPlugins
             new Base.FilesystemOption("name", Base.FilesystemOptionType.String, "",
                 "Volume name (up to 255 bytes)"),
             new Base.FilesystemOption("extent-blocks", Base.FilesystemOptionType.Integer, "0",
-                "Split file data into extents of at most N blocks (0 = one extent)")
+                "Split file data into extents of at most N blocks (0 = one extent)"),
+            new Base.FilesystemOption("split-volumes", Base.FilesystemOptionType.Bool, "false",
+                "Write every direct child directory as its own APFS volume")
         };
 
         public override bool DetectFilesystem(ImageData Image)
@@ -55,21 +60,25 @@ namespace NyaFs.ImageFormat.Plugins.ImagePlugins.FilesystemPlugins
 
         public override Elements.Fs.Writer.Writer GetFilesystemWriter(LinuxFilesystem Fs)
         {
-            long Size = (Fs.FsSize > 0) ? Fs.FsSize : Filesystem.Apfs.ApfsFsBuilder.ImageSize(Fs);
+            bool Split = SplitVolumes(Fs);
+            long Size = (Fs.FsSize > 0) ? Fs.FsSize
+                : Filesystem.Apfs.ApfsFsBuilder.ImageSize(Fs, Split);
             return new Elements.Fs.Writer.BaseFsWriter(
-                new Filesystem.Apfs.ApfsFsBuilder(Size, Label(Fs), ExtentBlocks(Fs)));
+                new Filesystem.Apfs.ApfsFsBuilder(Size, Label(Fs), ExtentBlocks(Fs), Split));
         }
 
         public override bool CheckFilesystem(LinuxFilesystem Fs)
         {
             string Name = Label(Fs);
-            if (System.Text.Encoding.UTF8.GetByteCount(Name) > 255)
+            bool Split = SplitVolumes(Fs);
+            if (!Split && System.Text.Encoding.UTF8.GetByteCount(Name) > 255)
             {
                 Log.Error(0, "APFS volume name is longer than 255 bytes");
                 return false;
             }
 
-            long Size = (Fs.FsSize > 0) ? Fs.FsSize : Filesystem.Apfs.ApfsFsBuilder.ImageSize(Fs);
+            long Size = (Fs.FsSize > 0) ? Fs.FsSize
+                : Filesystem.Apfs.ApfsFsBuilder.ImageSize(Fs, Split);
             if (Size < MinimumSize)
             {
                 Log.Error(0, $"APFS volume is too small (at least {MinimumSize / 1024} KiB is required)");
@@ -81,7 +90,8 @@ namespace NyaFs.ImageFormat.Plugins.ImagePlugins.FilesystemPlugins
                 return false;
             }
 
-            return new Filesystem.Apfs.ApfsFsBuilder(Size, Name, ExtentBlocks(Fs)).CheckFilesystem(Fs);
+            return new Filesystem.Apfs.ApfsFsBuilder(Size, Name, ExtentBlocks(Fs), Split)
+                .CheckFilesystem(Fs);
         }
 
         private static string Label(LinuxFilesystem Fs) =>
@@ -94,5 +104,9 @@ namespace NyaFs.ImageFormat.Plugins.ImagePlugins.FilesystemPlugins
                 return Value;
             return 0;
         }
+
+        private static bool SplitVolumes(LinuxFilesystem Fs) =>
+            string.Equals(Fs.GetFilesystemOption("apfs", "split-volumes", "false"),
+                "true", StringComparison.OrdinalIgnoreCase);
     }
 }

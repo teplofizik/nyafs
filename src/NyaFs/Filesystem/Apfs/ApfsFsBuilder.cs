@@ -7,23 +7,24 @@ using NyaFs.Filesystem.Universal.Types;
 namespace NyaFs.Filesystem.Apfs
 {
     /// <summary>
-    /// APFS container builder for a fresh, single-volume container.
+    /// APFS container builder for a fresh container with one or more volumes.
     ///
     /// The layout follows <c>mkapfs</c>: 4096 byte blocks, the container
     /// superblock in block 0 with a checkpoint superblock copy and a checkpoint
     /// map in the descriptor area, the reaper, space manager and free queue
-    /// roots in the checkpoint data area, the container and volume object maps,
-    /// the volume superblock, a catalog tree holding the <c>root</c> and
-    /// <c>private-dir</c> inodes, and extent-reference and snapshot metadata
-    /// trees.
+    /// roots in the checkpoint data area, the container object map and one
+    /// volume superblock, volume object map, catalog tree, extent-reference
+    /// tree and snapshot metadata tree per volume.
     ///
     /// Populated volumes are supported: regular files with data extents (split
     /// into multiple extents when configured), directories with hashed names,
     /// symlinks stored in the <c>com.apple.fs.symlink</c> attribute, character
     /// and block devices, fifos, sockets, ownership/mode bits, timestamps,
     /// inline extended attributes and extended attributes stored as data
-    /// streams.  Snapshots, clones, encryption, hard link identity and multiple
-    /// volumes are not implemented.
+    /// streams.  With <see cref="ApfsFsBuilder"/>'s split-volume mode every
+    /// direct child directory of the universal root becomes a separate volume.
+    /// Snapshots, clones, encryption and hard link identity are not
+    /// implemented.
     /// </summary>
     public sealed class ApfsFsBuilder : IFilesystemBuilder, IXattrBuilder
     {
@@ -82,6 +83,7 @@ namespace NyaFs.Filesystem.Apfs
         private const int MaxNameBytes = 255;
         private const int MaxXattrNameBytes = 255;
         private const int MaxInlineXattr = 3804;
+        private const int MaxVolumeNameBytes = 255;
 
         private const ushort SIfDir = 0x4000;
         private const ushort SIfReg = 0x8000;
@@ -105,39 +107,23 @@ namespace NyaFs.Filesystem.Apfs
         private readonly string Label;
         private readonly long RequestedBytes;
         private readonly int MaxExtentBlocks;
+        private readonly bool SplitVolumes;
 
-        private readonly Node Root;
-        private readonly Node Private;
-        private readonly Dictionary<string, Node> ByPath =
-            new Dictionary<string, Node>(StringComparer.Ordinal);
+        private readonly List<Volume> Volumes = new List<Volume>();
 
-        private ulong NextIno = 16;
         private string BuildError;
         private ulong BuildTime;
 
-        public ApfsFsBuilder(long RequestedBytes, string Label = null, int MaxExtentBlocks = 0)
+        public ApfsFsBuilder(long RequestedBytes, string Label = null, int MaxExtentBlocks = 0,
+            bool SplitVolumes = false)
         {
             this.RequestedBytes = RequestedBytes;
             this.Label = Label ?? "";
             this.MaxExtentBlocks = Math.Max(0, MaxExtentBlocks);
+            this.SplitVolumes = SplitVolumes;
 
-            Root = new Node
-            {
-                Ino = 2,
-                ParentIno = 1,
-                Name = "root",
-                Path = "/",
-                Mode = SIfDir | 0x1ED
-            };
-            Private = new Node
-            {
-                Ino = 3,
-                ParentIno = 1,
-                Name = "private-dir",
-                Path = "/private-dir",
-                Mode = SIfDir | 0x1ED
-            };
-            ByPath["/"] = Root;
+            if (!SplitVolumes)
+                Volumes.Add(NewVolume("", this.Label));
         }
 
         // ------------------------------------------------------------------ model
@@ -186,6 +172,67 @@ namespace NyaFs.Filesystem.Apfs
             public int Blocks => (Value.Length + BlockSize - 1) / BlockSize;
         }
 
+        /// <summary>One APFS volume: its own catalog, extent and object-map trees.</summary>
+        private sealed class Volume
+        {
+            public string SourceName;
+            public string Label;
+            public Node Root;
+            public Node Private;
+            public readonly Dictionary<string, Node> ByPath =
+                new Dictionary<string, Node>(StringComparer.Ordinal);
+            public ulong NextIno = 16;
+            public int Index;
+            public ulong VolumeOid;
+
+            // Layout (filled while planning).
+            public int VolumeBlock;
+            public int VolOmap;
+            public int VolOmapRoot;
+            public int CatRoot;
+            public int ExtrefRoot;
+            public int SnapRoot;
+
+            // Trees (filled while planning).
+            public List<TreeNode> Catalog = new List<TreeNode>();
+            public List<TreeNode> Extref = new List<TreeNode>();
+            public List<TreeNode> Omap = new List<TreeNode>();
+
+            public ulong FsAlloc;
+            public ulong NextObjId;
+            public ulong NumFiles;
+            public ulong NumDirectories;
+            public ulong NumSymlinks;
+            public ulong NumOthers;
+        }
+
+        private static Volume NewVolume(string SourceName, string Label)
+        {
+            var Res = new Volume
+            {
+                SourceName = SourceName,
+                Label = Label,
+                Root = new Node
+                {
+                    Ino = 2,
+                    ParentIno = 1,
+                    Name = "root",
+                    Path = "/",
+                    Mode = SIfDir | 0x1ED
+                },
+                Private = new Node
+                {
+                    Ino = 3,
+                    ParentIno = 1,
+                    Name = "private-dir",
+                    Path = "/private-dir",
+                    Mode = SIfDir | 0x1ED
+                }
+            };
+            Res.ByPath["/"] = Res.Root;
+            return Res;
+        }
+
         private static string NormPath(string Path)
         {
             if (string.IsNullOrEmpty(Path))
@@ -217,25 +264,120 @@ namespace NyaFs.Filesystem.Apfs
                 BuildError = Reason;
         }
 
-        private Node AddNode(string Path, uint User, uint Group, ushort Mode)
+        // --------------------------------------------------------------- volumes
+
+        private Volume FindSource(string Name)
+        {
+            foreach (var V in Volumes)
+                if (string.Equals(V.SourceName, Name, StringComparison.Ordinal))
+                    return V;
+
+            return null;
+        }
+
+        /// <summary>Sanitize a directory name into an APFS volume name.</summary>
+        private static string SanitizeVolumeName(string Name)
+        {
+            if (string.IsNullOrEmpty(Name))
+                return "";
+
+            var Text = new StringBuilder(Name.Length);
+            foreach (char C in Name)
+                Text.Append((C == '\0') ? '_' : C);
+
+            string Res = Text.ToString();
+            if (Res.Trim().Length == 0)
+                return "";
+
+            if (Encoding.UTF8.GetByteCount(Res) <= MaxVolumeNameBytes)
+                return Res;
+
+            var Cut = new StringBuilder(Res.Length);
+            int Bytes = 0;
+            for (int I = 0; I < Res.Length; I++)
+            {
+                int Size = Encoding.UTF8.GetByteCount(Res.Substring(I, 1));
+                if (Bytes + Size > MaxVolumeNameBytes)
+                    break;
+
+                Cut.Append(Res[I]);
+                Bytes += Size;
+            }
+
+            return Cut.ToString();
+        }
+
+        private string UniqueVolumeLabel(int Index)
+        {
+            int N = Index + 1;
+            string Candidate;
+            do
+            {
+                Candidate = "volume" + N.ToString();
+                N++;
+            }
+            while (Volumes.Exists(V => string.Equals(V.Label, Candidate, StringComparison.Ordinal)));
+
+            return Candidate;
+        }
+
+        private Volume CreateSplitVolume(string SourceName)
+        {
+            string Label = SanitizeVolumeName(SourceName);
+            bool Duplicate = (Label.Length == 0);
+            if (!Duplicate)
+                Duplicate = Volumes.Exists(V => string.Equals(V.Label, Label, StringComparison.Ordinal));
+            if (Duplicate)
+                Label = UniqueVolumeLabel(Volumes.Count);
+
+            var Res = NewVolume(SourceName, Label);
+            Volumes.Add(Res);
+            return Res;
+        }
+
+        /// <summary>
+        /// Split-volume routing: the first path component selects the volume.
+        /// A missing first component means the path is a container-root object.
+        /// </summary>
+        private Volume RouteSplit(string Norm, out string Relative, out string Head)
+        {
+            Relative = Norm;
+            Head = null;
+            if (Norm == "/")
+                return null;
+
+            string Rest = Norm.Substring(1);
+            int Slash = Rest.IndexOf('/');
+            Head = (Slash < 0) ? Rest : Rest.Substring(0, Slash);
+
+            var Vol = FindSource(Head);
+            if (Vol == null)
+                return null;
+
+            Relative = (Slash < 0) ? "/" : Norm.Substring(1 + Head.Length);
+            return Vol;
+        }
+
+        private void AddNode(Volume Vol, string Path, uint User, uint Group, ushort Mode)
         {
             string Norm = NormPath(Path);
-            if (ByPath.ContainsKey(Norm))
+            if (Vol.ByPath.ContainsKey(Norm))
             {
-                Fail($"APFS duplicate path '{Norm}'");
-                return null;
+                Fail($"APFS duplicate path '{Norm}' in volume '{Vol.Label}'");
+                return;
             }
 
             string ParentPath = GetParent(Norm);
-            if (!ByPath.TryGetValue(ParentPath, out Node Parent) || !Parent.IsDirectory)
+            if (!Vol.ByPath.TryGetValue(ParentPath, out Node Parent) || !Parent.IsDirectory)
             {
-                Fail($"APFS parent directory '{ParentPath}' is missing for '{Norm}'");
-                return null;
+                Fail($"APFS parent directory '{ParentPath}' is missing for '{Norm}' " +
+                     $"in volume '{Vol.Label}'");
+                return;
             }
 
             var Item = new Node
             {
-                Ino = NextIno++,
+                Ino = Vol.NextIno++,
                 ParentIno = Parent.Ino,
                 Name = GetName(Norm),
                 Path = Norm,
@@ -245,41 +387,130 @@ namespace NyaFs.Filesystem.Apfs
             };
 
             Parent.Children.Add(Item);
-            ByPath[Norm] = Item;
-            return Item;
+            Vol.ByPath[Norm] = Item;
         }
 
         public void Directory(string Path, uint User, uint Group, uint Mode)
         {
-            if (NormPath(Path) == "/")
+            string Norm = NormPath(Path);
+
+            if (!SplitVolumes)
             {
-                Root.Uid = User;
-                Root.Gid = Group;
-                Root.Mode = (ushort)(SIfDir | (Mode & 0xFFF));
+                var Vol = Volumes[0];
+                if (Norm == "/")
+                {
+                    Vol.Root.Uid = User;
+                    Vol.Root.Gid = Group;
+                    Vol.Root.Mode = (ushort)(SIfDir | (Mode & 0xFFF));
+                    return;
+                }
+
+                AddNode(Vol, Path, User, Group, (ushort)(SIfDir | (Mode & 0xFFF)));
                 return;
             }
 
-            AddNode(Path, User, Group, (ushort)(SIfDir | (Mode & 0xFFF)));
+            // The container root has no inode of its own.
+            if (Norm == "/")
+                return;
+
+            string Rest = Norm.Substring(1);
+            int Slash = Rest.IndexOf('/');
+            string Head = (Slash < 0) ? Rest : Rest.Substring(0, Slash);
+            int RelativeStart = 1 + Head.Length;
+
+            var Target = FindSource(Head);
+            if (Target == null)
+            {
+                if (Slash >= 0)
+                {
+                    Fail($"APFS split-volumes volume '{Head}' is missing for '{Norm}'");
+                    return;
+                }
+
+                Target = CreateSplitVolume(Head);
+                Target.Root.Uid = User;
+                Target.Root.Gid = Group;
+                Target.Root.Mode = (ushort)(SIfDir | (Mode & 0xFFF));
+                return;
+            }
+
+            if (Slash < 0)
+            {
+                // Volume root directory (repeated call).
+                Target.Root.Uid = User;
+                Target.Root.Gid = Group;
+                Target.Root.Mode = (ushort)(SIfDir | (Mode & 0xFFF));
+                return;
+            }
+
+            AddNode(Target, Norm.Substring(RelativeStart), User, Group,
+                (ushort)(SIfDir | (Mode & 0xFFF)));
+        }
+
+        private Volume VolumeForItem(string Path, out string Relative)
+        {
+            string Norm = NormPath(Path);
+            if (!SplitVolumes)
+            {
+                Relative = Norm;
+                return Volumes[0];
+            }
+
+            var Vol = RouteSplit(Norm, out Relative, out string Head);
+            if ((Vol == null) && (Norm == "/"))
+            {
+                Fail("APFS split-volumes cannot store an object at the container root");
+                return null;
+            }
+            if (Vol == null)
+            {
+                if (Norm.Substring(1).Contains("/"))
+                    Fail($"APFS split-volumes volume '{Head}' is missing for '{Norm}'");
+                else
+                    Fail($"APFS split-volumes requires every direct child of the container root " +
+                         $"to be a directory; '{Norm}' is not");
+                return null;
+            }
+
+            if (Relative == "/")
+            {
+                Fail($"APFS split-volumes cannot replace volume root '{Norm}' with a non-directory");
+                return null;
+            }
+
+            return Vol;
         }
 
         public void File(string Path, byte[] Content, uint User, uint Group, uint Mode)
         {
-            var Item = AddNode(Path, User, Group, (ushort)(SIfReg | (Mode & 0xFFF)));
-            if (Item != null)
+            var Vol = VolumeForItem(Path, out string Relative);
+            if (Vol == null)
+                return;
+
+            AddNode(Vol, Relative, User, Group, (ushort)(SIfReg | (Mode & 0xFFF)));
+            if (Vol.ByPath.TryGetValue(NormPath(Relative), out Node Item))
                 Item.Content = Content ?? new byte[0];
         }
 
         public void SymLink(string Path, string Target, uint User, uint Group, uint Mode)
         {
-            var Item = AddNode(Path, User, Group, (ushort)(SIfLnk | (Mode & 0xFFF)));
-            if (Item != null)
+            var Vol = VolumeForItem(Path, out string Relative);
+            if (Vol == null)
+                return;
+
+            AddNode(Vol, Relative, User, Group, (ushort)(SIfLnk | (Mode & 0xFFF)));
+            if (Vol.ByPath.TryGetValue(NormPath(Relative), out Node Item))
                 Item.Link = Target ?? "";
         }
 
         public void Char(string Path, uint Major, uint Minor, uint User, uint Group, uint Mode)
         {
-            var Item = AddNode(Path, User, Group, (ushort)(SIfChr | (Mode & 0xFFF)));
-            if (Item != null)
+            var Vol = VolumeForItem(Path, out string Relative);
+            if (Vol == null)
+                return;
+
+            AddNode(Vol, Relative, User, Group, (ushort)(SIfChr | (Mode & 0xFFF)));
+            if (Vol.ByPath.TryGetValue(NormPath(Relative), out Node Item))
             {
                 Item.Rdev = EncodeRdev(Major, Minor);
                 Item.HasRdev = true;
@@ -288,23 +519,62 @@ namespace NyaFs.Filesystem.Apfs
 
         public void Block(string Path, uint Major, uint Minor, uint User, uint Group, uint Mode)
         {
-            var Item = AddNode(Path, User, Group, (ushort)(SIfBlk | (Mode & 0xFFF)));
-            if (Item != null)
+            var Vol = VolumeForItem(Path, out string Relative);
+            if (Vol == null)
+                return;
+
+            AddNode(Vol, Relative, User, Group, (ushort)(SIfBlk | (Mode & 0xFFF)));
+            if (Vol.ByPath.TryGetValue(NormPath(Relative), out Node Item))
             {
                 Item.Rdev = EncodeRdev(Major, Minor);
                 Item.HasRdev = true;
             }
         }
 
-        public void Fifo(string Path, uint User, uint Group, uint Mode) =>
-            AddNode(Path, User, Group, (ushort)(SIfFifo | (Mode & 0xFFF)));
+        public void Fifo(string Path, uint User, uint Group, uint Mode)
+        {
+            var Vol = VolumeForItem(Path, out string Relative);
+            if (Vol == null)
+                return;
 
-        public void Socket(string Path, uint User, uint Group, uint Mode) =>
-            AddNode(Path, User, Group, (ushort)(SIfSock | (Mode & 0xFFF)));
+            AddNode(Vol, Relative, User, Group, (ushort)(SIfFifo | (Mode & 0xFFF)));
+        }
+
+        public void Socket(string Path, uint User, uint Group, uint Mode)
+        {
+            var Vol = VolumeForItem(Path, out string Relative);
+            if (Vol == null)
+                return;
+
+            AddNode(Vol, Relative, User, Group, (ushort)(SIfSock | (Mode & 0xFFF)));
+        }
 
         public void Xattr(string Path, string Name, byte[] Value)
         {
-            if (!ByPath.TryGetValue(NormPath(Path), out Node Item))
+            string Norm = NormPath(Path);
+
+            if (SplitVolumes && (Norm == "/"))
+                return;                         // the container root has no inode
+
+            Volume Vol;
+            string Relative;
+            if (!SplitVolumes)
+            {
+                Vol = Volumes[0];
+                Relative = Norm;
+            }
+            else
+            {
+                Vol = RouteSplit(Norm, out Relative, out string Head);
+                if (Vol == null)
+                {
+                    Fail($"APFS split-volumes volume '{Head}' is missing for extended " +
+                         $"attribute target '{Norm}'");
+                    return;
+                }
+            }
+
+            if (!Vol.ByPath.TryGetValue(NormPath(Relative), out Node Item))
             {
                 Fail($"APFS extended attribute target '{Path}' is missing");
                 return;
@@ -323,20 +593,35 @@ namespace NyaFs.Filesystem.Apfs
         // ------------------------------------------------------------- validation
 
         /// <summary>Suggested image size for a filesystem tree.</summary>
-        public static long ImageSize(NyaFs.ImageFormat.Elements.Fs.LinuxFilesystem Fs)
+        public static long ImageSize(NyaFs.ImageFormat.Elements.Fs.LinuxFilesystem Fs,
+            bool SplitVolumes = false)
         {
             long Size = MinimumBytes;
             if ((Fs != null) && (Fs.Fs != null) && (Fs.Fs.Root != null))
             {
                 long Entries = CountEntries(Fs.Fs.Root);
                 long Content = CountContent(Fs.Fs.Root) + CountXattrs(Fs.Fs.Root.Xattrs);
-                Size = Math.Max(MinimumBytes, Content + Entries * 512 + (2L << 20));
+                long VolumeMeta = 0;
+                if (SplitVolumes)
+                    VolumeMeta = CountVolumes(Fs.Fs.Root) * 6L * BlockSize;
+
+                Size = Math.Max(MinimumBytes, Content + Entries * 512 + (2L << 20) + VolumeMeta);
             }
 
             if (Size > MaximumBytes)
                 Size = MaximumBytes;
 
             return (Size + BlockSize - 1) & ~(long)(BlockSize - 1);
+        }
+
+        private static long CountVolumes(Universal.Items.Dir Root)
+        {
+            long Res = 0;
+            foreach (var Item in Root.Items)
+                if (Item.ItemType == FilesystemItemType.Directory)
+                    Res++;
+
+            return Res;
         }
 
         private static long CountEntries(Universal.Items.Dir Dir)
@@ -385,19 +670,19 @@ namespace NyaFs.Filesystem.Apfs
                 return false;
             }
 
-            if (Encoding.UTF8.GetByteCount(Label) > MaxNameBytes)
+            if (!SplitVolumes && (Encoding.UTF8.GetByteCount(Label) > MaxNameBytes))
             {
                 Log.Error(0, $"APFS volume name is longer than {MaxNameBytes} bytes");
                 return false;
             }
 
-            if (Label.IndexOf('\0') >= 0)
+            if (!SplitVolumes && (Label.IndexOf('\0') >= 0))
             {
                 Log.Error(0, "APFS volume name contains a NUL byte");
                 return false;
             }
 
-            var Probe = new ApfsFsBuilder(RequestedBytes, Label, MaxExtentBlocks);
+            var Probe = new ApfsFsBuilder(RequestedBytes, Label, MaxExtentBlocks, SplitVolumes);
             Probe.Populate(Fs);
 
             BuildPlan Plan;
@@ -781,30 +1066,12 @@ namespace NyaFs.Filesystem.Apfs
             public int CpointEnd;
             public int MainOmap;
             public int MainOmapRoot;
-            public int FirstVolume;
-            public int VolOmap;
-            public int VolOmapRoot;
-            public int CatRoot;
-            public int ExtrefRoot;
-            public int SnapRoot;
 
             public int ContentEnd;
             public uint[] Used;
             public int[] ChunkUsed;
-            public ulong FsAlloc;
             public ulong NextObjId;
 
-            public List<TreeNode> Catalog = new List<TreeNode>();
-            public TreeNode CatalogRootNode;
-            public List<TreeNode> Extref = new List<TreeNode>();
-            public TreeNode ExtrefRootNode;
-            public List<TreeNode> Omap = new List<TreeNode>();
-            public TreeNode OmapRootNode;
-
-            public ulong NumFiles;
-            public ulong NumDirectories;
-            public ulong NumSymlinks;
-            public ulong NumOthers;
             public ulong Timestamp;
         }
 
@@ -843,13 +1110,13 @@ namespace NyaFs.Filesystem.Apfs
                 return null;
             }
 
-            if (Encoding.UTF8.GetByteCount(Label) > MaxNameBytes)
+            if (!SplitVolumes && (Encoding.UTF8.GetByteCount(Label) > MaxNameBytes))
             {
                 Error = $"APFS volume name is longer than {MaxNameBytes} bytes";
                 return null;
             }
 
-            if (Label.IndexOf('\0') >= 0)
+            if (!SplitVolumes && (Label.IndexOf('\0') >= 0))
             {
                 Error = "APFS volume name contains a NUL byte";
                 return null;
@@ -872,13 +1139,23 @@ namespace NyaFs.Filesystem.Apfs
 
             P.MainOmap = P.CpointEnd;
             P.MainOmapRoot = P.MainOmap + 1;
-            P.FirstVolume = P.MainOmapRoot + 1;
-            P.VolOmap = P.FirstVolume + 1;
-            P.VolOmapRoot = P.VolOmap + 1;
-            P.CatRoot = P.VolOmapRoot + 1;
-            P.ExtrefRoot = P.CatRoot + 1;
-            P.SnapRoot = P.ExtrefRoot + 1;
-            P.IpBmapBase = P.CpointEnd + 10;
+
+            // Per-volume fixed metadata: volume superblock, volume omap object,
+            // omap root node, catalog root, extentref root and snapshot root.
+            for (int I = 0; I < Volumes.Count; I++)
+            {
+                var V = Volumes[I];
+                V.Index = I;
+                V.VolumeOid = FirstVolumeOid + (ulong)I;
+                V.VolumeBlock = P.CpointEnd + 2 + 6 * I;
+                V.VolOmap = V.VolumeBlock + 1;
+                V.VolOmapRoot = V.VolumeBlock + 2;
+                V.CatRoot = V.VolumeBlock + 3;
+                V.ExtrefRoot = V.VolumeBlock + 4;
+                V.SnapRoot = V.VolumeBlock + 5;
+            }
+
+            P.IpBmapBase = P.CpointEnd + 2 + 6 * Volumes.Count + 2;
 
             P.Chunks = (P.Blocks + BlocksPerChunk - 1) / BlocksPerChunk;
             int ChunksPerCib = (BlockSize - CibHeaderSize) / ChunkInfoSize;
@@ -909,11 +1186,118 @@ namespace NyaFs.Filesystem.Apfs
                 return null;
             }
 
-            // ------------------------------------------------------ file extents
-            var Files = new List<Node>();
-            var Nodes = new List<Node> { Root, Private };
+            // ------------------------------------------------------- volume plans
+            int Cursor = ContentBase;
+            foreach (var V in Volumes)
+                if (!PlanVolume(V, ref Cursor, out Error))
+                    return null;
+
+            P.ContentEnd = Cursor;
+            if (P.ContentEnd > P.Blocks)
+            {
+                Error = $"APFS container is too small for the filesystem " +
+                        $"({P.ContentEnd - P.Blocks} more block(s) required)";
+                return null;
+            }
+
+            P.NextObjId = FirstVolumeOid + (ulong)Volumes.Count + 64;
+            foreach (var V in Volumes)
+                P.NextObjId = Math.Max(P.NextObjId, V.NextObjId);
+
+            // --------------------------------------------------------- used blocks
+            P.UsedChunksEnd = (P.ContentEnd + BlocksPerChunk - 1) / BlocksPerChunk;
+            if (P.UsedChunksEnd < 1)
+                P.UsedChunksEnd = 1;
+
+            P.FirstCib = P.IpBase + P.UsedChunksEnd;
+            P.FirstCab = P.FirstCib + P.Cibs;
+            if ((long)P.FirstCab + P.Cabs > (long)P.IpBase + (long)P.IpBlocks)
+            {
+                Error = "APFS space manager layout overflow";
+                return null;
+            }
+
+            P.Used = new uint[(P.Blocks + 31) / 32];
+            MarkUsed(P, 0, 1);
+            MarkUsed(P, 1, P.DescBlocks);
+            MarkUsed(P, 1 + P.DescBlocks, P.DataBlocks);
+            MarkUsed(P, P.MainOmap, 2);
+            foreach (var V in Volumes)
+                MarkUsed(P, V.VolumeBlock, 6);
+            MarkUsed(P, P.IpBmapBase, P.IpBmapBlocks);
+            MarkUsed(P, P.IpBase, (int)P.IpBlocks);
+
+            foreach (var V in Volumes)
+            {
+                foreach (var N in V.Catalog)
+                    if (N.Block != V.CatRoot)
+                        MarkUsed(P, N.Block, 1);
+                foreach (var N in V.Extref)
+                    if (N.Block != V.ExtrefRoot)
+                        MarkUsed(P, N.Block, 1);
+                foreach (var N in V.Omap)
+                    if (N.Block != V.VolOmapRoot)
+                        MarkUsed(P, N.Block, 1);
+            }
+
+            foreach (var V in Volumes)
+            {
+                var Nodes = CollectNodes(V);
+                foreach (var N in Nodes)
+                {
+                    if (N.IsRegular && (N.Content != null))
+                        foreach (var E in N.Extents)
+                            MarkUsed(P, E.Paddr, E.Blocks);
+
+                    foreach (var S in N.XattrStreams)
+                        foreach (var E in S.Extents)
+                            MarkUsed(P, E.Paddr, E.Blocks);
+                }
+            }
+
+            P.ChunkUsed = new int[P.Chunks];
+            for (int I = 0; I < P.UsedChunksEnd; I++)
+            {
+                int Start = I * BlocksPerChunk;
+                int Count = Math.Min(BlocksPerChunk, P.Blocks - Start);
+                int UsedInChunk = 0;
+                for (int J = 0; J < Count; J++)
+                    if (IsUsed(P, Start + J))
+                        UsedInChunk++;
+                P.ChunkUsed[I] = UsedInChunk;
+            }
+
+            Error = null;
+            return P;
+        }
+
+        private static List<Node> CollectNodes(Volume V)
+        {
+            var Res = new List<Node> { V.Root, V.Private };
             var Queue = new Queue<Node>();
-            Queue.Enqueue(Root);
+            Queue.Enqueue(V.Root);
+            while (Queue.Count > 0)
+            {
+                var N = Queue.Dequeue();
+                foreach (var C in N.Children)
+                {
+                    Res.Add(C);
+                    Queue.Enqueue(C);
+                }
+            }
+
+            return Res;
+        }
+
+        /// <summary>Plan one volume's catalog/extent trees and data extents.</summary>
+        private bool PlanVolume(Volume V, ref int Cursor, out string Error)
+        {
+            Error = null;
+
+            var Files = new List<Node>();
+            var Nodes = new List<Node> { V.Root, V.Private };
+            var Queue = new Queue<Node>();
+            Queue.Enqueue(V.Root);
             while (Queue.Count > 0)
             {
                 var N = Queue.Dequeue();
@@ -926,6 +1310,7 @@ namespace NyaFs.Filesystem.Apfs
                 }
             }
 
+            // ------------------------------------------------------- file extents
             int TotalDataBlocks = 0;
             foreach (var File in Files)
             {
@@ -982,7 +1367,7 @@ namespace NyaFs.Filesystem.Apfs
 
             // -------------------------------------------------- catalog records
             var ExtentRecs = new Dictionary<Extent, Rec>();
-            var CatalogRecords = BuildCatalogRecords(ExtentRecs);
+            var CatalogRecords = BuildCatalogRecords(V, ExtentRecs);
             var CatalogTree = BuildTree(CatalogRecords, false);
 
             int ExtentCount = 0;
@@ -1014,10 +1399,9 @@ namespace NyaFs.Filesystem.Apfs
             var OmapShape = BuildTree(DummyOmap, true);
 
             // --------------------------------------------------- block assignment
-            int Cursor = ContentBase;
-            AssignTreeBlocks(CatalogTree, P.CatRoot, CatNodeOidBase, true, ref Cursor);
-            AssignTreeBlocks(ExtrefShape, P.ExtrefRoot, 0, false, ref Cursor);
-            AssignTreeBlocks(OmapShape, P.VolOmapRoot, 0, false, ref Cursor);
+            AssignTreeBlocks(CatalogTree, V.CatRoot, CatNodeOidBase, true, ref Cursor);
+            AssignTreeBlocks(ExtrefShape, V.ExtrefRoot, 0, false, ref Cursor);
+            AssignTreeBlocks(OmapShape, V.VolOmapRoot, 0, false, ref Cursor);
 
             foreach (var File in Files)
                 foreach (var E in File.Extents)
@@ -1035,14 +1419,6 @@ namespace NyaFs.Filesystem.Apfs
 
             foreach (var Pair in ExtentRecs)
                 Pair.Value.Value = FileExtentValue(Pair.Key.Blocks, Pair.Key.Paddr);
-
-            P.ContentEnd = Cursor;
-            if (P.ContentEnd > P.Blocks)
-            {
-                Error = $"APFS volume is too small for the filesystem " +
-                        $"({P.ContentEnd - P.Blocks} more block(s) required)";
-                return null;
-            }
 
             // Rebuild the extent reference tree with real addresses.
             var RealExtents = new List<Rec>();
@@ -1068,7 +1444,7 @@ namespace NyaFs.Filesystem.Apfs
             if (ExtrefTree.Count != ExtrefShape.Count)
             {
                 Error = "APFS internal layout error (extent tree shape changed)";
-                return null;
+                return false;
             }
             CopyAssignments(ExtrefShape, ExtrefTree);
 
@@ -1086,92 +1462,39 @@ namespace NyaFs.Filesystem.Apfs
             if (OmapTree.Count != OmapShape.Count)
             {
                 Error = "APFS internal layout error (object map shape changed)";
-                return null;
+                return false;
             }
             CopyAssignments(OmapShape, OmapTree);
 
-            P.Catalog = CatalogTree;
-            P.CatalogRootNode = CatalogTree[CatalogTree.Count - 1];
-            P.Extref = ExtrefTree;
-            P.ExtrefRootNode = ExtrefTree[ExtrefTree.Count - 1];
-            P.Omap = OmapTree;
-            P.OmapRootNode = OmapTree[OmapTree.Count - 1];
+            V.Catalog = CatalogTree;
+            V.Extref = ExtrefTree;
+            V.Omap = OmapTree;
 
-            // ------------------------------------------------------- used blocks
-            P.UsedChunksEnd = (P.ContentEnd + BlocksPerChunk - 1) / BlocksPerChunk;
-            if (P.UsedChunksEnd < 1)
-                P.UsedChunksEnd = 1;
-
-            P.FirstCib = P.IpBase + P.UsedChunksEnd;
-            P.FirstCab = P.FirstCib + P.Cibs;
-            if ((long)P.FirstCab + P.Cabs > (long)P.IpBase + (long)P.IpBlocks)
-            {
-                Error = "APFS space manager layout overflow";
-                return null;
-            }
-
-            P.Used = new uint[(P.Blocks + 31) / 32];
-            MarkUsed(P, 0, 1);
-            MarkUsed(P, 1, P.DescBlocks);
-            MarkUsed(P, 1 + P.DescBlocks, P.DataBlocks);
-            MarkUsed(P, P.MainOmap, 2);
-            MarkUsed(P, P.FirstVolume, 6);
-            MarkUsed(P, P.IpBmapBase, P.IpBmapBlocks);
-            MarkUsed(P, P.IpBase, (int)P.IpBlocks);
-            foreach (var N in P.Catalog)
-                if (N.Block != P.CatRoot)
-                    MarkUsed(P, N.Block, 1);
-            foreach (var N in P.Extref)
-                if (N.Block != P.ExtrefRoot)
-                    MarkUsed(P, N.Block, 1);
-            foreach (var N in P.Omap)
-                if (N.Block != P.VolOmapRoot)
-                    MarkUsed(P, N.Block, 1);
-            foreach (var File in Files)
-                foreach (var E in File.Extents)
-                    MarkUsed(P, E.Paddr, E.Blocks);
-            foreach (var S in Streams)
-                foreach (var E in S.Extents)
-                    MarkUsed(P, E.Paddr, E.Blocks);
-
-            P.ChunkUsed = new int[P.Chunks];
-            for (int I = 0; I < P.UsedChunksEnd; I++)
-            {
-                int Start = I * BlocksPerChunk;
-                int Count = Math.Min(BlocksPerChunk, P.Blocks - Start);
-                int UsedInChunk = 0;
-                for (int J = 0; J < Count; J++)
-                    if (IsUsed(P, Start + J))
-                        UsedInChunk++;
-                P.ChunkUsed[I] = UsedInChunk;
-            }
-
-            P.FsAlloc = (ulong)(5 + (P.Catalog.Count - 1) + (P.Extref.Count - 1) +
-                                (P.Omap.Count - 1) + TotalDataBlocks);
+            V.FsAlloc = (ulong)(5 + (CatalogTree.Count - 1) + (ExtrefTree.Count - 1) +
+                                (OmapTree.Count - 1) + TotalDataBlocks);
 
             // --------------------------------------------------------- counts
-            ulong MaxOid = CatNodeOidBase + (ulong)P.Catalog.Count;
+            ulong MaxOid = CatNodeOidBase + (ulong)CatalogTree.Count;
             if (Streams.Count > 0)
                 MaxOid = Math.Max(MaxOid, FirstXattrStreamId + (ulong)Streams.Count);
-            P.NextObjId = Math.Max(MaxOid + 1, NextIno) + 64;
+            V.NextObjId = Math.Max(MaxOid + 1, V.NextIno) + 64;
 
             foreach (var N in Nodes)
             {
-                if (ReferenceEquals(N, Root) || ReferenceEquals(N, Private))
+                if (ReferenceEquals(N, V.Root) || ReferenceEquals(N, V.Private))
                     continue;
 
                 if (N.IsRegular)
-                    P.NumFiles++;
+                    V.NumFiles++;
                 else if (N.IsDirectory)
-                    P.NumDirectories++;
+                    V.NumDirectories++;
                 else if (N.IsSymlink)
-                    P.NumSymlinks++;
+                    V.NumSymlinks++;
                 else
-                    P.NumOthers++;
+                    V.NumOthers++;
             }
 
-            Error = null;
-            return P;
+            return true;
         }
 
         private int SpacemanBlocksFor(BuildPlan P)
@@ -1188,28 +1511,52 @@ namespace NyaFs.Filesystem.Apfs
         {
             Error = null;
 
-            var Seen = new HashSet<string>(StringComparer.Ordinal);
-            var All = new List<Node> { Root, Private };
-            var Queue = new Queue<Node>();
-            Queue.Enqueue(Root);
-            while (Queue.Count > 0)
+            if (SplitVolumes && (Volumes.Count == 0))
             {
-                var N = Queue.Dequeue();
+                Error = "APFS split-volumes requires at least one directory at the container root";
+                return false;
+            }
+
+            var SeenLabels = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var V in Volumes)
+            {
+                if (Encoding.UTF8.GetByteCount(V.Label) > MaxVolumeNameBytes)
+                {
+                    Error = $"APFS volume name '{V.Label}' is longer than {MaxVolumeNameBytes} bytes";
+                    return false;
+                }
+                if (V.Label.IndexOf('\0') >= 0)
+                {
+                    Error = $"APFS volume name '{V.Label}' contains a NUL byte";
+                    return false;
+                }
+                if (!SeenLabels.Add(V.Label))
+                {
+                    Error = $"APFS duplicate volume name '{V.Label}'";
+                    return false;
+                }
+
+                if (!ValidateVolume(V, out Error))
+                    return false;
+            }
+
+            return true;
+        }
+
+        private bool ValidateVolume(Volume V, out string Error)
+        {
+            Error = null;
+
+            var Seen = new HashSet<string>(StringComparer.Ordinal);
+            var All = CollectNodes(V);
+            foreach (var N in All)
+            {
                 if (!Seen.Add(N.Path))
                 {
                     Error = $"APFS duplicate path '{N.Path}'";
                     return false;
                 }
 
-                foreach (var C in N.Children)
-                {
-                    All.Add(C);
-                    Queue.Enqueue(C);
-                }
-            }
-
-            foreach (var N in All)
-            {
                 if ((N.Name.Length == 0) || (N.Name == ".") || (N.Name == "..") ||
                     (N.Name.IndexOf('/') >= 0) || (N.Name.IndexOf('\0') >= 0))
                 {
@@ -1262,35 +1609,35 @@ namespace NyaFs.Filesystem.Apfs
 
         // ------------------------------------------------------------ catalog
 
-        private List<Rec> BuildCatalogRecords(Dictionary<Extent, Rec> ExtentRecs)
+        private List<Rec> BuildCatalogRecords(Volume V, Dictionary<Extent, Rec> ExtentRecs)
         {
             var Res = new List<Rec>();
 
             Res.Add(new Rec
             {
-                Order = new Order { Id = Root.Ino, Type = InodeType, Number = 0 },
-                Key = InodeKey(Root.Ino),
-                Value = InodeValue(Root, 1, (uint)Root.Children.Count)
+                Order = new Order { Id = V.Root.Ino, Type = InodeType, Number = 0 },
+                Key = InodeKey(V.Root.Ino),
+                Value = InodeValue(V.Root, 1, (uint)V.Root.Children.Count)
             });
 
             Res.Add(new Rec
             {
-                Order = new Order { Id = Private.Ino, Type = InodeType, Number = 0 },
-                Key = InodeKey(Private.Ino),
-                Value = InodeValue(Private, 1, 0)
+                Order = new Order { Id = V.Private.Ino, Type = InodeType, Number = 0 },
+                Key = InodeKey(V.Private.Ino),
+                Value = InodeValue(V.Private, 1, 0)
             });
 
-            Res.Add(DrecRecord(1, "private-dir", Private));
-            Res.Add(DrecRecord(1, "root", Root));
+            Res.Add(DrecRecord(1, "private-dir", V.Private));
+            Res.Add(DrecRecord(1, "root", V.Root));
 
-            AddXattrs(Res, Root, ExtentRecs);
-            AddXattrs(Res, Private, ExtentRecs);
+            AddXattrs(Res, V.Root, ExtentRecs);
+            AddXattrs(Res, V.Private, ExtentRecs);
 
-            foreach (var Child in Root.Children)
-                Res.Add(DrecRecord(Root.Ino, Child.Name, Child));
+            foreach (var Child in V.Root.Children)
+                Res.Add(DrecRecord(V.Root.Ino, Child.Name, Child));
 
-            foreach (var Child in Root.Children)
-                AddNodeRecords(Res, Child, Root.Ino, ExtentRecs);
+            foreach (var Child in V.Root.Children)
+                AddNodeRecords(Res, Child, V.Root.Ino, ExtentRecs);
 
             Res.Sort((A, B) => Order.Compare(A.Order, B.Order));
             return Res;
@@ -1631,9 +1978,12 @@ namespace NyaFs.Filesystem.Apfs
             ApfsUtil.WriteU64(Nx, 0x98, SpacemanOid);
             ApfsUtil.WriteU64(Nx, 0xA0, (ulong)P.MainOmap);
             ApfsUtil.WriteU64(Nx, 0xA8, ReaperOid);
+            // 0xB0 is nx_test_type (must stay zero; apfsck rejects it otherwise).
+            // Volumes are enumerated through the non-zero nx_fs_oid[] slots.
             ApfsUtil.WriteU32(Nx, 0xB0, 0);
             ApfsUtil.WriteU32(Nx, 0xB4, MaxVolumes(TotalBytes));
-            ApfsUtil.WriteU64(Nx, 0xB8, FirstVolumeOid);
+            for (int I = 0; I < Volumes.Count; I++)
+                ApfsUtil.WriteU64(Nx, 0xB8 + I * 8, Volumes[I].VolumeOid);
             ApfsUtil.WriteU64(Nx, 0x40, 0x2);       // APFS_NX_INCOMPAT_VERSION2
             ApfsUtil.WriteU64(Nx, 0x30, 0);
             ApfsUtil.WriteU64(Nx, 0x38, 0);
@@ -1685,6 +2035,16 @@ namespace NyaFs.Filesystem.Apfs
             WriteFreeQueues(Img, P, IpQueueBlock, MainQueueBlock);
 
             // --------------------------------------------------------- omaps
+            var ContainerOmapRecords = new List<Rec>();
+            foreach (var V in Volumes)
+                ContainerOmapRecords.Add(new Rec
+                {
+                    Order = new Order { Id = V.VolumeOid, Type = 0, Number = Xid },
+                    Key = OmapKey(V.VolumeOid),
+                    Value = OmapValue(V.VolumeBlock)
+                });
+            ContainerOmapRecords.Sort((A, B) => Order.Compare(A.Order, B.Order));
+
             WriteOmapObject(Img, P.MainOmap, P.MainOmapRoot, true);
             WriteTree(Img, new List<TreeNode>
             {
@@ -1694,28 +2054,23 @@ namespace NyaFs.Filesystem.Apfs
                     Level = 0,
                     Block = P.MainOmapRoot,
                     Oid = (ulong)P.MainOmapRoot,
-                    Recs = new List<Rec>
-                    {
-                        new Rec
-                        {
-                            Key = OmapKey(FirstVolumeOid),
-                            Value = OmapValue(P.FirstVolume)
-                        }
-                    }
+                    Recs = ContainerOmapRecords
                 }
             }, P.MainOmapRoot, TypeOmap, true, 2);
 
-            WriteOmapObject(Img, P.VolOmap, P.VolOmapRoot, false);
-            WriteTree(Img, P.Omap, P.VolOmapRoot, TypeOmap, true, 2);
+            // --------------------------------------------------------- volumes
+            foreach (var V in Volumes)
+            {
+                WriteOmapObject(Img, V.VolOmap, V.VolOmapRoot, false);
+                WriteTree(Img, V.Omap, V.VolOmapRoot, TypeOmap, true, 2);
 
-            // --------------------------------------------------------- volume
-            WriteVolume(Img, P);
+                WriteVolume(Img, P, V);
 
-            // -------------------------------------------------------- fs trees
-            WriteTree(Img, P.Catalog, P.CatRoot, TypeFsTree, false, 1);
-            WriteTree(Img, P.Extref, P.ExtrefRoot, TypeBlockrefTree, false, 2);
-            WriteEmptyBtree(Img, (ulong)P.SnapRoot, (ulong)P.SnapRoot, ObjPhysical | TypeBtree,
-                TypeSnapMetaTree, false, 128, 0x50, 0, 0, 0, 0);
+                WriteTree(Img, V.Catalog, V.CatRoot, TypeFsTree, false, 1);
+                WriteTree(Img, V.Extref, V.ExtrefRoot, TypeBlockrefTree, false, 2);
+                WriteEmptyBtree(Img, (ulong)V.SnapRoot, (ulong)V.SnapRoot, ObjPhysical | TypeBtree,
+                    TypeSnapMetaTree, false, 128, 0x50, 0, 0, 0, 0);
+            }
 
             // --------------------------------------------------------- bitmaps
             WriteInternalPoolBitmap(Img, P);
@@ -1723,7 +2078,8 @@ namespace NyaFs.Filesystem.Apfs
             WriteChunkInfoBlocks(Img, P);
 
             // ------------------------------------------------------------ data
-            WriteFileData(Img, P);
+            foreach (var V in Volumes)
+                WriteFileData(Img, V);
 
             return Img;
         }
@@ -1820,15 +2176,15 @@ namespace NyaFs.Filesystem.Apfs
             Blit(Img, OmapBlock, Omap);
         }
 
-        private void WriteVolume(byte[] Img, BuildPlan P)
+        private void WriteVolume(byte[] Img, BuildPlan P, Volume V)
         {
             var Vol = new byte[BlockSize];
             Array.Copy(VolumeMagic, 0, Vol, 0x20, 4);
-            ApfsUtil.WriteU32(Vol, 0x24, 0);
+            ApfsUtil.WriteU32(Vol, 0x24, (uint)V.Index);        // apfs_fs_index
             ApfsUtil.WriteU64(Vol, 0x28, 0x2);       // APFS_FEATURE_HARDLINK_MAP_RECORDS
             ApfsUtil.WriteU64(Vol, 0x30, 0);
             ApfsUtil.WriteU64(Vol, 0x38, 0x8);       // APFS_INCOMPAT_NORMALIZATION_INSENSITIVE
-            ApfsUtil.WriteU64(Vol, 0x58, P.FsAlloc);
+            ApfsUtil.WriteU64(Vol, 0x58, V.FsAlloc);
 
             ApfsUtil.WriteU16(Vol, 0x60, 5);
             ApfsUtil.WriteU16(Vol, 0x62, 0);
@@ -1840,16 +2196,16 @@ namespace NyaFs.Filesystem.Apfs
             ApfsUtil.WriteU32(Vol, 0x74, ObjVirtual | TypeBtree);
             ApfsUtil.WriteU32(Vol, 0x78, ObjPhysical | TypeBtree);
             ApfsUtil.WriteU32(Vol, 0x7C, ObjPhysical | TypeBtree);
-            ApfsUtil.WriteU64(Vol, 0x80, (ulong)P.VolOmap);
+            ApfsUtil.WriteU64(Vol, 0x80, (ulong)V.VolOmap);
             ApfsUtil.WriteU64(Vol, 0x88, CatRootOid);
-            ApfsUtil.WriteU64(Vol, 0x90, (ulong)P.ExtrefRoot);
-            ApfsUtil.WriteU64(Vol, 0x98, (ulong)P.SnapRoot);
-            ApfsUtil.WriteU64(Vol, 0xB0, P.NextObjId);
+            ApfsUtil.WriteU64(Vol, 0x90, (ulong)V.ExtrefRoot);
+            ApfsUtil.WriteU64(Vol, 0x98, (ulong)V.SnapRoot);
+            ApfsUtil.WriteU64(Vol, 0xB0, V.NextObjId);
 
-            ApfsUtil.WriteU64(Vol, 0xB8, P.NumFiles);
-            ApfsUtil.WriteU64(Vol, 0xC0, P.NumDirectories);
-            ApfsUtil.WriteU64(Vol, 0xC8, P.NumSymlinks);
-            ApfsUtil.WriteU64(Vol, 0xD0, P.NumOthers);
+            ApfsUtil.WriteU64(Vol, 0xB8, V.NumFiles);
+            ApfsUtil.WriteU64(Vol, 0xC0, V.NumDirectories);
+            ApfsUtil.WriteU64(Vol, 0xC8, V.NumSymlinks);
+            ApfsUtil.WriteU64(Vol, 0xD0, V.NumOthers);
             ApfsUtil.WriteU64(Vol, 0xD8, 0);
 
             WriteUuid(Vol, 0xF0);
@@ -1861,13 +2217,13 @@ namespace NyaFs.Filesystem.Apfs
             ApfsUtil.WriteU64(Vol, 0x130, (ulong)P.Timestamp);
             ApfsUtil.WriteU64(Vol, 0x138, Xid);
 
-            byte[] Name = Encoding.UTF8.GetBytes(Label);
-            Array.Copy(Name, 0, Vol, 0x2C0, Math.Min(Name.Length, 255));
+            byte[] Name = Encoding.UTF8.GetBytes(V.Label);
+            Array.Copy(Name, 0, Vol, 0x2C0, Math.Min(Name.Length, MaxVolumeNameBytes));
             ApfsUtil.WriteU32(Vol, 0x3C0, 3);
             ApfsUtil.WriteU16(Vol, 0x3C4, 0);
 
-            WriteObjectHeader(Vol, 0, BlockSize, FirstVolumeOid, ObjVirtual | TypeFs, 0);
-            Blit(Img, P.FirstVolume, Vol);
+            WriteObjectHeader(Vol, 0, BlockSize, V.VolumeOid, ObjVirtual | TypeFs, 0);
+            Blit(Img, V.VolumeBlock, Vol);
         }
 
         // ------------------------------------------------------------- btree io
@@ -2131,11 +2487,11 @@ namespace NyaFs.Filesystem.Apfs
             }
         }
 
-        private void WriteFileData(byte[] Img, BuildPlan P)
+        private void WriteFileData(byte[] Img, Volume V)
         {
             var Queue = new Queue<Node>();
-            Queue.Enqueue(Root);
-            Queue.Enqueue(Private);
+            Queue.Enqueue(V.Root);
+            Queue.Enqueue(V.Private);
             while (Queue.Count > 0)
             {
                 var N = Queue.Dequeue();

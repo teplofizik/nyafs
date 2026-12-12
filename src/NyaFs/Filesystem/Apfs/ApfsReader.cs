@@ -113,7 +113,6 @@ namespace NyaFs.Filesystem.Apfs
         private readonly List<ApfsDirEntry> Entries = new List<ApfsDirEntry>();
         private readonly Dictionary<ulong, List<ApfsExtent>> Extents = new Dictionary<ulong, List<ApfsExtent>>();
         private readonly Dictionary<ulong, List<ApfsXattr>> Xattrs = new Dictionary<ulong, List<ApfsXattr>>();
-        private readonly Dictionary<ulong, long> StreamSizes = new Dictionary<ulong, long>();
         private readonly Dictionary<ulong, ulong> OmapCache = new Dictionary<ulong, ulong>();
         private readonly Dictionary<string, ulong> PathCache = new Dictionary<string, ulong>(StringComparer.Ordinal);
 
@@ -318,8 +317,9 @@ namespace NyaFs.Filesystem.Apfs
             VolumeOmapOid = ApfsUtil.ReadU64(Data, VOff + 0x80);
             RootTreeOid = ApfsUtil.ReadU64(Data, VOff + 0x88);
 
-            uint RootTreeType = ApfsUtil.ReadU32(Data, VOff + 0x74);
-            RootTreeVirtual = (RootTreeType & 0x40000000) == 0;
+            // Catalog roots are virtual objects; the object map is always
+            // consulted first and physical roots fall back to their block id.
+            RootTreeVirtual = true;
 
             // Hashed directory keys are used by case-insensitive/normalization
             // insensitive volumes; a fully sensitive volume uses fixed names.
@@ -599,8 +599,8 @@ namespace NyaFs.Filesystem.Apfs
                             break;
 
                         case DstreamType:
-                            if (Val.Length >= 8)
-                                StreamSizes[Parsed.ObjectId] = (long)Math.Min(ApfsUtil.ReadU64(Val, 0), (ulong)long.MaxValue);
+                            // Dstream id records carry a reference count; the
+                            // logical size lives in the inode dstream xfield.
                             break;
 
                         case XattrType:
@@ -630,12 +630,6 @@ namespace NyaFs.Filesystem.Apfs
                             break;
                     }
                 });
-
-            // Use a data-stream record for the inode size when the inode has no
-            // dstream extended field of its own.
-            foreach (var Pair in StreamSizes)
-                if (Inodes.TryGetValue(Pair.Key, out ApfsInode Inode) && (Inode.Size == 0))
-                    Inode.Size = Pair.Value;
         }
 
         private ApfsKey ParseKey(byte[] Key)
@@ -971,7 +965,29 @@ namespace NyaFs.Filesystem.Apfs
 
             string ChildPath = (DirPath == "/") ? ("/" + Entry.Name) : (DirPath.TrimEnd('/') + "/" + Entry.Name);
             uint Size = (uint)Math.Min(Math.Max(Inode.Size, 0), (long)uint.MaxValue);
-            Res.Add(new FilesystemEntry(Type, ChildPath, Inode.Uid, Inode.Gid, (uint)(Inode.Mode & 0xFFF), Size));
+            var Result = new FilesystemEntry(Type, ChildPath, Inode.Uid, Inode.Gid,
+                (uint)(Inode.Mode & 0xFFF), Size);
+
+            if (Xattrs.TryGetValue(Inode.Id, out List<ApfsXattr> List))
+            {
+                Dictionary<string, byte[]> Reported = null;
+                foreach (var X in List)
+                {
+                    if ((X.Flags & 0x1) != 0)       // APFS_XATTR_DATA_STREAM
+                        continue;
+                    if (X.Name == SymlinkXattr)
+                        continue;                   // exposed via ReadLink
+
+                    if (Reported == null)
+                        Reported = new Dictionary<string, byte[]>(StringComparer.Ordinal);
+                    Reported[X.Name] = X.Data;
+                }
+
+                if ((Reported != null) && (Reported.Count > 0))
+                    Result.Xattrs = Reported;
+            }
+
+            Res.Add(Result);
         }
 
         // ----------------------------------------------------------- optional

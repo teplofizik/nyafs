@@ -7,15 +7,15 @@ namespace NyaFs.ImageFormat.Plugins.ImagePlugins.FilesystemPlugins
     /// <summary>
     /// APFS container reader and writer.
     ///
-    /// The writer produces a fresh, empty, single-volume APFS container
-    /// equivalent to <c>mkapfs</c>: 4096 byte blocks, the container and volume
-    /// object maps, a catalog root holding the <c>root</c> and
-    /// <c>private-dir</c> inodes, empty extent-reference and snapshot metadata
-    /// trees and a valid checkpoint.
+    /// The writer produces a fresh, single-volume APFS container equivalent to
+    /// <c>mkapfs</c>: 4096 byte blocks, the container and volume object maps, a
+    /// catalog tree with the <c>root</c> and <c>private-dir</c> inodes,
+    /// extent-reference and snapshot metadata trees and a valid checkpoint.
     ///
-    /// Stage 1 supports reading the catalog (inodes, directories, file
-    /// extents, symlinks and extended attributes) and writing an empty volume
-    /// only.  Encryption, snapshots, clones and multiple volumes are rejected.
+    /// Volume content is written as well: files and their data extents,
+    /// directories, symlinks, character/block devices, fifos, sockets,
+    /// ownership/mode bits and inline extended attributes.  Snapshots, clones,
+    /// encryption, hard link identity and multiple volumes are not supported.
     /// </summary>
     class ApfsFilesystemPlugin : Base.FilesystemPlugin
     {
@@ -35,7 +35,9 @@ namespace NyaFs.ImageFormat.Plugins.ImagePlugins.FilesystemPlugins
         public override Base.FilesystemOption[] Options => new[]
         {
             new Base.FilesystemOption("name", Base.FilesystemOptionType.String, "",
-                "Volume name (up to 255 bytes)")
+                "Volume name (up to 255 bytes)"),
+            new Base.FilesystemOption("extent-blocks", Base.FilesystemOptionType.Integer, "0",
+                "Split file data into extents of at most N blocks (0 = one extent)")
         };
 
         public override bool DetectFilesystem(ImageData Image)
@@ -55,7 +57,7 @@ namespace NyaFs.ImageFormat.Plugins.ImagePlugins.FilesystemPlugins
         {
             long Size = (Fs.FsSize > 0) ? Fs.FsSize : Filesystem.Apfs.ApfsFsBuilder.ImageSize(Fs);
             return new Elements.Fs.Writer.BaseFsWriter(
-                new Filesystem.Apfs.ApfsFsBuilder(Size, Label(Fs)));
+                new Filesystem.Apfs.ApfsFsBuilder(Size, Label(Fs), ExtentBlocks(Fs)));
         }
 
         public override bool CheckFilesystem(LinuxFilesystem Fs)
@@ -79,10 +81,18 @@ namespace NyaFs.ImageFormat.Plugins.ImagePlugins.FilesystemPlugins
                 return false;
             }
 
-            return new Filesystem.Apfs.ApfsFsBuilder(Size, Name).CheckFilesystem(Fs);
+            return new Filesystem.Apfs.ApfsFsBuilder(Size, Name, ExtentBlocks(Fs)).CheckFilesystem(Fs);
         }
 
         private static string Label(LinuxFilesystem Fs) =>
             Fs.GetFilesystemOption("apfs", "name", "") ?? "";
+
+        private static int ExtentBlocks(LinuxFilesystem Fs)
+        {
+            string Raw = Fs.GetFilesystemOption("apfs", "extent-blocks", "0");
+            if (int.TryParse(Raw, out int Value) && (Value > 0))
+                return Value;
+            return 0;
+        }
     }
 }

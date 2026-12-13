@@ -311,6 +311,7 @@ namespace NyaFs.Filesystem.SquashFs
 
             public ushort RDev;
             public string Target;
+            public uint ModifiedTime;
         }
 
         private Inode GetNode(ulong Ref)
@@ -324,6 +325,10 @@ namespace NyaFs.Filesystem.SquashFs
 
             var Header = ReadMetadata(Address, Offset, (Version1 || Version2) ? 0x20 : 0x28);
             var Node = new Inode { Ref = Ref };
+
+            // Legacy inode headers keep the modification time right after mode/uid/gid
+            // (bit 24 for 1.x, bit 32 for 2.x/3.x).
+            Node.ModifiedTime = Version1 ? Bits(Header, 24, 32) : Bits(Header, 32, 32);
 
             if (Version1)
             {
@@ -738,7 +743,12 @@ namespace NyaFs.Filesystem.SquashFs
                 else if (Node.Type == 3)
                     Size = Convert.ToUInt32(Node.Target?.Length ?? 0);
 
-                Result.Add(new FilesystemEntry(FsNodeType(Node.Type), ItemPath, U, G, Node.Mode, Size));
+                Result.Add(new FilesystemEntry(FsNodeType(Node.Type), ItemPath, U, G, Node.Mode, Size)
+                {
+                    Modified = (Node.ModifiedTime != 0)
+                        ? Universal.Helper.FsHelper.ConvertFromUnixTimestamp(Node.ModifiedTime)
+                        : DateTime.MinValue
+                });
             }
 
             return Result.ToArray();

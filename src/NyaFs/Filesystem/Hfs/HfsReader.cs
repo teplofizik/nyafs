@@ -37,6 +37,8 @@ namespace NyaFs.Filesystem.Hfs
             public uint Cnid;
             public int RecordType;
             public uint Size;
+            public uint CreateDate;
+            public uint ModDate;
             public List<Extent> Extents;
         }
 
@@ -49,6 +51,8 @@ namespace NyaFs.Filesystem.Hfs
             public uint Size;
             public List<Extent> Extents;
             public readonly List<Node> Children = new List<Node>();
+            public DateTime Created;
+            public DateTime Modified;
         }
 
         private readonly byte[] Data;
@@ -126,7 +130,11 @@ namespace NyaFs.Filesystem.Hfs
                     0,
                     0,
                     (Child.Type == FilesystemItemType.Directory) ? 0x1EDu : 0x1A4u,
-                    (Child.Type == FilesystemItemType.Directory) ? 0u : Child.Size));
+                    (Child.Type == FilesystemItemType.Directory) ? 0u : Child.Size)
+                {
+                    Created = Child.Created,
+                    Modified = Child.Modified
+                });
             }
             return Result.ToArray();
         }
@@ -181,7 +189,9 @@ namespace NyaFs.Filesystem.Hfs
                     Cnid = Entry.Cnid,
                     Type = IsDir ? FilesystemItemType.Directory : FilesystemItemType.File,
                     Size = IsDir ? 0 : Entry.Size,
-                    Extents = Entry.Extents
+                    Extents = Entry.Extents,
+                    Created = (Entry.CreateDate != 0) ? FromHfsTime(Entry.CreateDate) : DateTime.MinValue,
+                    Modified = (Entry.ModDate != 0) ? FromHfsTime(Entry.ModDate) : DateTime.MinValue
                 };
                 NodesById[Entry.Cnid] = Node;
             }
@@ -265,13 +275,15 @@ namespace NyaFs.Filesystem.Hfs
 
             if (Type == 1)
             {
-                if (DataOffset + 10 > NodeEnd)
+                if (DataOffset + 18 > NodeEnd)
                     return null;
                 return new CatalogEntry
                 {
                     Parent = Parent,
                     Name = Name,
                     Cnid = ReadBe32(Catalog, DataOffset + 6),
+                    CreateDate = ReadBe32(Catalog, DataOffset + 10),
+                    ModDate = ReadBe32(Catalog, DataOffset + 14),
                     RecordType = 1
                 };
             }
@@ -292,6 +304,8 @@ namespace NyaFs.Filesystem.Hfs
                     Cnid = ReadBe32(Catalog, DataOffset + 20),
                     RecordType = 2,
                     Size = ReadBe32(Catalog, DataOffset + 26),
+                    CreateDate = ReadBe32(Catalog, DataOffset + 44),
+                    ModDate = ReadBe32(Catalog, DataOffset + 48),
                     Extents = Extents
                 };
             }
@@ -478,6 +492,10 @@ namespace NyaFs.Filesystem.Hfs
 
         private static string Combine(string Parent, string Name) =>
             String.IsNullOrEmpty(Parent) ? Name : Parent + "/" + Name;
+
+        /// <summary>HFS timestamps count seconds from 1904-01-01 UTC.</summary>
+        private static DateTime FromHfsTime(uint Seconds) =>
+            new DateTime(1904, 1, 1, 0, 0, 0, DateTimeKind.Utc).AddSeconds(Seconds);
 
         private static ushort ReadBe16(byte[] Data, long Offset)
         {

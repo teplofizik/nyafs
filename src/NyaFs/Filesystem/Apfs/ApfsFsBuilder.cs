@@ -26,7 +26,7 @@ namespace NyaFs.Filesystem.Apfs
     /// Snapshots, clones, encryption and hard link identity are not
     /// implemented.
     /// </summary>
-    public sealed class ApfsFsBuilder : IFilesystemBuilder, IXattrBuilder
+    public sealed class ApfsFsBuilder : IFilesystemBuilder, IXattrBuilder, IFilesystemTimeBuilder
     {
         public const int BlockSize = 4096;
 
@@ -113,6 +113,12 @@ namespace NyaFs.Filesystem.Apfs
 
         private string BuildError;
         private ulong BuildTime;
+
+        private readonly Dictionary<string, (DateTime Created, DateTime Modified)> Times =
+            new Dictionary<string, (DateTime, DateTime)>(StringComparer.Ordinal);
+
+        public void SetItemTimes(string Path, DateTime Created, DateTime Modified) =>
+            Times[NormPath(Path)] = (Created, Modified);
 
         public ApfsFsBuilder(long RequestedBytes, string Label = null, int MaxExtentBlocks = 0,
             bool SplitVolumes = false)
@@ -237,7 +243,6 @@ namespace NyaFs.Filesystem.Apfs
         {
             if (string.IsNullOrEmpty(Path))
                 return "/";
-
             var Parts = new List<string>();
             foreach (var Part in Path.Replace('\\', '/').Split('/'))
                 if ((Part.Length > 0) && (Part != "."))
@@ -946,12 +951,21 @@ namespace NyaFs.Filesystem.Apfs
 
             var Val = new byte[0x5C + 4 + Fields.Count * 4 + DataTotal];
             ulong Now = BuildTime;
+            ulong Created = Now;
+            ulong Modified = Now;
+            if (Times.TryGetValue(Item.Path, out var T))
+            {
+                if (NyaFs.Filesystem.Universal.Helper.FsHelper.HasTimestamp(T.Modified))
+                    Modified = ToNanos(T.Modified);
+                if (NyaFs.Filesystem.Universal.Helper.FsHelper.HasTimestamp(T.Created))
+                    Created = ToNanos(T.Created);
+            }
             PutU64(Val, 0x00, Parent);
             PutU64(Val, 0x08, Item.Ino);
-            PutU64(Val, 0x10, Now);
-            PutU64(Val, 0x18, Now);
-            PutU64(Val, 0x20, Now);
-            PutU64(Val, 0x28, Now);
+            PutU64(Val, 0x10, Created);             // create time
+            PutU64(Val, 0x18, Modified);            // modification time
+            PutU64(Val, 0x20, Modified);            // change time
+            PutU64(Val, 0x28, Modified);            // access time
             PutU64(Val, 0x30, 0x8000);              // APFS_INODE_NO_RSRC_FORK
             PutU32(Val, 0x38, ChildrenOrLinks);
             PutU32(Val, 0x3C, 0);                   // default protection class
@@ -2632,6 +2646,15 @@ namespace NyaFs.Filesystem.Apfs
         private static ulong NowNanos()
         {
             long Ticks = DateTime.UtcNow.Ticks - 621355968000000000L;
+            return (ulong)(Ticks * 100);
+        }
+
+        private static ulong ToNanos(DateTime Value)
+        {
+            var Utc = (Value.Kind == DateTimeKind.Unspecified)
+                ? DateTime.SpecifyKind(Value, DateTimeKind.Utc)
+                : Value.ToUniversalTime();
+            long Ticks = Utc.Ticks - 621355968000000000L;
             return (ulong)(Ticks * 100);
         }
 

@@ -78,6 +78,7 @@ namespace NyaFs.ImageFormat.Elements.Fs.Writer
         {
             Builder.Directory(Dir.Filename, Dir.User, Dir.Group, Dir.Mode);
             Attach(Builder, Dir);
+            SetTimes(Builder, Dir);
             foreach (var I in Dir.Items)
             {
                 switch (I.ItemType)
@@ -88,16 +89,19 @@ namespace NyaFs.ImageFormat.Elements.Fs.Writer
                     case Filesystem.Universal.Types.FilesystemItemType.File:
                         Builder.File(I.Filename, (I as Filesystem.Universal.Items.File).Content, I.User, I.Group, I.Mode);
                         Attach(Builder, I);
+                        SetTimes(Builder, I);
                         break;
                     case Filesystem.Universal.Types.FilesystemItemType.SymLink:
                         Builder.SymLink(I.Filename, (I as Filesystem.Universal.Items.SymLink).Target, I.User, I.Group, I.Mode);
                         Attach(Builder, I);
+                        SetTimes(Builder, I);
                         break;
                     case Filesystem.Universal.Types.FilesystemItemType.Character:
                         {
                             var C = I as Filesystem.Universal.Items.Char;
                             Builder.Char(I.Filename, C.Major, C.Minor, I.User, I.Group, I.Mode);
                             Attach(Builder, I);
+                            SetTimes(Builder, I);
                         }
                         break;
                     case Filesystem.Universal.Types.FilesystemItemType.Block:
@@ -105,14 +109,27 @@ namespace NyaFs.ImageFormat.Elements.Fs.Writer
                             var B = I as Filesystem.Universal.Items.Block;
                             Builder.Block(I.Filename, B.Major, B.Minor, I.User, I.Group, I.Mode);
                             Attach(Builder, I);
+                            SetTimes(Builder, I);
                         }
                         break;
                     case Filesystem.Universal.Types.FilesystemItemType.Fifo:
                         Builder.Fifo(I.Filename, I.User, I.Group, I.Mode);
                         Attach(Builder, I);
+                        SetTimes(Builder, I);
+                        break;
+                    case Filesystem.Universal.Types.FilesystemItemType.Socket:
+                        Builder.Socket(I.Filename, I.User, I.Group, I.Mode);
+                        Attach(Builder, I);
+                        SetTimes(Builder, I);
                         break;
                 }
             }
+        }
+
+        private static void SetTimes(Filesystem.Universal.IFilesystemBuilder Builder, Filesystem.Universal.FilesystemItem I)
+        {
+            if (Builder is Filesystem.Universal.IFilesystemTimeBuilder Tb)
+                Tb.SetItemTimes(I.Filename, I.Created, I.Modified);
         }
 
         private static void Attach(Filesystem.Universal.IFilesystemBuilder Builder, Filesystem.Universal.FilesystemItem I)

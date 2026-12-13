@@ -15,6 +15,7 @@ namespace NyaFs.Filesystem.ExFat
             public FilesystemItemType Type;
             public uint FirstCluster;
             public long Size;
+            public DateTime Created;
             public DateTime Modified;
             public readonly List<Node> Children = new List<Node>();
         }
@@ -94,7 +95,11 @@ namespace NyaFs.Filesystem.ExFat
                 var ChildPath = ExFatSharedPath.Combine(ExFatSharedPath.Normalize(Path), Child.Name);
                 var Size = (Child.Type == FilesystemItemType.Directory) ? 0u : (uint)Math.Max(0, Child.Size);
                 Result.Add(new FilesystemEntry(Child.Type, ChildPath, 0, 0,
-                    Child.Type == FilesystemItemType.Directory ? 0x1EDu : 0x1A4u, Size));
+                    Child.Type == FilesystemItemType.Directory ? 0x1EDu : 0x1A4u, Size)
+                {
+                    Created = (Child.Created != default) ? Child.Created : DateTime.MinValue,
+                    Modified = (Child.Modified != default) ? Child.Modified : DateTime.MinValue
+                });
             }
 
             return Result.ToArray();
@@ -152,6 +157,7 @@ namespace NyaFs.Filesystem.ExFat
         private void ParseFileEntry(Node Directory, byte[] Entry)
         {
             ushort Attributes = ExFatShared.ReadU16(Entry, 4);
+            uint Created = ExFatShared.ReadU32(Entry, 8);
             uint Modified = ExFatShared.ReadU32(Entry, 12);
             int StreamOffset = -1;
             int NameOffset = -1;
@@ -193,6 +199,7 @@ namespace NyaFs.Filesystem.ExFat
                 Type = IsDirectory ? FilesystemItemType.Directory : FilesystemItemType.File,
                 FirstCluster = FirstCluster,
                 Size = IsDirectory ? 0 : (long)Math.Min(DataLength, (ulong)Int64.MaxValue),
+                Created = ExFatShared.ReadDosDateTime(Created),
                 Modified = ExFatShared.ReadDosDateTime(Modified)
             };
 

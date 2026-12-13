@@ -1306,6 +1306,11 @@ namespace NyaFs.Filesystem.Apfs
                 var Result = new FilesystemEntry(Type, ChildPath, Inode.Uid, Inode.Gid,
                     (uint)(Inode.Mode & 0xFFF), Size);
 
+                if (Inode.ModTime != 0)
+                    Result.Modified = ApfsUtil.FromNanos(Inode.ModTime);
+                if (Inode.CreateTime != 0)
+                    Result.Created = ApfsUtil.FromNanos(Inode.CreateTime);
+
                 if (Xattrs.TryGetValue(Inode.Id, out List<ApfsXattr> List))
                 {
                     Dictionary<string, byte[]> Reported = null;
@@ -1434,6 +1439,20 @@ namespace NyaFs.Filesystem.Apfs
 
             ulong Stored = ReadU64(Raw, Offset);
             return Stored == Fletcher64(Raw, Offset + 8, BlockSize - 8);
+        }
+
+        /// <summary>APFS stores timestamps as nanoseconds since 1970 (signed).</summary>
+        internal static DateTime FromNanos(long Nanoseconds)
+        {
+            try
+            {
+                var Epoch = new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+                return Epoch.AddTicks(Nanoseconds / 100);
+            }
+            catch (ArgumentOutOfRangeException)
+            {
+                return DateTime.MinValue;
+            }
         }
     }
 }

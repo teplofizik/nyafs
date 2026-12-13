@@ -22,7 +22,7 @@ namespace NyaFs.Filesystem.Reiserfs
     /// Not supported: journal replay, hardlink identity, extended attributes,
     /// 3.5 output, sparse files, symlink targets longer than one item.
     /// </summary>
-    public sealed class ReiserfsFsBuilder : IFilesystemBuilder
+    public sealed class ReiserfsFsBuilder : IFilesystemBuilder, IFilesystemTimeBuilder
     {
         public const int BlockSize = 4096;
 
@@ -94,6 +94,8 @@ namespace NyaFs.Filesystem.Reiserfs
             public long DirSize;
             public int EntryCount;
             public List<ItemSpec> DirItems = new List<ItemSpec>();
+            public DateTime Created;
+            public DateTime Modified;
         }
 
         /// <summary>A piece of file data: an indirect pointer list or a direct tail.</summary>
@@ -172,9 +174,27 @@ namespace NyaFs.Filesystem.Reiserfs
             return Path.Substring(0, Pos);
         }
 
-        private Node EnsureRoot()
+        public void SetItemTimes(string Path, DateTime Created, DateTime Modified)
         {
-            if (Root == null)
+            string Normalized = (string.IsNullOrEmpty(Path) || (Path == "/"))
+                ? "/"
+                : Path.Replace('\\', '/').TrimEnd('/');
+
+            if (!NodeByPath.TryGetValue(Normalized, out Node N))
+            {
+                if ((Normalized.Length > 1) && (Normalized[0] != '/'))
+                    NodeByPath.TryGetValue("/" + Normalized, out N);
+            }
+
+            if (N != null)
+            {
+                N.Created = Created;
+                N.Modified = Modified;
+            }
+        }
+
+        private Node EnsureRoot()
+        {            if (Root == null)
             {
                 Root = new Node
                 {
@@ -923,9 +943,16 @@ namespace NyaFs.Filesystem.Reiserfs
             ReiserfsFormat.WriteU64(Body, 8, (ulong)N.Size);
             ReiserfsFormat.WriteU32(Body, 16, N.Uid);
             ReiserfsFormat.WriteU32(Body, 20, N.Gid);
-            ReiserfsFormat.WriteU32(Body, 24, (uint)TimeSeconds);
-            ReiserfsFormat.WriteU32(Body, 28, (uint)TimeSeconds);
-            ReiserfsFormat.WriteU32(Body, 32, (uint)TimeSeconds);
+            long Modified = NyaFs.Filesystem.Universal.Helper.FsHelper.HasTimestamp(N.Modified)
+                ? NyaFs.Filesystem.Universal.Helper.FsHelper.ToUnixSeconds(N.Modified)
+                : TimeSeconds;
+            long Created = NyaFs.Filesystem.Universal.Helper.FsHelper.HasTimestamp(N.Created)
+                ? NyaFs.Filesystem.Universal.Helper.FsHelper.ToUnixSeconds(N.Created)
+                : Modified;
+
+            ReiserfsFormat.WriteU32(Body, 24, (uint)Modified);   // st_atime
+            ReiserfsFormat.WriteU32(Body, 28, (uint)Modified);   // st_mtime
+            ReiserfsFormat.WriteU32(Body, 32, (uint)Created);    // st_ctime
             ReiserfsFormat.WriteU32(Body, 36, N.Blocks);
             ReiserfsFormat.WriteU32(Body, 40, N.Rdev);
 

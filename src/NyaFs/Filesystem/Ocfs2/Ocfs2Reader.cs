@@ -768,7 +768,13 @@ namespace NyaFs.Filesystem.Ocfs2
                 uint Size = (uint)Math.Min(Inode.Size, (ulong)uint.MaxValue);
                 var Entry = new FilesystemEntry(Type, ChildPath, Inode.Uid, Inode.Gid, (uint)(Inode.Mode & 0xFFF), Size)
                 {
-                    Xattrs = ReadInodeXattrs(Inode)
+                    Xattrs = ReadInodeXattrs(Inode),
+                    Modified = (Inode.Mtime != 0)
+                        ? Universal.Helper.FsHelper.UnixSecondsToTime((long)Inode.Mtime)
+                        : DateTime.MinValue,
+                    Created = (Inode.Ctime != 0)
+                        ? Universal.Helper.FsHelper.UnixSecondsToTime((long)Inode.Ctime)
+                        : DateTime.MinValue
                 };
 
                 Res.Add(Entry);

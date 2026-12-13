@@ -255,6 +255,12 @@ namespace NyaFs.Filesystem.F2fs
                 }
 
                 var Entry = new FilesystemEntry(E.Type, Universal.Helper.FsHelper.CombinePath(Path, E.Name), 0, 0, Perm, Size);
+                if (Child != null)
+                {
+                    long MTime = (long)U64(Child, 0x30);
+                    if (MTime > 0)
+                        Entry.Modified = Universal.Helper.FsHelper.UnixSecondsToTime(MTime);
+                }
                 var Xattrs = ParseXattrs(Child);
                 if (Xattrs != null)
                     Entry.Xattrs = Xattrs;

@@ -55,6 +55,10 @@ namespace NyaFs.Filesystem.Xfs
             public int DataForkStart;
             public int DataForkLength;
             public FilesystemItemType Type;
+            public DateTime Atime;
+            public DateTime Mtime;
+            public DateTime Ctime;
+            public DateTime Crtime;
             public Dictionary<string, byte[]> Xattrs;
         }
 
@@ -277,6 +281,10 @@ namespace NyaFs.Filesystem.Xfs
                     (Child.Type == FilesystemItemType.Directory) ? 0u : (uint)Math.Min(H?.Size ?? 0, UInt32.MaxValue));
                 if (Child.Inode != null)
                 {
+                    Entry.Modified = Child.Inode.Mtime;
+                    if (Child.Inode.Crtime != DateTime.MinValue)
+                        Entry.Created = Child.Inode.Crtime;
+
                     var Xattrs = ReadXattrs(Child.Inode);
                     if ((Xattrs != null) && (Xattrs.Count > 0))
                         Entry.Xattrs = Xattrs;
@@ -416,7 +424,11 @@ namespace NyaFs.Filesystem.Xfs
                 Nextents = Nextents,
                 ForkOff = ForkOff,
                 DataForkStart = (int)Offset + CoreSize,
-                DataForkLength = DataEnd - CoreSize
+                DataForkLength = DataEnd - CoreSize,
+                Atime = ReadTimestamp(Offset + 0x20),
+                Mtime = ReadTimestamp(Offset + 0x28),
+                Ctime = ReadTimestamp(Offset + 0x30),
+                Crtime = (Version == 3) ? ReadTimestamp(Offset + 0x90) : DateTime.MinValue
             };
             H.Type = TypeOf(H.Mode);
 
@@ -731,6 +743,20 @@ namespace NyaFs.Filesystem.Xfs
         private ulong ReadBe64(int Offset) => ReadBe64(Data, Offset);
 
         private ushort ReadBe16(int Offset) => ReadBe16(Data, Offset);
+
+        /// <summary>
+        /// XFS timestamps are 8 bytes: big-endian seconds + big-endian nanoseconds.
+        /// The v5 "bigtime" encoding stores seconds with the high bit set (1901 epoch).
+        /// </summary>
+        private DateTime ReadTimestamp(long Offset)
+        {
+            if (Offset + 8 > Data.Length)
+                return DateTime.MinValue;
+
+            uint Sec = ReadBe32(Offset);
+            long Seconds = (Sec >= 0x80000000u) ? ((long)Sec - 0x80000000L) : Sec;
+            return Universal.Helper.FsHelper.UnixSecondsToTime(Seconds);
+        }
 
         private uint ReadBe32(long Offset) => ReadBe32(Data, (int)Offset);
 

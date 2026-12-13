@@ -13,7 +13,7 @@ namespace NyaFs.Filesystem.Jfs
     /// inode map/table, legacy (non-indexed) dtree directories and xtree file
     /// data.  It does not require an external mkfs image.
     /// </summary>
-    public class JfsFsBuilder : IFilesystemBuilder, IXattrBuilder
+    public class JfsFsBuilder : IFilesystemBuilder, IXattrBuilder, IFilesystemTimeBuilder
     {
         public const int BlockSize = 4096;
         private const int PageSize = 4096;
@@ -77,6 +77,8 @@ namespace NyaFs.Filesystem.Jfs
             public readonly List<Node> Children = new List<Node>();
             public readonly Dictionary<string, Node> ChildByName = new Dictionary<string, Node>(StringComparer.Ordinal);
             public readonly Dictionary<string, byte[]> Xattrs = new Dictionary<string, byte[]>();
+            public DateTime Created;
+            public DateTime Modified;
 
             // Directory layout.
             public bool InlineDt = true;
@@ -170,6 +172,16 @@ namespace NyaFs.Filesystem.Jfs
             var N = ResolveNode(Path);
             if (N != null)
                 N.Xattrs[Name ?? ""] = Value ?? Array.Empty<byte>();
+        }
+
+        public void SetItemTimes(string Path, DateTime Created, DateTime Modified)
+        {
+            var N = ResolveNode(Path);
+            if (N != null)
+            {
+                N.Created = Created;
+                N.Modified = Modified;
+            }
         }
 
         // ---------------------------------------------------------------
@@ -887,6 +899,7 @@ namespace NyaFs.Filesystem.Jfs
             var B = NewInode(N.Ino, Mode, N.Uid, N.Gid, 256, N.PageBlocks + N.EaBlocks, (uint)Nlink);
             WriteDtroot(B, N);
             WriteEa(B, N);
+            ApplyTimes(B, N);
             return B;
         }
 
@@ -899,6 +912,7 @@ namespace NyaFs.Filesystem.Jfs
             if (((N.Type & Ifmt) == Ifchr) || ((N.Type & Ifmt) == Ifblk))
                 PutU32(B, InlineDataOffset, N.Rdev);
             WriteEa(B, N);
+            ApplyTimes(B, N);
             return B;
         }
 
@@ -914,6 +928,7 @@ namespace NyaFs.Filesystem.Jfs
                 var B = NewInode(N.Ino, Mode, N.Uid, N.Gid, (ulong)Target.Length, N.EaBlocks, 1);
                 Array.Copy(Target, 0, B, InlineDataOffset, Target.Length);
                 WriteEa(B, N);
+                ApplyTimes(B, N);
                 return B;
             }
 
@@ -923,6 +938,7 @@ namespace NyaFs.Filesystem.Jfs
             var R = NewInode(N.Ino, XMode, N.Uid, N.Gid, (ulong)Target.Length, N.DataBlocks + N.EaBlocks, 1);
             WriteXtroot(R, N.DataBlocks, N.DataStart);
             WriteEa(R, N);
+            ApplyTimes(R, N);
             return R;
         }
 
@@ -940,12 +956,32 @@ namespace NyaFs.Filesystem.Jfs
             if (Length > 0)
                 WriteXtroot(B, DataBlocks, N.DataStart);
             WriteEa(B, N);
+            ApplyTimes(B, N);
             return B;
         }
 
-        private byte[] NewInode(uint Ino, uint Mode, uint Uid, uint Gid, ulong Size, int Nblocks, uint Nlink)
+        /// <summary>
+        /// JFS timestamps: di_atime 0x38, di_ctime 0x40, di_mtime 0x48, di_otime 0x50
+        /// (each one is a 32-bit seconds field followed by a 32-bit nanoseconds field).
+        /// </summary>
+        private static void ApplyTimes(byte[] B, Node N)
         {
-            var B = new byte[DinodeSize];
+            if (!NyaFs.Filesystem.Universal.Helper.FsHelper.HasTimestamp(N.Modified))
+                return;
+
+            uint Modified = (uint)NyaFs.Filesystem.Universal.Helper.FsHelper.ToUnixSeconds(N.Modified);
+            uint Created = NyaFs.Filesystem.Universal.Helper.FsHelper.HasTimestamp(N.Created)
+                ? (uint)NyaFs.Filesystem.Universal.Helper.FsHelper.ToUnixSeconds(N.Created)
+                : Modified;
+
+            PutU32(B, 0x38, Modified);   // di_atime
+            PutU32(B, 0x40, Modified);   // di_ctime
+            PutU32(B, 0x48, Modified);   // di_mtime
+            PutU32(B, 0x50, Created);    // di_otime (creation)
+        }
+
+        private byte[] NewInode(uint Ino, uint Mode, uint Uid, uint Gid, ulong Size, int Nblocks, uint Nlink)
+        {            var B = new byte[DinodeSize];
             int Extent = (int)(Ino / 32);
             int Block = InodeExtentStart + Extent * 4;
             PutU32(B, 0x00, InodeStamp);

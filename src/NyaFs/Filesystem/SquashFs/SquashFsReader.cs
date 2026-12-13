@@ -827,6 +827,9 @@ namespace NyaFs.Filesystem.SquashFs
                     if ((Xattrs != null) && (Xattrs.Count > 0))
                         Entry.Xattrs = Xattrs;
 
+                    if (N.ModifiedTime != 0)
+                        Entry.Modified = Universal.Helper.FsHelper.ConvertFromUnixTimestamp(N.ModifiedTime);
+
                     Res.Add(Entry);
                 }
 

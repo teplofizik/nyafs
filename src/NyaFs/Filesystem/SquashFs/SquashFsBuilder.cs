@@ -11,7 +11,7 @@ using NyaFs.Filesystem.SquashFs.Builder;
 
 namespace NyaFs.Filesystem.SquashFs
 {
-    public class SquashFsBuilder : IFilesystemBuilder, IFilesystemStreamBuilder, Universal.IXattrBuilder
+    public class SquashFsBuilder : IFilesystemBuilder, IFilesystemStreamBuilder, Universal.IXattrBuilder, Universal.IFilesystemTimeBuilder
     {
         private Compression.BaseCompressor Comp;
 
@@ -463,6 +463,9 @@ namespace NyaFs.Filesystem.SquashFs
                     var Node = BNode[i].GetINode();
                     Node.INodeNumber = BNode[i].Index;
 
+                    if (Times.TryGetValue(NormPath(BNode[i].Path), out DateTime Modified))
+                        Node.ModifiedTime = Convert.ToUInt32(Universal.Helper.FsHelper.ToUnixSeconds(Modified));
+
                     var Data = Node.getPacket();
 
                     BNode[i].Ref = Writer.Write(Data);
@@ -589,6 +592,15 @@ namespace NyaFs.Filesystem.SquashFs
             var P = (Path ?? "").Replace('\\', '/');
             while (P.StartsWith("/")) P = P.Substring(1);
             return P.TrimEnd('/');
+        }
+
+        private readonly Dictionary<string, DateTime> Times = new Dictionary<string, DateTime>(StringComparer.Ordinal);
+
+        public void SetItemTimes(string Path, DateTime Created, DateTime Modified)
+        {
+            // SquashFS stores only the modification time per inode.
+            if (Universal.Helper.FsHelper.HasTimestamp(Modified))
+                Times[NormPath(Path)] = Modified;
         }
 
         public void Xattr(string Path, string Name, byte[] Value)

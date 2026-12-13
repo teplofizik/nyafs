@@ -127,6 +127,7 @@ namespace NyaFs.Filesystem.EroFs
                     Child.Inode.Group,
                     (uint)(Child.Inode.Mode & 0xFFF),
                     IsDirectory(Child.Inode) ? 0u : (uint)Math.Min(Child.Inode.Size, UInt32.MaxValue));
+                Entry.Modified = Child.Inode.Modified;
                 if (Child.Inode.Xattrs != null)
                     Entry.Xattrs = Child.Inode.Xattrs;
                 Result.Add(Entry);
@@ -248,9 +249,9 @@ namespace NyaFs.Filesystem.EroFs
                 Result.RawU = EroFsShared.ReadU32(Data, Offset + 16);
                 Result.User = EroFsShared.ReadU16(Data, Offset + 24);
                 Result.Group = EroFsShared.ReadU16(Data, Offset + 26);
-                Result.Modified = DateTime.Now;
+                // Compact inodes do not carry a timestamp; report "unknown".
+                Result.Modified = DateTime.MinValue;
             }
-
             Result.Xattrs = ReadXattrs(Result);
             Result.StartBlock = Result.RawU;
             if (Extended && ((FeatureIncompat & 0x80) != 0) && ((Layout == 0) || (Layout == 2)))

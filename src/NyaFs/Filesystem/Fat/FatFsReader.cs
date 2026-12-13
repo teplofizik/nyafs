@@ -36,6 +36,11 @@ namespace NyaFs.Filesystem.Fat
             public byte Attr;
             public uint Cluster;
             public uint Size;
+            public ushort CreateTime;
+            public ushort CreateDate;
+            public byte CreateTenths;
+            public ushort WriteTime;
+            public ushort WriteDate;
             public bool IsDir => (Attr & 0x10) != 0;
             public bool IsVolume => (Attr & 0x08) != 0;
         }
@@ -276,7 +281,18 @@ namespace NyaFs.Filesystem.Fat
                 Name = Name ?? DecodeShortName(Data, Off);
                 Lfn = null;
 
-                Res.Add(new DirEntry { Name = Name, Attr = Attr, Cluster = Cluster, Size = Size });
+                Res.Add(new DirEntry
+                {
+                    Name = Name,
+                    Attr = Attr,
+                    Cluster = Cluster,
+                    Size = Size,
+                    CreateTenths = Data[Off + 13],
+                    CreateTime = (ushort)U16(Data, Off + 14),
+                    CreateDate = (ushort)U16(Data, Off + 16),
+                    WriteTime = (ushort)U16(Data, Off + 22),
+                    WriteDate = (ushort)U16(Data, Off + 24)
+                });
             }
 
             return Res;
@@ -369,8 +385,18 @@ namespace NyaFs.Filesystem.Fat
                     continue;
 
                 uint Mode = E.IsDir ? 0x1EDu : 0x1A4u;   // 0755 / 0644
-                Res.Add(new FilesystemEntry(E.IsDir ? FilesystemItemType.Directory : FilesystemItemType.File,
-                    Universal.Helper.FsHelper.CombinePath(Path, E.Name), 0, 0, Mode, E.Size));
+                var Entry = new FilesystemEntry(E.IsDir ? FilesystemItemType.Directory : FilesystemItemType.File,
+                    Universal.Helper.FsHelper.CombinePath(Path, E.Name), 0, 0, Mode, E.Size);
+
+                var Created = FromDos(E.CreateDate, E.CreateTime, E.CreateTenths);
+                if (Created != DateTime.MinValue)
+                    Entry.Created = Created;
+
+                var Modified = FromDos(E.WriteDate, E.WriteTime, 0);
+                if (Modified != DateTime.MinValue)
+                    Entry.Modified = Modified;
+
+                Res.Add(Entry);
             }
 
             return Res.ToArray();
@@ -406,5 +432,33 @@ namespace NyaFs.Filesystem.Fat
         public string ReadLink(string Path) => null;
 
         public DeviceInfo ReadDevice(string Path) => null;
+
+        /// <summary>
+        /// Decode a DOS date/time pair. FAT stores local wall-clock time, so the result
+        /// carries no zone information (this keeps load/store round-trips stable).
+        /// </summary>
+        internal static DateTime FromDos(ushort Date, ushort Time, byte Tenths)
+        {
+            int Year = 1980 + (Date >> 9);
+            int Month = (Date >> 5) & 0x0F;
+            int Day = Date & 0x1F;
+            int Hour = Time >> 11;
+            int Minute = (Time >> 5) & 0x3F;
+            int Second = (Time & 0x1F) * 2 + Tenths / 100;
+
+            if ((Month < 1) || (Month > 12) || (Day < 1) || (Day > 31))
+                return DateTime.MinValue;
+            if ((Hour > 23) || (Minute > 59) || (Second > 59))
+                return DateTime.MinValue;
+
+            try
+            {
+                return new DateTime(Year, Month, Day, Hour, Minute, Second, DateTimeKind.Unspecified);
+            }
+            catch (ArgumentOutOfRangeException)
+            {
+                return DateTime.MinValue;
+            }
+        }
     }
 }

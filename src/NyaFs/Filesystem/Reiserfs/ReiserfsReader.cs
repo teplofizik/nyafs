@@ -858,7 +858,15 @@ namespace NyaFs.Filesystem.Reiserfs
                 uint Size = (uint)Math.Min(Math.Max(Sd.Size, 0), (long)uint.MaxValue);
 
                 Res.Add(new FilesystemEntry(Type, ChildPath, Sd.Uid, Sd.Gid,
-                    (uint)(Sd.Mode & 0xFFF), Size));
+                    (uint)(Sd.Mode & 0xFFF), Size)
+                {
+                    Modified = (Sd.Mtime != 0)
+                        ? Universal.Helper.FsHelper.UnixSecondsToTime(Sd.Mtime)
+                        : DateTime.MinValue,
+                    Created = (Sd.Ctime != 0)
+                        ? Universal.Helper.FsHelper.UnixSecondsToTime(Sd.Ctime)
+                        : DateTime.MinValue
+                });
             }
 
             return Res.ToArray();

@@ -114,6 +114,12 @@ namespace NyaFs.ImageFormat.Elements.Fs.Reader
                             Dir.Items.Add(Created);
                         }
                         break;
+                    case Filesystem.Universal.Types.FilesystemItemType.Socket:
+                        {
+                            Created = new Filesystem.Universal.Items.Socket(E.Path, E.User, E.Group, E.HexMode);
+                            Dir.Items.Add(Created);
+                        }
+                        break;
                     case Filesystem.Universal.Types.FilesystemItemType.Character:
                         {
                             var DevInfo = FsReader.ReadDevice(E.Path);
@@ -135,6 +141,12 @@ namespace NyaFs.ImageFormat.Elements.Fs.Reader
                         }
                         break;
                 }
+
+                if ((Created != null) && (E.Created != DateTime.MinValue))
+                    Created.Created = E.Created;
+
+                if ((Created != null) && (E.Modified != DateTime.MinValue))
+                    Created.Modified = E.Modified;
 
                 if ((Created != null) && (E.Xattrs != null))
                 {

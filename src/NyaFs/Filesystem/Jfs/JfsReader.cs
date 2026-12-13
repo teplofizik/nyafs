@@ -70,6 +70,10 @@ namespace NyaFs.Filesystem.Jfs
             public ulong Size;
             public ulong Blocks;
             public uint NextIndex;
+            public uint Atime;
+            public uint Ctime;
+            public uint Mtime;
+            public uint Otime;
             public FilesystemItemType Type;
         }
 
@@ -187,6 +191,11 @@ namespace NyaFs.Filesystem.Jfs
                     (Child.Type == FilesystemItemType.Directory) ? 0u : (uint)Math.Min(H?.Size ?? 0, UInt32.MaxValue));
                 if (H != null)
                 {
+                    if (H.Mtime != 0)
+                        Entry.Modified = Universal.Helper.FsHelper.UnixSecondsToTime(H.Mtime);
+                    if (H.Otime != 0)
+                        Entry.Created = Universal.Helper.FsHelper.UnixSecondsToTime(H.Otime);
+
                     var Xattrs = ReadXattrs(H);
                     if (Xattrs.Count > 0)
                         Entry.Xattrs = Xattrs;
@@ -534,6 +543,10 @@ namespace NyaFs.Filesystem.Jfs
                 Size = ReadLe64(Offset + 24),
                 Blocks = ReadLe64(Offset + 32),
                 NextIndex = ReadLe32(Offset + 120),
+                Atime = ReadLe32(Offset + 0x38),
+                Ctime = ReadLe32(Offset + 0x40),
+                Mtime = ReadLe32(Offset + 0x48),
+                Otime = ReadLe32(Offset + 0x50),
                 Type = Type
             };
         }

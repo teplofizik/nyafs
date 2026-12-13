@@ -18,6 +18,19 @@ namespace NyaFs.Filesystem.Universal
         /// <summary>Extended attributes (full name -> raw value), or null when not reported.</summary>
         public Dictionary<string, byte[]> Xattrs;
 
+        /// <summary>
+        /// Creation (birth) time reported by the filesystem, or <see cref="DateTime.MinValue"/>
+        /// when the format does not store one. Readers that only have a change time (for example
+        /// ext2/3/4 ctime) leave this at the default so writers can derive it themselves.
+        /// </summary>
+        public DateTime Created = DateTime.MinValue;
+
+        /// <summary>
+        /// Last modification time reported by the filesystem, or <see cref="DateTime.MinValue"/>
+        /// when the format does not store one.
+        /// </summary>
+        public DateTime Modified = DateTime.MinValue;
+
         public FilesystemEntry(Types.FilesystemItemType NodeType, string Path, uint User, uint Group, uint Mode, uint Size)
         {
             this.NodeType = NodeType;

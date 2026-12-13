@@ -7,7 +7,7 @@ using System.Text;
 
 namespace NyaFs.Filesystem.ExFat
 {
-    public sealed class ExFatBuilder : IFilesystemBuilder, IFilesystemStreamBuilder
+    public sealed class ExFatBuilder : IFilesystemBuilder, IFilesystemStreamBuilder, IFilesystemTimeBuilder
     {
         private sealed class Node
         {
@@ -27,6 +27,8 @@ namespace NyaFs.Filesystem.ExFat
             public long DataLength;
             public int EntryCount;
             public int DirectoryClusters;
+            public DateTime Created;
+            public DateTime Modified;
 
             public bool IsDirectory => Type == FilesystemItemType.Directory;
         }
@@ -85,7 +87,7 @@ namespace NyaFs.Filesystem.ExFat
             GetOrCreate(Path, User, Group, Mode, FilesystemItemType.File, Array.Empty<byte>(), null);
 
         public void Socket(string Path, uint User, uint Group, uint Mode) =>
-            GetOrCreate(Path, User, Group, Mode, FilesystemItemType.File, Array.Empty<byte>(), null);
+            throw new NotSupportedException("exFAT does not support sockets");
 
         public byte[] GetFilesystemImage()
         {
@@ -215,9 +217,36 @@ namespace NyaFs.Filesystem.ExFat
             Existing.DataLength = Data?.Length ?? 0;
         }
 
-        private void ComputeGeometry()
+        private Node FindTimeNode(string Path)
         {
-            long TotalSectors = Math.Max(1, TotalBytes / BytesPerSector);
+            string Normalized = ExFatSharedPath.Normalize(Path);
+            if (Normalized.Length == 0)
+                return Root;
+
+            var Current = Root;
+            foreach (var Part in Normalized.Split('/'))
+            {
+                if (Current == null)
+                    return null;
+                Current = Current.Children.Find(C => C.Name == Part);
+            }
+
+            return Current;
+        }
+
+        public void SetItemTimes(string Path, DateTime Created, DateTime Modified)
+        {
+            EnsureRoot();
+            var N = FindTimeNode(Path);
+            if (N != null)
+            {
+                N.Created = Created;
+                N.Modified = Modified;
+            }
+        }
+
+        private void ComputeGeometry()
+        {            long TotalSectors = Math.Max(1, TotalBytes / BytesPerSector);
 
             FatLength = 1;
             ClusterHeapOffset = FatOffset;
@@ -431,9 +460,15 @@ namespace NyaFs.Filesystem.ExFat
             File[0] = ExFatShared.EntryFile;
             File[1] = (byte)Secondary;
             ExFatShared.WriteU16(File, 4, Node.IsDirectory ? ExFatShared.AttrDirectory : ExFatShared.AttrArchive);
-            ExFatShared.WriteU32(File, 8, ExFatShared.DosDateTime(DateTime.Now));
-            ExFatShared.WriteU32(File, 12, ExFatShared.DosDateTime(DateTime.Now));
-            ExFatShared.WriteU32(File, 16, ExFatShared.DosDateTime(DateTime.Now));
+            uint Created = NyaFs.Filesystem.Universal.Helper.FsHelper.HasTimestamp(Node.Created)
+                ? ExFatShared.DosDateTime(Node.Created)
+                : ExFatShared.DosDateTime(DateTime.Now);
+            uint Modified = NyaFs.Filesystem.Universal.Helper.FsHelper.HasTimestamp(Node.Modified)
+                ? ExFatShared.DosDateTime(Node.Modified)
+                : ExFatShared.DosDateTime(DateTime.Now);
+            ExFatShared.WriteU32(File, 8, Created);
+            ExFatShared.WriteU32(File, 12, Modified);
+            ExFatShared.WriteU32(File, 16, Modified);
             Array.Copy(File, 0, Entries, 0, File.Length);
 
             var Stream = new byte[ExFatShared.EntrySize];

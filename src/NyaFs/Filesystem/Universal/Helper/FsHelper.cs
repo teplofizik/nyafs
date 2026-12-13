@@ -10,6 +10,45 @@ namespace NyaFs.Filesystem.Universal.Helper
 
         public static uint ConvertToUnixTimestamp(DateTime timestamp) => Convert.ToUInt32(((DateTimeOffset)timestamp).ToUnixTimeSeconds());
 
+        private static readonly DateTime EpochUtc = new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+
+        /// <summary>
+        /// True when a timestamp coming from the universal tree actually carries information.
+        /// <see cref="DateTime.MinValue"/> and anything &lt;= the Unix epoch means "not supplied"
+        /// (this is what a fresh <see cref="Universal.FilesystemItem"/> carries for Created).
+        /// </summary>
+        public static bool HasTimestamp(DateTime Value) => Value > EpochUtc.AddSeconds(1);
+
+        /// <summary>
+        /// Convert a universal tree timestamp to Unix seconds. Timestamps of unknown kind are
+        /// treated as UTC (that is what readers produce via <see cref="ConvertFromUnixTimestamp"/>).
+        /// </summary>
+        public static long ToUnixSeconds(DateTime Value)
+        {
+            var Utc = (Value.Kind == DateTimeKind.Unspecified) ? DateTime.SpecifyKind(Value, DateTimeKind.Utc) : Value.ToUniversalTime();
+            return (long)(Utc - EpochUtc).TotalSeconds;
+        }
+
+        /// <summary>
+        /// Convert Unix seconds to a UTC-kind universal timestamp. Out-of-range values
+        /// (corrupt images) map to <see cref="DateTime.MinValue"/> ("not supplied").
+        /// </summary>
+        public static DateTime UnixSecondsToTime(long Seconds)
+        {
+            try
+            {
+                return DateTime.SpecifyKind(EpochUtc.AddSeconds(Seconds), DateTimeKind.Utc);
+            }
+            catch (ArgumentOutOfRangeException)
+            {
+                return DateTime.MinValue;
+            }
+            catch (ArgumentException)
+            {
+                return DateTime.MinValue;
+            }
+        }
+
         internal static string GetName(string Path)
         {
             int Pos = Path.LastIndexOf('/');

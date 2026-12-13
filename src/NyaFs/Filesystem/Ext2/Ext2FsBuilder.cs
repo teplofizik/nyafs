@@ -8,7 +8,7 @@ using System.IO;
 
 namespace NyaFs.Filesystem.Ext2
 {
-    public class Ext2FsBuilder : Ext2FsBase, IFilesystemBuilder, IFilesystemStreamBuilder, IXattrBuilder
+    public class Ext2FsBuilder : Ext2FsBase, IFilesystemBuilder, IFilesystemStreamBuilder, IXattrBuilder, IFilesystemTimeBuilder
     {
         uint DiskBlockSize;
         internal uint INodeIndex = 2;
@@ -18,6 +18,7 @@ namespace NyaFs.Filesystem.Ext2
         private List<BuilderDirectory> Dirs = new List<BuilderDirectory>();
         private readonly Dictionary<string, Types.ExtINode> NodeByPath = new Dictionary<string, Types.ExtINode>(StringComparer.Ordinal);
         private readonly Dictionary<string, Dictionary<string, byte[]>> Xattrs = new Dictionary<string, Dictionary<string, byte[]>>(StringComparer.Ordinal);
+        private readonly Dictionary<string, (DateTime Created, DateTime Modified)> Times = new Dictionary<string, (DateTime, DateTime)>(StringComparer.Ordinal);
 
         private uint[] BlockMap;
 
@@ -205,6 +206,8 @@ namespace NyaFs.Filesystem.Ext2
 
         public void WriteFilesystemImage(Stream Output)
         {
+            ApplyTimes();
+
             foreach (var D in Dirs)
             {
                 SetNodeBlockContent(D.Node, D.Content);
@@ -642,6 +645,48 @@ namespace NyaFs.Filesystem.Ext2
                 Xattrs[P] = D;
             }
             D[Name] = Value ?? Array.Empty<byte>();
+        }
+
+        public void SetItemTimes(string Path, DateTime Created, DateTime Modified)
+        {
+            Times[NormPath(Path)] = (Created, Modified);
+        }
+
+        /// <summary>
+        /// Apply the timestamps collected through <see cref="SetItemTimes"/> to the inodes.
+        /// ext has no birth time, so Created is mapped onto i_ctime (change time).
+        /// </summary>
+        private void ApplyTimes()
+        {
+            if (Times.Count == 0)
+                return;
+
+            foreach (var KV in Times)
+            {
+                if (!NodeByPath.TryGetValue(KV.Key, out var Node))
+                    continue;
+
+                var Created = KV.Value.Created;
+                var Modified = KV.Value.Modified;
+
+                if (!Universal.Helper.FsHelper.HasTimestamp(Modified))
+                    continue;
+
+                var M = Universal.Helper.FsHelper.ToUnixSeconds(Modified);
+                var C = Universal.Helper.FsHelper.HasTimestamp(Created) ? Universal.Helper.FsHelper.ToUnixSeconds(Created) : M;
+
+                Node.MTime = Convert.ToUInt32(M);
+                Node.ATime = Convert.ToUInt32(M);
+                Node.CTime = Convert.ToUInt32(C);
+
+                if (INodeSize >= 0x94)
+                {
+                    var ExtraIsize = Node.GetUInt16(0x80);
+                    var Crtime = Node.GetUInt32(0x90);
+                    if ((ExtraIsize >= 0x14) && (Crtime == 0))
+                        Node.WriteUInt32(0x90, Convert.ToUInt32(C));
+                }
+            }
         }
 
         private void WriteXattrs()

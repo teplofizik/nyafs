@@ -133,10 +133,10 @@ namespace NyaFs.Filesystem.Ntfs
             var Parent = Normalize(Path);
             foreach (var Child in Node.Children)
             {
+                var Record = ReadRecord(Child.Info.Index);
                 var Size = 0UL;
                 if (Child.Type != FilesystemItemType.Directory)
                 {
-                    var Record = ReadRecord(Child.Info.Index);
                     var Attr = FindAttribute(Record, AttrData, true);
                     if (Attr != null)
                         Size = Attr.NonResident ? Attr.RealSize : (ulong)(Attr.Value?.Length ?? 0);
@@ -149,6 +149,16 @@ namespace NyaFs.Filesystem.Ntfs
                     0,
                     (Child.Type == FilesystemItemType.Directory) ? 0x1EDu : 0x1A4u,
                     (uint)Math.Min(Size, UInt32.MaxValue));
+
+                var Si = FindAttribute(Record, AttrStandardInfo, true);
+                if ((Si?.Value != null) && (Si.Value.Length >= 0x18))
+                {
+                    long Created = (long)ReadLe64(Si.Value, 0x00);
+                    long Modified = (long)ReadLe64(Si.Value, 0x08);
+                    Entry.Modified = FromFileTime(Modified);
+                    Entry.Created = FromFileTime(Created);
+                }
+
                 Result.Add(Entry);
             }
             return Result.ToArray();
@@ -585,5 +595,21 @@ namespace NyaFs.Filesystem.Ntfs
 
         private static string Combine(string Parent, string Name) =>
             String.IsNullOrEmpty(Parent) ? Name : Parent + "/" + Name;
+
+        /// <summary>Filetime to UTC, or <see cref="DateTime.MinValue"/> for an invalid value.</summary>
+        private static DateTime FromFileTime(long Value)
+        {
+            if (Value <= 0)
+                return DateTime.MinValue;
+
+            try
+            {
+                return DateTime.FromFileTimeUtc(Value);
+            }
+            catch (ArgumentOutOfRangeException)
+            {
+                return DateTime.MinValue;
+            }
+        }
     }
 }

@@ -735,7 +735,15 @@ namespace NyaFs.Filesystem.Gfs2
                 uint Size = (uint)Math.Min(Math.Max(Inode.Size, 0), (long)uint.MaxValue);
 
                 Res.Add(new FilesystemEntry(Type, ChildPath, Inode.Uid, Inode.Gid,
-                    Inode.Mode & 0xFFF, Size));
+                    Inode.Mode & 0xFFF, Size)
+                {
+                    Modified = (Inode.Mtime != 0)
+                        ? Universal.Helper.FsHelper.UnixSecondsToTime(Inode.Mtime)
+                        : DateTime.MinValue,
+                    Created = (Inode.Ctime != 0)
+                        ? Universal.Helper.FsHelper.UnixSecondsToTime(Inode.Ctime)
+                        : DateTime.MinValue
+                });
             }
 
             return Res.ToArray();

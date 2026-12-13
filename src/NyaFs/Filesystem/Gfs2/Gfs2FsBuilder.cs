@@ -23,7 +23,7 @@ namespace NyaFs.Filesystem.Gfs2
     /// Not supported: extended attributes, hardlink identity, journal replay,
     /// sparse files, quota enforcement.
     /// </summary>
-    public sealed class Gfs2FsBuilder : IFilesystemBuilder
+    public sealed class Gfs2FsBuilder : IFilesystemBuilder, IFilesystemTimeBuilder
     {
         public const int BlockSize = 4096;
 
@@ -123,6 +123,8 @@ namespace NyaFs.Filesystem.Gfs2
             public int TableBlocks;                // exhash hash-table data blocks (height 1)
             public byte[] HashTable;               // exhash hash table bytes
             public ulong[] HashPointers;           // one entry per hash bucket
+            public DateTime Created;
+            public DateTime Modified;
         }
 
         private sealed class Rgrp
@@ -218,9 +220,27 @@ namespace NyaFs.Filesystem.Gfs2
             return Path.Substring(0, Pos);
         }
 
-        private Node EnsureRoot()
+        public void SetItemTimes(string Path, DateTime Created, DateTime Modified)
         {
-            if (Root == null)
+            string Normalized = (string.IsNullOrEmpty(Path) || (Path == "/"))
+                ? "/"
+                : Path.Replace('\\', '/').TrimEnd('/');
+
+            if (!NodeByPath.TryGetValue(Normalized, out Node N))
+            {
+                if ((Normalized.Length > 1) && (Normalized[0] != '/'))
+                    NodeByPath.TryGetValue("/" + Normalized, out N);
+            }
+
+            if (N != null)
+            {
+                N.Created = Created;
+                N.Modified = Modified;
+            }
+        }
+
+        private Node EnsureRoot()
+        {            if (Root == null)
             {
                 Root = new Node
                 {
@@ -1379,6 +1399,13 @@ namespace NyaFs.Filesystem.Gfs2
             int Off = (int)N.Addr * BlockSize;
             var Buf = new byte[BlockSize];
 
+            long Modified = NyaFs.Filesystem.Universal.Helper.FsHelper.HasTimestamp(N.Modified)
+                ? NyaFs.Filesystem.Universal.Helper.FsHelper.ToUnixSeconds(N.Modified)
+                : TimeSeconds;
+            long Created = NyaFs.Filesystem.Universal.Helper.FsHelper.HasTimestamp(N.Created)
+                ? NyaFs.Filesystem.Universal.Helper.FsHelper.ToUnixSeconds(N.Created)
+                : Modified;
+
             WriteMetaHeader(Buf, 0, Gfs2Constants.MetaTypeDi, Gfs2Constants.FormatDi);
             Gfs2Util.WriteU64(Buf, 24, N.FormalIno);
             Gfs2Util.WriteU64(Buf, 32, N.Addr);
@@ -1388,9 +1415,9 @@ namespace NyaFs.Filesystem.Gfs2
             Gfs2Util.WriteU32(Buf, 52, (N.Links == 0) ? 1u : N.Links);
             Gfs2Util.WriteU64(Buf, 56, (ulong)Math.Max(N.Size, 0));
             Gfs2Util.WriteU64(Buf, 64, N.Blocks);
-            Gfs2Util.WriteU64(Buf, 72, (ulong)TimeSeconds);
-            Gfs2Util.WriteU64(Buf, 80, (ulong)TimeSeconds);
-            Gfs2Util.WriteU64(Buf, 88, (ulong)TimeSeconds);
+            Gfs2Util.WriteU64(Buf, 72, (ulong)Modified);
+            Gfs2Util.WriteU64(Buf, 80, (ulong)Modified);
+            Gfs2Util.WriteU64(Buf, 88, (ulong)Created);
             Gfs2Util.WriteU32(Buf, 96, N.Major);
             Gfs2Util.WriteU32(Buf, 100, N.Minor);
             Gfs2Util.WriteU64(Buf, 104, N.Addr);       // di_goal_meta

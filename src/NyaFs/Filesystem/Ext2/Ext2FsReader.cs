@@ -113,6 +113,16 @@ namespace NyaFs.Filesystem.Ext2
                     var N = GetINode(E.INode);
 
                     var Entry = new Universal.FilesystemEntry(N.FsNodeType, Universal.Helper.FsHelper.CombinePath(Path, E.Name), N.UID, N.GID, N.Mode, GetNodeSize(N));
+                    Entry.Modified = Universal.Helper.FsHelper.ConvertFromUnixTimestamp(N.MTime);
+                    // ext4 stores the creation time in the inode extra area (i_crtime, 0x90);
+                    // ext2/ext3 have no birth time.
+                    if (INodeSize >= 0x94)
+                    {
+                        var ExtraIsize = N.GetUInt16(0x80);
+                        var Crtime = N.GetUInt32(0x90);
+                        if ((ExtraIsize >= 0x14) && (Crtime != 0))
+                            Entry.Created = Universal.Helper.FsHelper.ConvertFromUnixTimestamp(Crtime);
+                    }
                     var X = ParseXattrs(N);
                     if (X != null)
                         Entry.Xattrs = X;

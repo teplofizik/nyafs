@@ -163,13 +163,14 @@ namespace NyaFs.Filesystem.ExFat
 
         public static uint DosDateTime(DateTime Time)
         {
-            var Local = Time.ToLocalTime();
-            uint Year = (uint)Math.Max(0, Math.Min(127, Local.Year - 1980));
-            uint Month = (uint)Local.Month;
-            uint Day = (uint)Local.Day;
-            uint Hour = (uint)Local.Hour;
-            uint Minute = (uint)Local.Minute;
-            uint Second = (uint)(Local.Second / 2);
+            // exFAT stores local wall-clock fields; the universal model keeps them as-is
+            // (no time zone conversion) so a load/store round-trip is stable.
+            uint Year = (uint)Math.Max(0, Math.Min(127, Time.Year - 1980));
+            uint Month = (uint)Time.Month;
+            uint Day = (uint)Time.Day;
+            uint Hour = (uint)Time.Hour;
+            uint Minute = (uint)Time.Minute;
+            uint Second = (uint)(Time.Second / 2);
             return (Year << 25) | (Month << 21) | (Day << 16) | (Hour << 11) | (Minute << 5) | Second;
         }
 

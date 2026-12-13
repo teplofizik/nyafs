@@ -88,6 +88,8 @@ namespace NyaFs.Filesystem.Ntfs
             public uint SiAttributes;
             public uint FnAttributes;
             public bool HasFileName = true;
+            public DateTime Created;
+            public DateTime Modified;
 
             public bool DataResident;
             public bool HasDataAttribute = true;
@@ -221,7 +223,9 @@ namespace NyaFs.Filesystem.Ntfs
                 Sequence = RootRecord,
                 SiAttributes = FileAttributeHidden | FileAttributeSystem | FileAttributeArchive,
                 FnAttributes = FileAttributeDirectory | FileAttributeHidden |
-                    FileAttributeSystem | FileAttributeArchive
+                    FileAttributeSystem | FileAttributeArchive,
+                Created = Fs.Fs.Root.Created,
+                Modified = Fs.Fs.Root.Modified
             };
             UserRoot = Root;
             UserNodes.Clear();
@@ -257,7 +261,9 @@ namespace NyaFs.Filesystem.Ntfs
                     Name = Name,
                     Parent = Parent,
                     SiAttributes = FileAttributeArchive,
-                    FnAttributes = FileAttributeArchive
+                    FnAttributes = FileAttributeArchive,
+                    Created = Item.Created,
+                    Modified = Item.Modified
                 };
 
                 switch (Item.ItemType)
@@ -467,7 +473,8 @@ namespace NyaFs.Filesystem.Ntfs
                 {
                     Name = ".",
                     Ref = Dir.Ref,
-                    Key = BuildFileName(Dir.Ref, ".", 0, 0, Dir.FnAttributes)
+                    Key = BuildFileName(Dir.Ref, ".", 0, 0, Dir.FnAttributes,
+                        NodeFileTime(Dir, true), NodeFileTime(Dir, false))
                 });
             }
             foreach (var Child in Dir.Children)
@@ -603,7 +610,8 @@ namespace NyaFs.Filesystem.Ntfs
                 Ref = Child.Ref,
                 Key = BuildFileName(Dir.Ref, Child.Name,
                     NoUnnamedData ? 0 : Child.AllocatedSize,
-                    (Child.IsDir || NoUnnamedData) ? 0 : Child.DataSize, Child.FnAttributes)
+                    (Child.IsDir || NoUnnamedData) ? 0 : Child.DataSize, Child.FnAttributes,
+                    NodeFileTime(Child, true), NodeFileTime(Child, false))
             };
         }
 
@@ -743,15 +751,16 @@ namespace NyaFs.Filesystem.Ntfs
         }
 
         private byte[] BuildFileName(ulong ParentRef, string Name, ulong Alloc, ulong Real,
-            uint Attributes)
+            uint Attributes, long Created = -1, long Modified = -1)
         {
+            if (Created < 0) Created = DateTime.UtcNow.ToFileTimeUtc();
+            if (Modified < 0) Modified = Created;
             var Result = new byte[0x42 + Name.Length * 2];
             WriteU64(Result, 0x00, ParentRef);
-            long Now = DateTime.UtcNow.ToFileTimeUtc();
-            WriteU64(Result, 0x08, (ulong)Now);
-            WriteU64(Result, 0x10, (ulong)Now);
-            WriteU64(Result, 0x18, (ulong)Now);
-            WriteU64(Result, 0x20, (ulong)Now);
+            WriteU64(Result, 0x08, (ulong)Created);
+            WriteU64(Result, 0x10, (ulong)Modified);
+            WriteU64(Result, 0x18, (ulong)Modified);
+            WriteU64(Result, 0x20, (ulong)Modified);
             WriteU64(Result, 0x28, Alloc);
             WriteU64(Result, 0x30, Real);
             WriteU32(Result, 0x38, Attributes);
@@ -876,8 +885,10 @@ namespace NyaFs.Filesystem.Ntfs
         {
             var Attributes = new List<byte[]>();
             long Now = DateTime.UtcNow.ToFileTimeUtc();
+            long Created = HasTime(Node.Created) ? ToFileTime(Node.Created) : Now;
+            long Modified = HasTime(Node.Modified) ? ToFileTime(Node.Modified) : Now;
             Attributes.Add(Resident(AttrStandardInformation, null,
-                StandardInformationValue(Now, Node.SiAttributes)));
+                StandardInformationValue(Created, Modified, Node.SiAttributes)));
             if (Node.HasFileName)
             {
                 string FnName = Node.Record == RootRecord ? "." : Node.Name;
@@ -886,7 +897,7 @@ namespace NyaFs.Filesystem.Ntfs
                 Attributes.Add(Resident(AttrFileName, null,
                     BuildFileName(ParentRef, FnName,
                         Node.AllocatedSize, Node.IsDir ? 0 : Node.DataSize,
-                        Node.FnAttributes)));
+                        Node.FnAttributes, Created, Modified)));
             }
 
             if (Node.Placeholder)
@@ -988,16 +999,33 @@ namespace NyaFs.Filesystem.Ntfs
             return Assemble(Node, Attributes, Flags);
         }
 
-        private static byte[] StandardInformationValue(long Now, uint Attributes)
+        private static byte[] StandardInformationValue(long Created, long Modified, uint Attributes)
         {
             var Value = new byte[72];
-            WriteU64(Value, 0x00, (ulong)Now);
-            WriteU64(Value, 0x08, (ulong)Now);
-            WriteU64(Value, 0x10, (ulong)Now);
-            WriteU64(Value, 0x18, (ulong)Now);
+            WriteU64(Value, 0x00, (ulong)Created);
+            WriteU64(Value, 0x08, (ulong)Modified);
+            WriteU64(Value, 0x10, (ulong)Modified);
+            WriteU64(Value, 0x18, (ulong)Modified);
             WriteU32(Value, 0x20, Attributes);
             WriteU32(Value, 0x34, SecurityId);
             return Value;
+        }
+
+        private static bool HasTime(DateTime Value) =>
+            NyaFs.Filesystem.Universal.Helper.FsHelper.HasTimestamp(Value);
+
+        private static long NodeFileTime(Node N, bool Created)
+        {
+            var Value = Created ? N.Created : N.Modified;
+            return HasTime(Value) ? ToFileTime(Value) : DateTime.UtcNow.ToFileTimeUtc();
+        }
+
+        private static long ToFileTime(DateTime Value)
+        {
+            var Utc = (Value.Kind == DateTimeKind.Unspecified)
+                ? DateTime.SpecifyKind(Value, DateTimeKind.Utc)
+                : Value.ToUniversalTime();
+            return Utc.ToFileTimeUtc();
         }
 
         private byte[] Resident(uint Type, string Name, byte[] Value)

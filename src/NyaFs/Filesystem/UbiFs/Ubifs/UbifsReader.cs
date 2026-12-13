@@ -688,6 +688,7 @@ namespace NyaFs.Filesystem.UbiFs.Ubifs
         private static uint InoUid(UbifsNode N) => BitConverter.ToUInt32(N.Data, N.Off + 0x60);
         private static uint InoGid(UbifsNode N) => BitConverter.ToUInt32(N.Data, N.Off + 0x64);
         private static uint InoDataLen(UbifsNode N) => BitConverter.ToUInt32(N.Data, N.Off + 0x70);
+        private static long InoMTime(UbifsNode N) => BitConverter.ToInt64(N.Data, N.Off + 0x48);
         private static byte[] InoInlineData(UbifsNode N) => N.Data.ReadArray(N.Off + 0xA0, InoDataLen(N));
 
         private static ulong DentInum(UbifsNode N) => BitConverter.ToUInt64(N.Data, N.Off + 0x28);
@@ -813,6 +814,10 @@ namespace NyaFs.Filesystem.UbiFs.Ubifs
                     uint Mode = InoMode(Child);
                     var Entry = new FilesystemEntry(ModeToType(Mode), Universal.Helper.FsHelper.CombinePath(Path, DentName(D)),
                         InoUid(Child), InoGid(Child), Mode & 0xFFF, Convert.ToUInt32(InoSize(Child)));
+
+                    long MTime = InoMTime(Child);
+                    if (MTime > 0)
+                        Entry.Modified = Universal.Helper.FsHelper.UnixSecondsToTime(MTime);
 
                     var Xattrs = GetXAttrs((uint)DentInum(D));
                     if (Xattrs != null)

@@ -1684,6 +1684,8 @@ namespace NyaFs.Filesystem.Xfs
             PutBe32(Data, 0x20, Seconds);                // atime
             PutBe32(Data, 0x28, Seconds);                // mtime
             PutBe32(Data, 0x30, Seconds);                // ctime
+            if (Universal.Helper.FsHelper.HasTimestamp(Node.Created))
+                PutBe32(Data, 0x90, ToUnixSeconds(Node.Created)); // crtime
 
             PutBe64(Data, 0x38, (ulong)Node.DiSize);
             PutBe64(Data, 0x40, (ulong)Node.DiNblocks);
@@ -2087,7 +2089,7 @@ namespace NyaFs.Filesystem.Xfs
 
         private static uint ToUnixSeconds(DateTime Value)
         {
-            long Seconds = (long)((DateTimeOffset)Value).ToUnixTimeSeconds();
+            long Seconds = Universal.Helper.FsHelper.ToUnixSeconds(Value);
             if (Seconds <= 0)
                 return 0;
             if (Seconds > 0x7FFFFFFF)

@@ -25,7 +25,7 @@ namespace NyaFs.Filesystem.Ufs
     /// Not supported: soft updates/journal, extended attributes, ACLs and hard link
     /// identity (a hard link is stored as a separate file).
     /// </summary>
-    public sealed class UfsFsBuilder : IFilesystemBuilder
+    public sealed class UfsFsBuilder : IFilesystemBuilder, IFilesystemTimeBuilder
     {
         public const int BlockSize = UfsFsConstants.BlockSize;
         public const int FragmentSize = UfsFsConstants.FragmentSize;
@@ -97,6 +97,8 @@ namespace NyaFs.Filesystem.Ufs
             public readonly List<PointerBlock> Pointers = new List<PointerBlock>();
             public long BlocksSectors;
             public ushort Nlink = 1;
+            public DateTime Created;
+            public DateTime Modified;
         }
 
         private sealed class CgState
@@ -204,6 +206,32 @@ namespace NyaFs.Filesystem.Ufs
             if (Pos <= 0)
                 return "/";
             return Path.Substring(0, Pos);
+        }
+
+        private Node FindTimeNode(string Path)
+        {
+            string Normalized = (string.IsNullOrEmpty(Path) || (Path == "/"))
+                ? "/"
+                : Path.Replace('\\', '/').TrimEnd('/');
+
+            if (NodeByPath.TryGetValue(Normalized, out Node Res))
+                return Res;
+
+            if ((Normalized.Length > 1) && (Normalized[0] != '/') &&
+                NodeByPath.TryGetValue("/" + Normalized, out Node SlashRes))
+                return SlashRes;
+
+            return null;
+        }
+
+        public void SetItemTimes(string Path, DateTime Created, DateTime Modified)
+        {
+            var N = FindTimeNode(Path);
+            if (N != null)
+            {
+                N.Created = Created;
+                N.Modified = Modified;
+            }
         }
 
         private Node EnsureRoot()
@@ -1212,6 +1240,26 @@ namespace NyaFs.Filesystem.Ufs
             }
         }
 
+        /// <summary>
+        /// Per-inode timestamp: the value supplied through <see cref="SetItemTimes"/> when present,
+        /// otherwise the volume build time (the historical behaviour).
+        /// </summary>
+        private long NodeTime(Node N, bool Created)
+        {
+            if (Created)
+            {
+                if (NyaFs.Filesystem.Universal.Helper.FsHelper.HasTimestamp(N.Created))
+                    return NyaFs.Filesystem.Universal.Helper.FsHelper.ToUnixSeconds(N.Created);
+                if (NyaFs.Filesystem.Universal.Helper.FsHelper.HasTimestamp(N.Modified))
+                    return NyaFs.Filesystem.Universal.Helper.FsHelper.ToUnixSeconds(N.Modified);
+                return TimeSeconds;
+            }
+
+            return NyaFs.Filesystem.Universal.Helper.FsHelper.HasTimestamp(N.Modified)
+                ? NyaFs.Filesystem.Universal.Helper.FsHelper.ToUnixSeconds(N.Modified)
+                : TimeSeconds;
+        }
+
         private void WriteInodes()
         {
             foreach (var N in Nodes)
@@ -1228,15 +1276,14 @@ namespace NyaFs.Filesystem.Ufs
         }
 
         private void WriteInodeUfs1(Node N, long Off)
-        {
-            WriteU16(Image, Off + UfsDinode.Mode, (ushort)(TypeBits(N.Kind) | (N.Perm & 0xFFF)));
+        {            WriteU16(Image, Off + UfsDinode.Mode, (ushort)(TypeBits(N.Kind) | (N.Perm & 0xFFF)));
             WriteU16(Image, Off + UfsDinode.Nlink, N.Nlink);
             WriteU32(Image, Off + UfsDinode.OldId, N.Uid);
             WriteU64(Image, Off + UfsDinode.SizeField, (ulong)N.Size);
 
-            WriteU32(Image, Off + UfsDinode.Atime, (uint)TimeSeconds);
-            WriteU32(Image, Off + UfsDinode.Mtime, (uint)TimeSeconds);
-            WriteU32(Image, Off + UfsDinode.Ctime, (uint)TimeSeconds);
+            WriteU32(Image, Off + UfsDinode.Atime, (uint)NodeTime(N, false));
+            WriteU32(Image, Off + UfsDinode.Mtime, (uint)NodeTime(N, false));
+            WriteU32(Image, Off + UfsDinode.Ctime, (uint)NodeTime(N, true));
 
             if (N.FastSymlink)
             {
@@ -1272,10 +1319,10 @@ namespace NyaFs.Filesystem.Ufs
             WriteU64(Image, Off + Ufs2Dinode.SizeField, (ulong)N.Size);
             WriteU64(Image, Off + Ufs2Dinode.Blocks, (ulong)N.BlocksSectors);
 
-            WriteU64(Image, Off + Ufs2Dinode.Atime, (ulong)TimeSeconds);
-            WriteU64(Image, Off + Ufs2Dinode.Mtime, (ulong)TimeSeconds);
-            WriteU64(Image, Off + Ufs2Dinode.Ctime, (ulong)TimeSeconds);
-            WriteU64(Image, Off + Ufs2Dinode.Birthtime, (ulong)TimeSeconds);
+            WriteU64(Image, Off + Ufs2Dinode.Atime, (ulong)NodeTime(N, false));
+            WriteU64(Image, Off + Ufs2Dinode.Mtime, (ulong)NodeTime(N, false));
+            WriteU64(Image, Off + Ufs2Dinode.Ctime, (ulong)NodeTime(N, true));
+            WriteU64(Image, Off + Ufs2Dinode.Birthtime, (ulong)NodeTime(N, true));
 
             if (N.FastSymlink)
             {

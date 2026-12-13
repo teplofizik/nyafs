@@ -67,6 +67,8 @@ namespace NyaFs.Filesystem.Hfs
             public Fork Data;
             public readonly List<Node> Children = new List<Node>();
             public Dictionary<string, byte[]> Xattrs;
+            public DateTime Created;
+            public DateTime Modified;
         }
 
         private sealed class ExtentRecord
@@ -169,7 +171,9 @@ namespace NyaFs.Filesystem.Hfs
                     GetMode(Child),
                     GetSize(Child))
                 {
-                    Xattrs = Child.Xattrs
+                    Xattrs = Child.Xattrs,
+                    Created = Child.Created,
+                    Modified = Child.Modified
                 });
             }
             return Result.ToArray();
@@ -309,6 +313,10 @@ namespace NyaFs.Filesystem.Hfs
             uint Mode = ReadBe16(Catalog, DataOffset + 42);
             uint Special = ReadBe32(Catalog, DataOffset + 44);
 
+            // HFS+ timestamps are seconds since 1904-01-01 UTC.
+            uint CrDate = ReadBe32(Catalog, DataOffset + 12);
+            uint MdDate = ReadBe32(Catalog, DataOffset + 16);
+
             var Node = new Node
             {
                 Name = Name,
@@ -318,7 +326,9 @@ namespace NyaFs.Filesystem.Hfs
                 User = Owner,
                 Group = Group,
                 Mode = Mode,
-                Special = Special
+                Special = Special,
+                Created = (CrDate != 0) ? FromHfsTime(CrDate) : DateTime.MinValue,
+                Modified = (MdDate != 0) ? FromHfsTime(MdDate) : DateTime.MinValue
             };
 
             if (IsFolder)
@@ -637,6 +647,10 @@ namespace NyaFs.Filesystem.Hfs
 
         private static string Combine(string Parent, string Name) =>
             String.IsNullOrEmpty(Parent) ? Name : Parent + "/" + Name;
+
+        /// <summary>HFS timestamps count seconds from 1904-01-01 UTC.</summary>
+        private static DateTime FromHfsTime(uint Seconds) =>
+            new DateTime(1904, 1, 1, 0, 0, 0, DateTimeKind.Utc).AddSeconds(Seconds);
 
         private static ushort ReadBe16(byte[] Data, long Offset)
         {

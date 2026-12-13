@@ -235,6 +235,7 @@ namespace NyaFs.Filesystem.Ufs
         public int Atime;
         public int Mtime;
         public int Ctime;
+        public long Birthtime;
         public uint Flags;
         public long Blocks;
         public uint Gen;
@@ -517,6 +518,7 @@ namespace NyaFs.Filesystem.Ufs
             Res.Atime = (int)ReadU64(Raw, Ufs2Dinode.Atime);
             Res.Mtime = (int)ReadU64(Raw, Ufs2Dinode.Mtime);
             Res.Ctime = (int)ReadU64(Raw, Ufs2Dinode.Ctime);
+            Res.Birthtime = (long)ReadU64(Raw, Ufs2Dinode.Birthtime);
             Res.Gen = ReadU32(Raw, Ufs2Dinode.Gen);
             Res.Flags = ReadU32(Raw, Ufs2Dinode.Flags);
 
@@ -811,7 +813,15 @@ namespace NyaFs.Filesystem.Ufs
                 uint Size = (uint)Math.Min(Math.Max(Inode.Size, 0), (long)uint.MaxValue);
 
                 Res.Add(new FilesystemEntry(Type, ChildPath, Inode.Uid, Inode.Gid,
-                    Inode.Mode & 0xFFFu, Size));
+                    Inode.Mode & 0xFFFu, Size)
+                {
+                    Modified = (Inode.Mtime != 0)
+                        ? Universal.Helper.FsHelper.UnixSecondsToTime(Inode.Mtime)
+                        : DateTime.MinValue,
+                    Created = (Inode.Birthtime != 0)
+                        ? Universal.Helper.FsHelper.UnixSecondsToTime(Inode.Birthtime)
+                        : DateTime.MinValue
+                });
             }
 
             return Res.ToArray();

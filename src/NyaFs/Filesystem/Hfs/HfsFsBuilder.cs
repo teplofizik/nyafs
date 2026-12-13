@@ -15,7 +15,7 @@ namespace NyaFs.Filesystem.Hfs
     /// every data fork fits in a single extent and no extents overflow records
     /// are needed.
     /// </summary>
-    public sealed class HfsFsBuilder : IFilesystemBuilder, IFilesystemStreamBuilder
+    public sealed class HfsFsBuilder : IFilesystemBuilder, IFilesystemStreamBuilder, IFilesystemTimeBuilder
     {
         private const int SectorSize = 512;
         private const int MdbOffset = 1024;
@@ -45,6 +45,8 @@ namespace NyaFs.Filesystem.Hfs
             public uint Cnid;
             public long StartBlock;
             public int BlockCount;
+            public DateTime Created;
+            public DateTime Modified;
         }
 
         private readonly long VolumeBytes;
@@ -289,6 +291,29 @@ namespace NyaFs.Filesystem.Hfs
             public int LastLeaf;
         }
 
+        public void SetItemTimes(string Path, DateTime Created, DateTime Modified)
+        {
+            if (ByPath.TryGetValue(Normalize(Path), out var Node))
+            {
+                Node.Created = Created;
+                Node.Modified = Modified;
+            }
+        }
+
+        /// <summary>Universal timestamp to the HFS 1904 epoch, or <paramref name="Default"/>.</summary>
+        private uint HfsTime(DateTime Value, uint Default)
+        {
+            if (!NyaFs.Filesystem.Universal.Helper.FsHelper.HasTimestamp(Value))
+                return Default;
+
+            long Seconds = NyaFs.Filesystem.Universal.Helper.FsHelper.ToUnixSeconds(Value) + HfsEpochDelta;
+            if (Seconds < 0)
+                return 0;
+            if (Seconds > uint.MaxValue)
+                return uint.MaxValue;
+            return (uint)Seconds;
+        }
+
         private List<Record> CatalogRecords(bool Actual)
         {
             var Result = new List<Record>();
@@ -296,7 +321,7 @@ namespace NyaFs.Filesystem.Hfs
             Result.Add(new Record
             {
                 Key = CatalogKey(1, VolumeName),
-                Data = DirectoryRecord(2, (uint)Root.Children.Count)
+                Data = DirectoryRecord(Root, 2, (uint)Root.Children.Count)
             });
             Result.Add(new Record
             {
@@ -314,7 +339,7 @@ namespace NyaFs.Filesystem.Hfs
                     Result.Add(new Record
                     {
                         Key = CatalogKey(Node.Parent.Cnid, Node.Name),
-                        Data = DirectoryRecord(Node.Cnid, (uint)Node.Children.Count)
+                        Data = DirectoryRecord(Node, Node.Cnid, (uint)Node.Children.Count)
                     });
                     Result.Add(new Record
                     {
@@ -393,14 +418,14 @@ namespace NyaFs.Filesystem.Hfs
             return Key;
         }
 
-        private byte[] DirectoryRecord(uint Cnid, uint Valence)
+        private byte[] DirectoryRecord(Node Node, uint Cnid, uint Valence)
         {
             var Record = new byte[DirectoryRecordSize];
             Record[0] = 1;
             PutBe16(Record, 4, (ushort)Valence);
             PutBe32(Record, 6, Cnid);
-            PutBe32(Record, 10, Now);
-            PutBe32(Record, 14, Now);
+            PutBe32(Record, 10, HfsTime(Node.Created, Now));
+            PutBe32(Record, 14, HfsTime(Node.Modified, Now));
             PutBe32(Record, 18, 0);
             return Record;
         }
@@ -417,8 +442,8 @@ namespace NyaFs.Filesystem.Hfs
             PutBe16(Record, 24, (ushort)((Blocks > 0) ? Start : 0));
             PutBe32(Record, 26, (uint)Node.Content.Length);
             PutBe32(Record, 30, (uint)Physical);
-            PutBe32(Record, 44, Now);
-            PutBe32(Record, 48, Now);
+            PutBe32(Record, 44, HfsTime(Node.Created, Now));
+            PutBe32(Record, 48, HfsTime(Node.Modified, Now));
             PutBe32(Record, 52, 0);
             if (Blocks > 0)
             {

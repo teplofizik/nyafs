@@ -17,7 +17,7 @@ namespace NyaFs.Filesystem.Hfs
     /// fragmentation so more than eight extents (and therefore extents overflow
     /// records) are produced.
     /// </summary>
-    public sealed class HfsPlusFsBuilder : IFilesystemBuilder, IFilesystemStreamBuilder, IXattrBuilder
+    public sealed class HfsPlusFsBuilder : IFilesystemBuilder, IFilesystemStreamBuilder, IXattrBuilder, IFilesystemTimeBuilder
     {
         private const int BlockSize = 4096;
         private const int NodeSize = 4096;
@@ -78,6 +78,8 @@ namespace NyaFs.Filesystem.Hfs
             public readonly List<Extent> Extents = new List<Extent>();
             public readonly Dictionary<string, byte[]> Xattrs =
                 new Dictionary<string, byte[]>(StringComparer.Ordinal);
+            public DateTime Created;
+            public DateTime Modified;
         }
 
         private sealed class TreeRecord
@@ -158,7 +160,6 @@ namespace NyaFs.Filesystem.Hfs
             string Normalized = Normalize(Path);
             if (!ByPath.TryGetValue(Normalized, out var Node))
                 throw new InvalidOperationException("HFS+: xattr for unknown path '" + Path + "'");
-
             if (String.IsNullOrEmpty(Name) || (Name.Length > HfsPlusUnicode.MaxAttrNameLength))
                 throw new InvalidOperationException(
                     $"HFS+: xattr name '{Name}' must be 1..{HfsPlusUnicode.MaxAttrNameLength} UTF-16 units");
@@ -172,6 +173,29 @@ namespace NyaFs.Filesystem.Hfs
                     $"{MaxInlineXattrSize} bytes");
 
             Node.Xattrs[Name] = Value ?? Array.Empty<byte>();
+        }
+
+        public void SetItemTimes(string Path, DateTime Created, DateTime Modified)
+        {
+            if (ByPath.TryGetValue(Normalize(Path), out var Node))
+            {
+                Node.Created = Created;
+                Node.Modified = Modified;
+            }
+        }
+
+        /// <summary>Universal timestamp to the HFS 1904 epoch, or <paramref name="Default"/>.</summary>
+        private uint HfsTime(DateTime Value, uint Default)
+        {
+            if (!NyaFs.Filesystem.Universal.Helper.FsHelper.HasTimestamp(Value))
+                return Default;
+
+            long Seconds = NyaFs.Filesystem.Universal.Helper.FsHelper.ToUnixSeconds(Value) + HfsEpochDelta;
+            if (Seconds < 0)
+                return 0;
+            if (Seconds > uint.MaxValue)
+                return uint.MaxValue;
+            return (uint)Seconds;
         }
 
         private void AddDevice(string Path, Kind Kind, uint Major, uint Minor,
@@ -557,10 +581,12 @@ namespace NyaFs.Filesystem.Hfs
             PutBe16(Record, 2, FolderFlags);
             PutBe32(Record, 4, (uint)Node.Children.Count);
             PutBe32(Record, 8, Node.Cnid);
-            PutBe32(Record, 12, Now);
-            PutBe32(Record, 16, Now);
-            PutBe32(Record, 20, Now);
-            PutBe32(Record, 24, Now);
+            uint FCreate = HfsTime(Node.Created, Now);
+            uint FModify = HfsTime(Node.Modified, Now);
+            PutBe32(Record, 12, FCreate);
+            PutBe32(Record, 16, FModify);
+            PutBe32(Record, 20, FModify);
+            PutBe32(Record, 24, FModify);
             PutBe32(Record, 28, 0);
             PutBe32(Record, 32, Node.User);
             PutBe32(Record, 36, Node.Group);
@@ -595,10 +621,12 @@ namespace NyaFs.Filesystem.Hfs
             PutBe16(Record, 0, 2);
             PutBe16(Record, 2, Flags);
             PutBe32(Record, 8, Node.Cnid);
-            PutBe32(Record, 12, Now);
-            PutBe32(Record, 16, Now);
-            PutBe32(Record, 20, Now);
-            PutBe32(Record, 24, Now);
+            uint FCreate = HfsTime(Node.Created, Now);
+            uint FModify = HfsTime(Node.Modified, Now);
+            PutBe32(Record, 12, FCreate);
+            PutBe32(Record, 16, FModify);
+            PutBe32(Record, 20, FModify);
+            PutBe32(Record, 24, FModify);
             PutBe32(Record, 28, 0);
             PutBe32(Record, 32, Node.User);
             PutBe32(Record, 36, Node.Group);

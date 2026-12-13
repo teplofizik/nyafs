@@ -20,7 +20,7 @@ namespace NyaFs.Filesystem.Ocfs2
     /// Not supported: extent trees (more than 243 extents per inode), indexed
     /// directories, inline data/xattrs, sparse files, hardlink identity.
     /// </summary>
-    public sealed class Ocfs2FsBuilder : IFilesystemBuilder
+    public sealed class Ocfs2FsBuilder : IFilesystemBuilder, IFilesystemTimeBuilder
     {
         public const int BlockSize = 4096;
         public const int ClusterSize = 4096;
@@ -126,6 +126,8 @@ namespace NyaFs.Filesystem.Ocfs2
             public readonly List<byte[]> DirBlocks = new List<byte[]>();
             public int DirUsed;
             public int DirLastEntry = -1;
+            public DateTime Created;
+            public DateTime Modified;
         }
 
         private readonly long RequestedBytes;
@@ -181,9 +183,27 @@ namespace NyaFs.Filesystem.Ocfs2
             return Path.Substring(0, Pos);
         }
 
-        private Node EnsureRoot()
+        public void SetItemTimes(string Path, DateTime Created, DateTime Modified)
         {
-            if (Root == null)
+            string Normalized = (string.IsNullOrEmpty(Path) || (Path == "/"))
+                ? "/"
+                : Path.Replace('\\', '/').TrimEnd('/');
+
+            if (!NodeByPath.TryGetValue(Normalized, out Node N))
+            {
+                if ((Normalized.Length > 1) && (Normalized[0] != '/'))
+                    NodeByPath.TryGetValue("/" + Normalized, out N);
+            }
+
+            if (N != null)
+            {
+                N.Created = Created;
+                N.Modified = Modified;
+            }
+        }
+
+        private Node EnsureRoot()
+        {            if (Root == null)
             {
                 Root = new Node
                 {
@@ -1250,9 +1270,15 @@ namespace NyaFs.Filesystem.Ocfs2
             WriteU16(Inode, 0x28, Mode);
             WriteU16(Inode, 0x2A, (N.Kind == NodeKind.Directory) ? N.Links : (ushort)1);
             WriteU32(Inode, 0x2C, Flags);
-            WriteU64(Inode, 0x30, (ulong)TimeSeconds);
-            WriteU64(Inode, 0x38, (ulong)TimeSeconds);
-            WriteU64(Inode, 0x40, (ulong)TimeSeconds);
+            long Modified = NyaFs.Filesystem.Universal.Helper.FsHelper.HasTimestamp(N.Modified)
+                ? NyaFs.Filesystem.Universal.Helper.FsHelper.ToUnixSeconds(N.Modified)
+                : TimeSeconds;
+            long Created = NyaFs.Filesystem.Universal.Helper.FsHelper.HasTimestamp(N.Created)
+                ? NyaFs.Filesystem.Universal.Helper.FsHelper.ToUnixSeconds(N.Created)
+                : Modified;
+            WriteU64(Inode, 0x30, (ulong)Modified);   // i_atime
+            WriteU64(Inode, 0x38, (ulong)Created);    // i_ctime
+            WriteU64(Inode, 0x40, (ulong)Modified);   // i_mtime
             WriteU64(Inode, 0x50, Blkno);
             WriteU32(Inode, 0x60, VolumeGeneration);
 

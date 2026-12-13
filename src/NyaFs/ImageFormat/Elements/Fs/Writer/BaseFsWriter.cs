@@ -76,15 +76,35 @@ namespace NyaFs.ImageFormat.Elements.Fs.Writer
 
         private static void ProcessDirectory(Filesystem.Universal.IFilesystemBuilder Builder, Filesystem.Universal.Items.Dir Dir)
         {
+            ProcessDirectory(Builder, Dir, new Dictionary<ulong, string>());
+        }
+
+        private static void ProcessDirectory(Filesystem.Universal.IFilesystemBuilder Builder, Filesystem.Universal.Items.Dir Dir, Dictionary<ulong, string> Hardlinks)
+        {
             Builder.Directory(Dir.Filename, Dir.User, Dir.Group, Dir.Mode);
             Attach(Builder, Dir);
             SetTimes(Builder, Dir);
             foreach (var I in Dir.Items)
             {
+                // Hard links: the first name of an inode is written normally, every later name only
+                // adds a directory entry. Builders without IFilesystemHardlinkBuilder keep writing a
+                // full duplicate, which is the historical behaviour.
+                if ((I.ItemType != Filesystem.Universal.Types.FilesystemItemType.Directory) &&
+                    I.HardlinkId.HasValue && (Builder is Filesystem.Universal.IFilesystemHardlinkBuilder Hlb))
+                {
+                    if (Hardlinks.TryGetValue(I.HardlinkId.Value, out string FirstPath))
+                    {
+                        Hlb.HardLink(I.Filename, FirstPath, I.User, I.Group, I.Mode);
+                        continue;
+                    }
+
+                    Hardlinks[I.HardlinkId.Value] = I.Filename;
+                }
+
                 switch (I.ItemType)
                 {
                     case Filesystem.Universal.Types.FilesystemItemType.Directory:
-                        ProcessDirectory(Builder, I as Filesystem.Universal.Items.Dir);
+                        ProcessDirectory(Builder, I as Filesystem.Universal.Items.Dir, Hardlinks);
                         break;
                     case Filesystem.Universal.Types.FilesystemItemType.File:
                         Builder.File(I.Filename, (I as Filesystem.Universal.Items.File).Content, I.User, I.Group, I.Mode);

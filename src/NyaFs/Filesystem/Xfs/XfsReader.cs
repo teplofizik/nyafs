@@ -282,6 +282,8 @@ namespace NyaFs.Filesystem.Xfs
                 if (Child.Inode != null)
                 {
                     Entry.Modified = Child.Inode.Mtime;
+                    Entry.InodeId = Child.Inode.Ino;
+                    Entry.LinkCount = (uint)Child.Inode.Nlink;
                     if (Child.Inode.Crtime != DateTime.MinValue)
                         Entry.Created = Child.Inode.Crtime;
 

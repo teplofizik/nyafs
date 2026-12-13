@@ -153,6 +153,16 @@ namespace NyaFs.ImageFormat.Elements.Fs.Reader
                     foreach (var X in E.Xattrs)
                         Created.Xattrs[X.Key] = X.Value;
                 }
+
+                // Two names that share an inode (nlink > 1) are hard links of one file. The writer
+                // re-creates the second name as a link instead of duplicating the content.
+                // Directories always have nlink >= 2 (own "." plus ".." in each child), so they are
+                // never grouped here.
+                if ((Created != null) && (E.InodeId.HasValue) &&
+                    (E.LinkCount > 1) && (E.NodeType != Filesystem.Universal.Types.FilesystemItemType.Directory))
+                {
+                    Created.HardlinkId = E.InodeId;
+                }
             }
         }
     }

@@ -8,7 +8,7 @@ using System.IO;
 
 namespace NyaFs.Filesystem.Ext2
 {
-    public class Ext2FsBuilder : Ext2FsBase, IFilesystemBuilder, IFilesystemStreamBuilder, IXattrBuilder, IFilesystemTimeBuilder
+    public class Ext2FsBuilder : Ext2FsBase, IFilesystemBuilder, IFilesystemStreamBuilder, IXattrBuilder, IFilesystemTimeBuilder, IFilesystemHardlinkBuilder
     {
         uint DiskBlockSize;
         internal uint INodeIndex = 2;
@@ -453,6 +453,51 @@ namespace NyaFs.Filesystem.Ext2
                 //Log.Write(0, $"INode {N.Index}: {N.FsNodeType} offset {N.getOffset():x08} {Path}");
                 return N;
             });
+        }
+
+
+        /// <summary>
+        /// Add another directory entry for an inode that was already written (hard link).
+        ///
+        /// No new inode, data blocks or extended attributes are created: the entry points at the
+        /// inode of <paramref name="TargetPath"/> and i_links_count is increased, so both names
+        /// share content, xattrs and timestamps. ext3/ext4 journals are untouched (the builder
+        /// writes a fresh volume anyway).
+        /// </summary>
+        public void HardLink(string Path, string TargetPath, uint User, uint Group, uint Mode)
+        {
+            var Target = NormPath(TargetPath);
+            if (!NodeByPath.TryGetValue(Target, out var Node) || (Node == null))
+                throw new ArgumentException($"EXT: hard link target '{TargetPath}' does not exist");
+
+            if (Node.NodeType == Types.ExtINodeType.DIR)
+                throw new ArgumentException($"EXT: directory '{TargetPath}' cannot be hard linked");
+
+            var NewPath = NormPath(Path);
+            if (NodeByPath.TryGetValue(NewPath, out var Existing))
+            {
+                // Re-running a write on the same builder instance must not add the entry twice.
+                if (ReferenceEquals(Existing, Node))
+                    return;
+
+                throw new ArgumentException($"EXT: hard link name '{Path}' already exists");
+            }
+
+            var Parent = GetParentDirectory(Path);
+            if (Parent == null)
+                throw new InvalidOperationException($"EXT: no parent directory for hard link '{Path}'");
+
+            var Name = Universal.Helper.FsHelper.GetName(NewPath);
+            if ((Name.Length == 0) || (Name == ".") || (Name == ".."))
+                throw new ArgumentException($"EXT: invalid hard link name '{Path}'");
+            if (Name.Length > 255)
+                throw new ArgumentException($"EXT: hard link name '{Name}' is longer than 255 bytes");
+            if (Parent.Entries.Exists(E => E.Name == Name))
+                throw new ArgumentException($"EXT: hard link name '{Path}' already exists");
+
+            Parent.Entries.Add(new Types.ExtDirectoryEntry(Convert.ToUInt32(Node.Index), Types.ExtINodeType.NONE, Name));
+            NodeByPath[NewPath] = Node;
+            Node.LinksCount = Node.LinksCount + 1;
         }
 
 

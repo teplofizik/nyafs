@@ -152,6 +152,11 @@ namespace NyaFs.Filesystem.Xfs
             public uint Ino;
             public int Nlink;
 
+            /// <summary>First directory entry of this inode; set on the hard links that follow it.</summary>
+            public Node LinkTo;
+            /// <summary>Number of hard link entries that point at this inode (1 for a single name).</summary>
+            public int LinkNames;
+
             // attributes
             public readonly List<AttrInfo> Attrs = new List<AttrInfo>();
             public int AttrServiceBytes;
@@ -414,6 +419,8 @@ namespace NyaFs.Filesystem.Xfs
 
         private void Collect(LinuxFilesystem Fs)
         {
+            var Hardlinks = new Dictionary<ulong, Node>();
+
             Root = new Node
             {
                 Name = "",
@@ -428,10 +435,13 @@ namespace NyaFs.Filesystem.Xfs
 
             CopyAttrs(Fs.Fs.Root, Root);
             Nodes.Add(Root);
-            CollectDir(Fs.Fs.Root, Root);
+            CollectDir(Fs.Fs.Root, Root, Hardlinks);
 
             foreach (var Node in Nodes)
             {
+                if (Node.LinkTo != null)
+                    Node.LinkTo.LinkNames++;
+
                 if (Node.Kind != NodeKind.Directory)
                     continue;
 
@@ -443,8 +453,10 @@ namespace NyaFs.Filesystem.Xfs
             }
 
             foreach (var Node in Nodes)
-                if (Node.Kind != NodeKind.Directory)
-                    Node.Nlink = 1;
+            {
+                if ((Node.Kind != NodeKind.Directory) && (Node.LinkTo == null))
+                    Node.Nlink = 1 + Node.LinkNames;
+            }
         }
 
         private static void CopyAttrs(FilesystemItem Item, Node Target)
@@ -459,7 +471,7 @@ namespace NyaFs.Filesystem.Xfs
                 Target.Attrs.Add(new AttrInfo { Name = Key, Value = Item.Xattrs[Key] ?? Array.Empty<byte>() });
         }
 
-        private void CollectDir(Dir Dir, Node Parent)
+        private void CollectDir(Dir Dir, Node Parent, Dictionary<ulong, Node> Hardlinks)
         {
             var Names = new HashSet<string>(StringComparer.Ordinal);
             foreach (var Item in Dir.Items)
@@ -474,6 +486,40 @@ namespace NyaFs.Filesystem.Xfs
                     throw new PlanException("XFS name is longer than 255 bytes: " + Name);
                 if (!Names.Add(Name))
                     throw new PlanException("XFS duplicate name: " + Name);
+
+                // Directories cannot be hard linked; refuse instead of silently duplicating it.
+                if ((Item.ItemType == FilesystemItemType.Directory) && Item.HardlinkId.HasValue)
+                    throw new PlanException("XFS hard links of directories are not supported: " + Name);
+
+                // A hard link is a second directory entry for an already written inode: it gets a
+                // node for the name only, no inode number, content or extents of its own.
+                ulong? LinkId = null;
+                if ((Item.ItemType != FilesystemItemType.Directory) && Item.HardlinkId.HasValue)
+                {
+                    if (Hardlinks.TryGetValue(Item.HardlinkId.Value, out Node First))
+                    {
+                        var Link = new Node
+                        {
+                            Name = Name,
+                            Path = String.IsNullOrEmpty(Parent.Path) ? Name : Parent.Path + "/" + Name,
+                            Parent = Parent,
+                            Kind = First.Kind,
+                            Mode = First.Mode,
+                            Uid = First.Uid,
+                            Gid = First.Gid,
+                            Created = Item.Created,
+                            Modified = Item.Modified,
+                            LinkTo = First
+                        };
+
+                        Parent.Children.Add(Link);
+                        Nodes.Add(Link);
+                        continue;
+                    }
+
+                    // First name of this inode: build it normally and remember it for the links.
+                    LinkId = Item.HardlinkId;
+                }
 
                 var Node = new Node
                 {
@@ -495,7 +541,7 @@ namespace NyaFs.Filesystem.Xfs
                         Node.Kind = NodeKind.Directory;
                         Parent.Children.Add(Node);
                         Nodes.Add(Node);
-                        CollectDir((Dir)Item, Node);
+                        CollectDir((Dir)Item, Node, Hardlinks);
                         break;
 
                     case FilesystemItemType.File:
@@ -547,6 +593,9 @@ namespace NyaFs.Filesystem.Xfs
                     default:
                         throw new PlanException($"XFS writer has no entry for {Item.ItemType} ({Name})");
                 }
+
+                if (LinkId.HasValue)
+                    Hardlinks[LinkId.Value] = Node;
             }
         }
 
@@ -653,6 +702,13 @@ namespace NyaFs.Filesystem.Xfs
                 if (Node == Root)
                     continue;
 
+                // A hard link shares the inode of its first name; no new inode number is used.
+                if (Node.LinkTo != null)
+                {
+                    Node.Ino = Node.LinkTo.Ino;
+                    continue;
+                }
+
                 if (Next >= Free.Count)
                     throw new PlanException("XFS image has no free inodes for the requested files");
 
@@ -671,6 +727,10 @@ namespace NyaFs.Filesystem.Xfs
         {
             foreach (var Node in Nodes)
             {
+                // The inode belongs to the first name of a hard link group.
+                if (Node.LinkTo != null)
+                    continue;
+
                 PrepareAttributes(Node);
 
                 switch (Node.Kind)
@@ -971,6 +1031,10 @@ namespace NyaFs.Filesystem.Xfs
         {
             foreach (var Node in Nodes)
             {
+                // Hard links own no data: content and extents stay in the first name's inode.
+                if (Node.LinkTo != null)
+                    continue;
+
                 switch (Node.Kind)
                 {
                     case NodeKind.Directory:
@@ -1242,6 +1306,10 @@ namespace NyaFs.Filesystem.Xfs
 
             foreach (var Node in Nodes)
             {
+                // Hard links never own an inode or data blocks.
+                if (Node.LinkTo != null)
+                    continue;
+
                 switch (Node.Kind)
                 {
                     case NodeKind.Directory:

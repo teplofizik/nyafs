@@ -31,6 +31,20 @@ namespace NyaFs.Filesystem.Universal
         /// </summary>
         public DateTime Modified = DateTime.MinValue;
 
+        /// <summary>
+        /// On-disk inode identity (inode/CNID number), or <c>null</c> when the format does not
+        /// report one. Two names that resolve to the same <see cref="InodeId"/> with a
+        /// <see cref="LinkCount"/> greater than one are hard links of a single file.
+        /// </summary>
+        public ulong? InodeId;
+
+        /// <summary>
+        /// On-disk link count of the inode. <c>1</c> (the default) means "a single name" and
+        /// <c>0</c> means "not reported" (treated like one); anything greater than one means the
+        /// inode is referenced by that many directory entries.
+        /// </summary>
+        public uint LinkCount = 1;
+
         public FilesystemEntry(Types.FilesystemItemType NodeType, string Path, uint User, uint Group, uint Mode, uint Size)
         {
             this.NodeType = NodeType;

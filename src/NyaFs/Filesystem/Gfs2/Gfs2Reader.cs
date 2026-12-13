@@ -120,9 +120,9 @@ namespace NyaFs.Filesystem.Gfs2
     ///
     /// Supports 4 KiB (and the other power-of-two 512..65536 byte) block sizes,
     /// stuffed and indirect dinodes, stuffed and exhash directories with leaf
-    /// chains, fast (stuffed) symlinks, device/fifo/socket inodes and multiple
-    /// resource groups.  Journal replay, hardlink identity and extended
-    /// attributes are not provided.
+    /// chains, fast (stuffed) symlinks, device/fifo/socket inodes, multiple
+    /// resource groups and hard link identity (dinode address plus
+    /// <c>di_nlink</c>). Journal replay and extended attributes are not provided.
     /// </summary>
     public class Gfs2Reader : IFilesystemReader, IRootFsInfo, IDirectoryIdentity, IReadCompleteness
     {
@@ -742,7 +742,9 @@ namespace NyaFs.Filesystem.Gfs2
                         : DateTime.MinValue,
                     Created = (Inode.Ctime != 0)
                         ? Universal.Helper.FsHelper.UnixSecondsToTime(Inode.Ctime)
-                        : DateTime.MinValue
+                        : DateTime.MinValue,
+                    InodeId = Rec.Inode,
+                    LinkCount = Inode.Nlink
                 });
             }
 

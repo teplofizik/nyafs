@@ -12,8 +12,11 @@ namespace NyaFs.Filesystem.Jfs
     /// aggregate inode map/table, block allocation map, inline journal, fileset
     /// inode map/table, legacy (non-indexed) dtree directories and xtree file
     /// data.  It does not require an external mkfs image.
+    ///
+    /// Hard links are supported: an extra dtree entry reuses the inode number of
+    /// the first name and only <c>di_nlink</c> of that inode is increased.
     /// </summary>
-    public class JfsFsBuilder : IFilesystemBuilder, IXattrBuilder, IFilesystemTimeBuilder
+    public class JfsFsBuilder : IFilesystemBuilder, IXattrBuilder, IFilesystemTimeBuilder, IFilesystemHardlinkBuilder
     {
         public const int BlockSize = 4096;
         private const int PageSize = 4096;
@@ -76,6 +79,10 @@ namespace NyaFs.Filesystem.Jfs
             public uint Rdev;
             public readonly List<Node> Children = new List<Node>();
             public readonly Dictionary<string, Node> ChildByName = new Dictionary<string, Node>(StringComparer.Ordinal);
+
+            /// <summary>Additional names (hard links) in this directory pointing at existing inodes.</summary>
+            public readonly List<ExtraDirEntry> ExtraEntries = new List<ExtraDirEntry>();
+            public int ExtraLinkCount;
             public readonly Dictionary<string, byte[]> Xattrs = new Dictionary<string, byte[]>();
             public DateTime Created;
             public DateTime Modified;
@@ -103,6 +110,13 @@ namespace NyaFs.Filesystem.Jfs
             public uint Inode;
             public DtPage Child;
             public int Slot;
+        }
+
+        /// <summary>An extra name in a directory that resolves to an already written inode.</summary>
+        private sealed class ExtraDirEntry
+        {
+            public string Name;
+            public Node Target;
         }
 
         private sealed class DtPage
@@ -172,6 +186,46 @@ namespace NyaFs.Filesystem.Jfs
             var N = ResolveNode(Path);
             if (N != null)
                 N.Xattrs[Name ?? ""] = Value ?? Array.Empty<byte>();
+        }
+
+        /// <summary>
+        /// Add another directory entry for an inode that was already written (hard link).
+        ///
+        /// JFS dtrees only carry (name, inode) pairs, so the entry reuses
+        /// <see cref="Node.Ino"/> and only <c>di_nlink</c> of the target changes: no inode,
+        /// data blocks or extended attributes are allocated.
+        /// </summary>
+        public void HardLink(string Path, string TargetPath, uint User, uint Group, uint Mode)
+        {
+            var Target = ResolveNode(TargetPath);
+            if (Target == null)
+                throw new ArgumentException($"JFS: hard link target '{TargetPath}' does not exist");
+
+            if (Target.IsDir)
+                throw new ArgumentException($"JFS: directory '{TargetPath}' cannot be hard linked");
+
+            var Parts = SplitPath(Path);
+            if (Parts.Length == 0)
+                throw new ArgumentException($"JFS: invalid hard link name '{Path}'");
+
+            var Parent = Root;
+            for (int I = 0; I < Parts.Length - 1; I++)
+            {
+                Parent = FindChild(Parent, Parts[I]);
+                if ((Parent == null) || !Parent.IsDir)
+                    throw new InvalidOperationException($"JFS: no parent directory for hard link '{Path}'");
+            }
+
+            string Name = Parts[Parts.Length - 1];
+            if ((Name == ".") || (Name == ".."))
+                throw new ArgumentException($"JFS: invalid hard link name '{Path}'");
+            if (Encoding.UTF8.GetByteCount(Name) > MaxNameLength)
+                throw new ArgumentException($"JFS: hard link name '{Name}' is longer than {MaxNameLength} bytes");
+            if ((FindChild(Parent, Name) != null) || Parent.ExtraEntries.Exists(E => E.Name == Name))
+                throw new ArgumentException($"JFS: hard link name '{Path}' already exists");
+
+            Parent.ExtraEntries.Add(new ExtraDirEntry { Name = Name, Target = Target });
+            Target.ExtraLinkCount++;
         }
 
         public void SetItemTimes(string Path, DateTime Created, DateTime Modified)
@@ -908,7 +962,7 @@ namespace NyaFs.Filesystem.Jfs
             uint Mode = N.Type | N.Mode;
             if (!CanInlineEa(N))
                 Mode |= InlineEaBit;
-            var B = NewInode(N.Ino, Mode, N.Uid, N.Gid, 0, N.EaBlocks, 1);
+            var B = NewInode(N.Ino, Mode, N.Uid, N.Gid, 0, N.EaBlocks, (uint)(1 + N.ExtraLinkCount));
             if (((N.Type & Ifmt) == Ifchr) || ((N.Type & Ifmt) == Ifblk))
                 PutU32(B, InlineDataOffset, N.Rdev);
             WriteEa(B, N);
@@ -925,7 +979,8 @@ namespace NyaFs.Filesystem.Jfs
                 uint Mode = Iflnk | N.Mode;
                 if ((Target.Length <= 128) && !InlineEa)
                     Mode |= InlineEaBit;
-                var B = NewInode(N.Ino, Mode, N.Uid, N.Gid, (ulong)Target.Length, N.EaBlocks, 1);
+                var B = NewInode(N.Ino, Mode, N.Uid, N.Gid, (ulong)Target.Length, N.EaBlocks,
+                    (uint)(1 + N.ExtraLinkCount));
                 Array.Copy(Target, 0, B, InlineDataOffset, Target.Length);
                 WriteEa(B, N);
                 ApplyTimes(B, N);
@@ -935,7 +990,8 @@ namespace NyaFs.Filesystem.Jfs
             uint XMode = Iflnk | N.Mode;
             if (!InlineEa)
                 XMode |= InlineEaBit;
-            var R = NewInode(N.Ino, XMode, N.Uid, N.Gid, (ulong)Target.Length, N.DataBlocks + N.EaBlocks, 1);
+            var R = NewInode(N.Ino, XMode, N.Uid, N.Gid, (ulong)Target.Length, N.DataBlocks + N.EaBlocks,
+                (uint)(1 + N.ExtraLinkCount));
             WriteXtroot(R, N.DataBlocks, N.DataStart);
             WriteEa(R, N);
             ApplyTimes(R, N);
@@ -952,7 +1008,7 @@ namespace NyaFs.Filesystem.Jfs
 
             int DataBlocks = DivUp(Length, BlockSize);
             var B = NewInode(N.Ino, Mode, N.Uid, N.Gid, (ulong)Length,
-                DataBlocks + N.EaBlocks, 1);
+                DataBlocks + N.EaBlocks, (uint)(1 + N.ExtraLinkCount));
             if (Length > 0)
                 WriteXtroot(B, DataBlocks, N.DataStart);
             WriteEa(B, N);
@@ -1192,6 +1248,8 @@ namespace NyaFs.Filesystem.Jfs
                 var Entries = new List<DtEntry>();
                 foreach (var C in N.Children)
                     Entries.Add(new DtEntry { Name = C.Name, Inode = C.Ino });
+                foreach (var L in N.ExtraEntries)
+                    Entries.Add(new DtEntry { Name = L.Name, Inode = L.Target.Ino });
                 Entries.Sort((A, B) => String.CompareOrdinal(A.Name, B.Name));
 
                 int Slots = 0;

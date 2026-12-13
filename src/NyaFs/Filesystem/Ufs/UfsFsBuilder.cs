@@ -20,12 +20,12 @@ namespace NyaFs.Filesystem.Ufs
     /// Supported: regular files (direct plus single/double/triple indirect blocks),
     /// directories (512 byte directory blocks with <c>.</c> and <c>..</c>), fast
     /// (inline) and extent backed symlinks, character/block devices, fifos,
-    /// sockets, uid/gid and file modes, names up to 255 bytes.
+    /// sockets, uid/gid and file modes, names up to 255 bytes, and hard links
+    /// (one inode referenced by several directory entries, <c>di_nlink</c> bumped).
     ///
-    /// Not supported: soft updates/journal, extended attributes, ACLs and hard link
-    /// identity (a hard link is stored as a separate file).
+    /// Not supported: soft updates/journal, extended attributes and ACLs.
     /// </summary>
-    public sealed class UfsFsBuilder : IFilesystemBuilder, IFilesystemTimeBuilder
+    public sealed class UfsFsBuilder : IFilesystemBuilder, IFilesystemTimeBuilder, IFilesystemHardlinkBuilder
     {
         public const int BlockSize = UfsFsConstants.BlockSize;
         public const int FragmentSize = UfsFsConstants.FragmentSize;
@@ -72,6 +72,13 @@ namespace NyaFs.Filesystem.Ufs
             public ulong[] Entries;
         }
 
+        /// <summary>An extra directory entry that points at an inode created for another name.</summary>
+        private sealed class ExtraLink
+        {
+            public string Name;
+            public Node Target;
+        }
+
         private sealed class Node
         {
             public string Name;
@@ -87,6 +94,9 @@ namespace NyaFs.Filesystem.Ufs
             public Node Parent;
             public readonly List<Node> Children = new List<Node>();
 
+            /// <summary>Additional names (hard links) in this directory pointing at existing inodes.</summary>
+            public readonly List<ExtraLink> ExtraLinks = new List<ExtraLink>();
+
             public long Ino;
             public long Size;
             public byte[] Payload;
@@ -97,6 +107,7 @@ namespace NyaFs.Filesystem.Ufs
             public readonly List<PointerBlock> Pointers = new List<PointerBlock>();
             public long BlocksSectors;
             public ushort Nlink = 1;
+            public int ExtraLinkCount;
             public DateTime Created;
             public DateTime Modified;
         }
@@ -208,6 +219,26 @@ namespace NyaFs.Filesystem.Ufs
             return Path.Substring(0, Pos);
         }
 
+        /// <summary>Look a node up by a path written either with or without the leading slash.</summary>
+        private Node FindNode(string Path)
+        {
+            string Normalized = (string.IsNullOrEmpty(Path) || (Path == "/"))
+                ? "/"
+                : Path.Replace('\\', '/').TrimEnd('/');
+
+            if (NodeByPath.TryGetValue(Normalized, out Node Res))
+                return Res;
+
+            if (Normalized.Length > 1)
+            {
+                string Alt = (Normalized[0] == '/') ? Normalized.Substring(1) : ("/" + Normalized);
+                if (NodeByPath.TryGetValue(Alt, out Res))
+                    return Res;
+            }
+
+            return null;
+        }
+
         private Node FindTimeNode(string Path)
         {
             string Normalized = (string.IsNullOrEmpty(Path) || (Path == "/"))
@@ -316,6 +347,55 @@ namespace NyaFs.Filesystem.Ufs
 
         public void Socket(string Path, uint User, uint Group, uint Mode) =>
             EnsureNode(Path, NodeKind.Socket, null, null, 0, 0, User, Group, (ushort)(Mode & 0xFFF));
+
+        /// <summary>
+        /// Add another directory entry for an inode that was already written (hard link).
+        ///
+        /// No new inode, data blocks or extended attributes are created: the entry points at
+        /// the inode of <paramref name="TargetPath"/> and its <c>di_nlink</c> is increased, so
+        /// both names share content, xattrs and timestamps.
+        /// </summary>
+        public void HardLink(string Path, string TargetPath, uint User, uint Group, uint Mode)
+        {
+            var Target = FindNode(TargetPath);
+            if (Target == null)
+                throw new ArgumentException($"UFS: hard link target '{TargetPath}' does not exist");
+
+            if (Target.Kind == NodeKind.Directory)
+                throw new ArgumentException($"UFS: directory '{TargetPath}' cannot be hard linked");
+
+            string NewPath = (string.IsNullOrEmpty(Path) || (Path == "/"))
+                ? "/"
+                : Path.Replace('\\', '/').TrimEnd('/');
+
+            var Existing = FindNode(NewPath);
+            if (Existing != null)
+            {
+                // Re-running a write on the same builder instance must not add the entry twice.
+                if (ReferenceEquals(Existing, Target))
+                    return;
+
+                throw new ArgumentException($"UFS: hard link name '{Path}' already exists");
+            }
+
+            string ParentPath = GetParentPath(NewPath);
+            var Parent = FindNode(ParentPath);
+            if ((Parent == null) || (Parent.Kind != NodeKind.Directory))
+                throw new InvalidOperationException($"UFS: no parent directory for hard link '{Path}'");
+
+            string Name = GetName(NewPath);
+            if ((Name.Length == 0) || (Name == ".") || (Name == ".."))
+                throw new ArgumentException($"UFS: invalid hard link name '{Path}'");
+            if (Encoding.UTF8.GetByteCount(Name) > MaxNameLength)
+                throw new ArgumentException($"UFS: hard link name '{Name}' is longer than {MaxNameLength} bytes");
+            if (Parent.Children.Exists(C => C.Name == Name) ||
+                Parent.ExtraLinks.Exists(L => L.Name == Name))
+                throw new ArgumentException($"UFS: hard link name '{Path}' already exists");
+
+            Parent.ExtraLinks.Add(new ExtraLink { Name = Name, Target = Target });
+            NodeByPath[NewPath] = Target;
+            Target.ExtraLinkCount++;
+        }
 
         // ------------------------------------------------------------- validation
 
@@ -441,6 +521,9 @@ namespace NyaFs.Filesystem.Ufs
                 foreach (var C in Dir.Children)
                     if (!Names.Add(C.Name))
                         throw new PlanException($"UFS duplicate name '{C.Name}' in one directory");
+                foreach (var L in Dir.ExtraLinks)
+                    if (!Names.Add(L.Name))
+                        throw new PlanException($"UFS duplicate name '{L.Name}' in one directory");
             }
         }
 
@@ -781,12 +864,14 @@ namespace NyaFs.Filesystem.Ufs
                         break;
 
                     case NodeKind.File:
+                        N.Nlink = (ushort)(1 + N.ExtraLinkCount);
                         N.Payload = N.Content ?? Array.Empty<byte>();
                         N.Size = N.Payload.LongLength;
                         break;
 
                     case NodeKind.SymLink:
                         {
+                            N.Nlink = (ushort)(1 + N.ExtraLinkCount);
                             byte[] Target = N.Target ?? Array.Empty<byte>();
                             if (Target.LongLength < SymlinkInlineMax)
                             {
@@ -803,6 +888,7 @@ namespace NyaFs.Filesystem.Ufs
                         break;
 
                     default:
+                        N.Nlink = (ushort)(1 + N.ExtraLinkCount);
                         N.Payload = Array.Empty<byte>();
                         N.Size = 0;
                         break;
@@ -816,7 +902,11 @@ namespace NyaFs.Filesystem.Ufs
         /// </summary>
         private byte[] BuildDirectoryPayload(Node Dir)
         {
-            var Entries = new List<Node>(Dir.Children);
+            var Entries = new List<(string Name, long Ino, NodeKind Kind)>();
+            foreach (var C in Dir.Children)
+                Entries.Add((C.Name, C.Ino, C.Kind));
+            foreach (var L in Dir.ExtraLinks)
+                Entries.Add((L.Name, L.Target.Ino, L.Target.Kind));
             Entries.Sort((A, B) => string.CompareOrdinal(A.Name, B.Name));
 
             var Buf = new List<byte>(1024);

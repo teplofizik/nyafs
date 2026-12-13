@@ -215,7 +215,8 @@ namespace NyaFs.Filesystem.Reiserfs
     /// access), and walks the B+tree from the root block, honouring leaf items,
     /// internal nodes and the 3.5/3.6 key formats. Regular file content is
     /// assembled from direct tails and indirect (unformatted node) pointers.
-    /// Journal replay, hardlink identity and extended attributes are not
+    /// Hard link names share one stat-data item and are reported through the
+    /// inode key and link count; journal replay and extended attributes are not
     /// provided.
     /// </summary>
     public class ReiserfsReader : IFilesystemReader, IRootFsInfo, IDirectoryIdentity, IReadCompleteness
@@ -865,7 +866,9 @@ namespace NyaFs.Filesystem.Reiserfs
                         : DateTime.MinValue,
                     Created = (Sd.Ctime != 0)
                         ? Universal.Helper.FsHelper.UnixSecondsToTime(Sd.Ctime)
-                        : DateTime.MinValue
+                        : DateTime.MinValue,
+                    InodeId = ((ulong)Child.DirId << 32) | Child.ObjectId,
+                    LinkCount = Sd.Nlink
                 });
             }
 

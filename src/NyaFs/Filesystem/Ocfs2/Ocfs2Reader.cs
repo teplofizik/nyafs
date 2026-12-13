@@ -56,8 +56,9 @@ namespace NyaFs.Filesystem.Ocfs2
     ///
     /// Handles both "max-compat" volumes (no incompatible features) and default
     /// mkfs.ocfs2 volumes: inline data, inline/extent xattrs, indexed directories,
-    /// sparse and unwritten extents, extent trees, fast and extent symlinks and
-    /// device/fifo/socket inodes.  The dx index of indexed directories is not used
+    /// sparse and unwritten extents, extent trees, fast and extent symlinks,
+    /// device/fifo/socket inodes and hard link identity (dinode block plus
+    /// <c>i_links_count</c>).  The dx index of indexed directories is not used
     /// for lookups: directory names always live in the unindexed block list but
     /// for torn/repaired images the index may be stale, while the entries are
     /// authoritative.
@@ -774,7 +775,9 @@ namespace NyaFs.Filesystem.Ocfs2
                         : DateTime.MinValue,
                     Created = (Inode.Ctime != 0)
                         ? Universal.Helper.FsHelper.UnixSecondsToTime((long)Inode.Ctime)
-                        : DateTime.MinValue
+                        : DateTime.MinValue,
+                    InodeId = R.Inode,
+                    LinkCount = Inode.LinksCount
                 };
 
                 Res.Add(Entry);

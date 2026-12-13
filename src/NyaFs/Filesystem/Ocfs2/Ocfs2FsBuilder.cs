@@ -17,10 +17,15 @@ namespace NyaFs.Filesystem.Ocfs2
     /// <c>mkfs.ocfs2 --fs-features=nosparse,...</c> creates and exactly what
     /// <c>fsck.ocfs2 -fn</c> accepts.
     ///
+    /// Supported: regular files, directories, fast/extent symlinks,
+    /// character/block devices, fifos, sockets, uid/gid/mode, inline xattrs read
+    /// back, and hard links (one dinode, several directory entries,
+    /// <c>i_links_count</c> bumped).
+    ///
     /// Not supported: extent trees (more than 243 extents per inode), indexed
-    /// directories, inline data/xattrs, sparse files, hardlink identity.
+    /// directories, inline data, sparse files, xattr writing.
     /// </summary>
-    public sealed class Ocfs2FsBuilder : IFilesystemBuilder, IFilesystemTimeBuilder
+    public sealed class Ocfs2FsBuilder : IFilesystemBuilder, IFilesystemTimeBuilder, IFilesystemHardlinkBuilder
     {
         public const int BlockSize = 4096;
         public const int ClusterSize = 4096;
@@ -101,6 +106,13 @@ namespace NyaFs.Filesystem.Ocfs2
             public ulong Blkno;
         }
 
+        /// <summary>An extra name in a directory that resolves to an already written inode.</summary>
+        private sealed class ExtraDirEntry
+        {
+            public string Name;
+            public Node Target;
+        }
+
         private sealed class Node
         {
             public string Name;
@@ -117,9 +129,13 @@ namespace NyaFs.Filesystem.Ocfs2
             public Node Parent;
             public readonly List<Node> Children = new List<Node>();
 
+            /// <summary>Additional names (hard links) in this directory pointing at existing inodes.</summary>
+            public readonly List<ExtraDirEntry> ExtraEntries = new List<ExtraDirEntry>();
+
             // layout
             public ulong Inode;
             public ushort Links;
+            public int ExtraLinkCount;
             public long Size;
             public uint Clusters;
             public readonly List<Extent> Extents = new List<Extent>();
@@ -290,6 +306,74 @@ namespace NyaFs.Filesystem.Ocfs2
 
         public void Socket(string Path, uint User, uint Group, uint Mode) =>
             EnsureNode(Path, NodeKind.Socket, null, null, 0, User, Group, (ushort)(Mode & 0xFFF));
+
+        /// <summary>Look a node up by a path written either with or without the leading slash.</summary>
+        private Node FindNode(string Path)
+        {
+            string Normalized = (string.IsNullOrEmpty(Path) || (Path == "/"))
+                ? "/"
+                : Path.Replace('\\', '/').TrimEnd('/');
+
+            if (NodeByPath.TryGetValue(Normalized, out Node Res))
+                return Res;
+
+            if (Normalized.Length > 1)
+            {
+                string Alt = (Normalized[0] == '/') ? Normalized.Substring(1) : ("/" + Normalized);
+                if (NodeByPath.TryGetValue(Alt, out Res))
+                    return Res;
+            }
+
+            return null;
+        }
+
+        /// <summary>
+        /// Add another directory entry for an inode that was already written (hard link).
+        ///
+        /// The entry stores the existing block number and only <c>i_links_count</c> of the
+        /// target changes; no inode, clusters or extended attributes are allocated.
+        /// </summary>
+        public void HardLink(string Path, string TargetPath, uint User, uint Group, uint Mode)
+        {
+            var Target = FindNode(TargetPath);
+            if (Target == null)
+                throw new ArgumentException($"OCFS2: hard link target '{TargetPath}' does not exist");
+
+            if (Target.Kind == NodeKind.Directory)
+                throw new ArgumentException($"OCFS2: directory '{TargetPath}' cannot be hard linked");
+
+            string NewPath = (string.IsNullOrEmpty(Path) || (Path == "/"))
+                ? "/"
+                : Path.Replace('\\', '/').TrimEnd('/');
+
+            var Existing = FindNode(NewPath);
+            if (Existing != null)
+            {
+                if (ReferenceEquals(Existing, Target))
+                    return;
+
+                throw new ArgumentException($"OCFS2: hard link name '{Path}' already exists");
+            }
+
+            string ParentPath = GetParent(NewPath);
+            var Parent = FindNode(ParentPath);
+            if ((Parent == null) || (Parent.Kind != NodeKind.Directory))
+                throw new InvalidOperationException($"OCFS2: no parent directory for hard link '{Path}'");
+
+            string Name = GetName(NewPath);
+            if ((Name.Length == 0) || (Name == ".") || (Name == ".."))
+                throw new ArgumentException($"OCFS2: invalid hard link name '{Path}'");
+            if (Encoding.UTF8.GetByteCount(Name) > MaxNameLength)
+                throw new ArgumentException(
+                    $"OCFS2: hard link name '{Name}' is longer than {MaxNameLength} bytes");
+            if (Parent.Children.Exists(C => C.Name == Name) ||
+                Parent.ExtraEntries.Exists(E => E.Name == Name))
+                throw new ArgumentException($"OCFS2: hard link name '{Path}' already exists");
+
+            Parent.ExtraEntries.Add(new ExtraDirEntry { Name = Name, Target = Target });
+            NodeByPath[NewPath] = Target;
+            Target.ExtraLinkCount++;
+        }
 
         // ------------------------------------------------------- device numbers
 
@@ -492,6 +576,9 @@ namespace NyaFs.Filesystem.Ocfs2
                 foreach (var C in Dir.Children)
                     if (!Names.Add(C.Name))
                         throw new PlanException($"OCFS2 duplicate name '{C.Name}' in one directory");
+                foreach (var L in Dir.ExtraEntries)
+                    if (!Names.Add(L.Name))
+                        throw new PlanException($"OCFS2 duplicate name '{L.Name}' in one directory");
             }
         }
 
@@ -1095,6 +1182,10 @@ namespace NyaFs.Filesystem.Ocfs2
                     AllocateNodeData(C);
                 }
             }
+
+            // Hard link names reuse the already materialized child inode.
+            foreach (var L in Dir.ExtraEntries)
+                AddEntry(Dir, L.Name, L.Target.Inode, (byte)FileTypeOf(L.Target));
         }
 
         private static int FileTypeOf(Node N)
@@ -1268,7 +1359,9 @@ namespace NyaFs.Filesystem.Ocfs2
             WriteU32(Inode, 0x1C, N.Gid);
             WriteU64(Inode, 0x20, (ulong)Size);
             WriteU16(Inode, 0x28, Mode);
-            WriteU16(Inode, 0x2A, (N.Kind == NodeKind.Directory) ? N.Links : (ushort)1);
+            WriteU16(Inode, 0x2A, (N.Kind == NodeKind.Directory)
+                ? N.Links
+                : (ushort)(1 + N.ExtraLinkCount));
             WriteU32(Inode, 0x2C, Flags);
             long Modified = NyaFs.Filesystem.Universal.Helper.FsHelper.HasTimestamp(N.Modified)
                 ? NyaFs.Filesystem.Universal.Helper.FsHelper.ToUnixSeconds(N.Modified)

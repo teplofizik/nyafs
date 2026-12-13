@@ -17,12 +17,13 @@ namespace NyaFs.Filesystem.Reiserfs
     ///
     /// Supported: regular files (direct tails and indirect/unformatted data),
     /// directories with "." / ".." and r5-sorted entries, short symlinks,
-    /// character/block devices, fifos and sockets, uid/gid/mode.
+    /// character/block devices, fifos and sockets, uid/gid/mode, and hard links
+    /// (extra directory entries that keep the object key of the first name).
     ///
-    /// Not supported: journal replay, hardlink identity, extended attributes,
-    /// 3.5 output, sparse files, symlink targets longer than one item.
+    /// Not supported: journal replay, extended attributes, 3.5 output, sparse
+    /// files, symlink targets longer than one item.
     /// </summary>
-    public sealed class ReiserfsFsBuilder : IFilesystemBuilder, IFilesystemTimeBuilder
+    public sealed class ReiserfsFsBuilder : IFilesystemBuilder, IFilesystemTimeBuilder, IFilesystemHardlinkBuilder
     {
         public const int BlockSize = 4096;
 
@@ -87,6 +88,8 @@ namespace NyaFs.Filesystem.Reiserfs
             public uint DirId;
             public uint ObjectId;
             public uint Nlink;
+            public int ExtraLinkCount;
+            public readonly List<ExtraName> ExtraNames = new List<ExtraName>();
             public long Size;
             public uint Blocks;
             public uint Rdev;
@@ -133,6 +136,13 @@ namespace NyaFs.Filesystem.Reiserfs
             public uint DirId;
             public uint ObjectId;
             public uint Offset;
+        }
+
+        /// <summary>An extra name in a directory that resolves to an already written object.</summary>
+        private sealed class ExtraName
+        {
+            public byte[] Name;
+            public Node Target;
         }
 
         private readonly long RequestedBytes;
@@ -191,6 +201,26 @@ namespace NyaFs.Filesystem.Reiserfs
                 N.Created = Created;
                 N.Modified = Modified;
             }
+        }
+
+        /// <summary>Look a node up by a path written either with or without the leading slash.</summary>
+        private Node FindNode(string Path)
+        {
+            string Normalized = (string.IsNullOrEmpty(Path) || (Path == "/"))
+                ? "/"
+                : Path.Replace('\\', '/').TrimEnd('/');
+
+            if (NodeByPath.TryGetValue(Normalized, out Node Res))
+                return Res;
+
+            if (Normalized.Length > 1)
+            {
+                string Alt = (Normalized[0] == '/') ? Normalized.Substring(1) : ("/" + Normalized);
+                if (NodeByPath.TryGetValue(Alt, out Res))
+                    return Res;
+            }
+
+            return null;
         }
 
         private Node EnsureRoot()
@@ -275,6 +305,60 @@ namespace NyaFs.Filesystem.Reiserfs
 
         public void Socket(string Path, uint User, uint Group, uint Mode) =>
             EnsureNode(Path, NodeKind.Socket, null, null, 0, 0, User, Group, (ushort)(Mode & 0xFFF));
+
+        /// <summary>
+        /// Add another directory entry for an object that was already written (hard link).
+        ///
+        /// ReiserFS identifies an object by its stat-data key <c>(dir_id, objectid)</c>; the
+        /// extra entry keeps that key, so both names resolve to the one stat data item and
+        /// share content, xattrs and timestamps. Only the entry and <c>sd_nlink</c> change.
+        /// </summary>
+        public void HardLink(string Path, string TargetPath, uint User, uint Group, uint Mode)
+        {
+            var Target = FindNode(TargetPath);
+            if (Target == null)
+                throw new ArgumentException($"ReiserFS: hard link target '{TargetPath}' does not exist");
+
+            if (Target.Kind == NodeKind.Directory)
+                throw new ArgumentException($"ReiserFS: directory '{TargetPath}' cannot be hard linked");
+
+            string NewPath = (string.IsNullOrEmpty(Path) || (Path == "/"))
+                ? "/"
+                : Path.Replace('\\', '/').TrimEnd('/');
+
+            var Existing = FindNode(NewPath);
+            if (Existing != null)
+            {
+                if (ReferenceEquals(Existing, Target))
+                    return;
+
+                throw new ArgumentException($"ReiserFS: hard link name '{Path}' already exists");
+            }
+
+            string ParentPath = GetParent(NewPath);
+            var Parent = FindNode(ParentPath);
+            if ((Parent == null) || (Parent.Kind != NodeKind.Directory))
+                throw new InvalidOperationException($"ReiserFS: no parent directory for hard link '{Path}'");
+
+            string Name = GetName(NewPath);
+            if ((Name.Length == 0) || (Name == ".") || (Name == ".."))
+                throw new ArgumentException($"ReiserFS: invalid hard link name '{Path}'");
+            int NameBytes = Encoding.UTF8.GetByteCount(Name);
+            if (NameBytes > MaxNameLength)
+                throw new ArgumentException(
+                    $"ReiserFS: hard link name '{Name}' is longer than {MaxNameLength} bytes");
+            if (Parent.Children.Exists(C => C.Name == Name) ||
+                Parent.ExtraNames.Exists(E => Encoding.UTF8.GetString(E.Name) == Name))
+                throw new ArgumentException($"ReiserFS: hard link name '{Path}' already exists");
+            Parent.ExtraNames.Add(new ExtraName
+            {
+                Name = Encoding.UTF8.GetBytes(Name),
+                Target = Target
+            });
+
+            NodeByPath[NewPath] = Target;
+            Target.ExtraLinkCount++;
+        }
 
         // ------------------------------------------------------------- validation
 
@@ -406,6 +490,10 @@ namespace NyaFs.Filesystem.Reiserfs
                 foreach (var C in Dir.Children)
                     if (!Names.Add(C.Name))
                         throw new PlanException($"ReiserFS duplicate name '{C.Name}' in one directory");
+                foreach (var E in Dir.ExtraNames)
+                    if (!Names.Add(Encoding.UTF8.GetString(E.Name)))
+                        throw new PlanException(
+                            $"ReiserFS duplicate name '{Encoding.UTF8.GetString(E.Name)}' in one directory");
             }
         }
 
@@ -690,6 +778,9 @@ namespace NyaFs.Filesystem.Reiserfs
                     N.Nlink = 1;
                     break;
             }
+
+            // Every extra hard link name bumps the shared inode's link count.
+            N.Nlink += (uint)N.ExtraLinkCount;
         }
 
         private static bool StoreTailInUnfm(long Size, int Tail, int BlockSizeValue)
@@ -818,8 +909,28 @@ namespace NyaFs.Filesystem.Reiserfs
                 Entries.Add(new DirEntrySpec
                 {
                     Name = Name,
-                    DirId = Dir.ObjectId,
+                    DirId = C.DirId,
                     ObjectId = C.ObjectId,
+                    Offset = Hash + (uint)Generation
+                });
+            }
+
+            // Hard link names keep the object key of the inode they point at.
+            foreach (var Extra in Dir.ExtraNames)
+            {
+                byte[] Name = Extra.Name;
+                uint Hash = ReiserfsFormat.R5Hash(Name, 0, Name.Length);
+
+                HashUse.TryGetValue(Hash, out int Generation);
+                if (Generation > 127)
+                    throw new PlanException($"ReiserFS too many identical name hashes in '{Dir.Path}'");
+                HashUse[Hash] = Generation + 1;
+
+                Entries.Add(new DirEntrySpec
+                {
+                    Name = Name,
+                    DirId = Extra.Target.DirId,
+                    ObjectId = Extra.Target.ObjectId,
                     Offset = Hash + (uint)Generation
                 });
             }

@@ -188,7 +188,11 @@ namespace NyaFs.Filesystem.Jfs
                     H?.Uid ?? 0,
                     H?.Gid ?? 0,
                     (uint)((H?.Mode ?? 0) & 0xFFF),
-                    (Child.Type == FilesystemItemType.Directory) ? 0u : (uint)Math.Min(H?.Size ?? 0, UInt32.MaxValue));
+                    (Child.Type == FilesystemItemType.Directory) ? 0u : (uint)Math.Min(H?.Size ?? 0, UInt32.MaxValue))
+                {
+                    InodeId = H?.Number,
+                    LinkCount = H?.Nlink ?? 0
+                };
                 if (H != null)
                 {
                     if (H.Mtime != 0)

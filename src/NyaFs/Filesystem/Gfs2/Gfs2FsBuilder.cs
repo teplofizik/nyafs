@@ -18,12 +18,13 @@ namespace NyaFs.Filesystem.Gfs2
     ///
     /// Supported: regular files (stuffed and multi-level indirect trees),
     /// directories (stuffed and exhash with leaf blocks), fast/stuffed and
-    /// extent-backed symlinks, character/block devices, fifos and sockets.
+    /// extent-backed symlinks, character/block devices, fifos and sockets,
+    /// hard links (one dinode, several directory entries, <c>di_nlink</c> bumped).
     ///
-    /// Not supported: extended attributes, hardlink identity, journal replay,
-    /// sparse files, quota enforcement.
+    /// Not supported: extended attributes, journal replay, sparse files, quota
+    /// enforcement.
     /// </summary>
-    public sealed class Gfs2FsBuilder : IFilesystemBuilder, IFilesystemTimeBuilder
+    public sealed class Gfs2FsBuilder : IFilesystemBuilder, IFilesystemTimeBuilder, IFilesystemHardlinkBuilder
     {
         public const int BlockSize = 4096;
 
@@ -104,6 +105,9 @@ namespace NyaFs.Filesystem.Gfs2
             public Node Parent;
             public readonly List<Node> Children = new List<Node>();
 
+            /// <summary>Additional names (hard links) in this directory pointing at existing dinodes.</summary>
+            public readonly List<ExtraDirEntry> ExtraEntries = new List<ExtraDirEntry>();
+
             // layout
             public ulong FormalIno;
             public ulong Addr;
@@ -114,6 +118,7 @@ namespace NyaFs.Filesystem.Gfs2
             public uint PayloadFormat;
             public uint Flags;
             public ushort Links;
+            public int ExtraLinkCount;
             public uint DirEntries;
 
             public byte[] Stuffed;                 // height 0 payload (files, symlinks, stuffed dirs)
@@ -156,6 +161,13 @@ namespace NyaFs.Filesystem.Gfs2
             public ulong Addr;
             public int Type;
             public uint Hash;
+        }
+
+        /// <summary>An extra name in a directory that resolves to an already written dinode.</summary>
+        private sealed class ExtraDirEntry
+        {
+            public string Name;
+            public Node Target;
         }
 
         private sealed class LeafGroup
@@ -239,6 +251,26 @@ namespace NyaFs.Filesystem.Gfs2
             }
         }
 
+        /// <summary>Look a node up by a path written either with or without the leading slash.</summary>
+        private Node FindNode(string Path)
+        {
+            string Normalized = (string.IsNullOrEmpty(Path) || (Path == "/"))
+                ? "/"
+                : Path.Replace('\\', '/').TrimEnd('/');
+
+            if (NodeByPath.TryGetValue(Normalized, out Node Res))
+                return Res;
+
+            if (Normalized.Length > 1)
+            {
+                string Alt = (Normalized[0] == '/') ? Normalized.Substring(1) : ("/" + Normalized);
+                if (NodeByPath.TryGetValue(Alt, out Res))
+                    return Res;
+            }
+
+            return null;
+        }
+
         private Node EnsureRoot()
         {            if (Root == null)
             {
@@ -319,6 +351,54 @@ namespace NyaFs.Filesystem.Gfs2
 
         public void Socket(string Path, uint User, uint Group, uint Mode) =>
             EnsureNode(Path, NodeKind.Socket, null, null, 0, 0, User, Group, (ushort)(Mode & 0xFFF));
+
+        /// <summary>
+        /// Add another directory entry for a dinode that was already written (hard link).
+        ///
+        /// GFS2 directory entries store the dinode address, so the extra entry reuses
+        /// <see cref="Node.Addr"/> and only <c>di_nlink</c> of the target changes; no data
+        /// blocks, dinodes or extended attributes are allocated.
+        /// </summary>
+        public void HardLink(string Path, string TargetPath, uint User, uint Group, uint Mode)
+        {
+            var Target = FindNode(TargetPath);
+            if (Target == null)
+                throw new ArgumentException($"GFS2: hard link target '{TargetPath}' does not exist");
+
+            if (Target.Kind == NodeKind.Directory)
+                throw new ArgumentException($"GFS2: directory '{TargetPath}' cannot be hard linked");
+
+            string NewPath = (string.IsNullOrEmpty(Path) || (Path == "/"))
+                ? "/"
+                : Path.Replace('\\', '/').TrimEnd('/');
+
+            var Existing = FindNode(NewPath);
+            if (Existing != null)
+            {
+                if (ReferenceEquals(Existing, Target))
+                    return;
+
+                throw new ArgumentException($"GFS2: hard link name '{Path}' already exists");
+            }
+
+            string ParentPath = GetParent(NewPath);
+            var Parent = FindNode(ParentPath);
+            if ((Parent == null) || (Parent.Kind != NodeKind.Directory))
+                throw new InvalidOperationException($"GFS2: no parent directory for hard link '{Path}'");
+
+            string Name = GetName(NewPath);
+            if ((Name.Length == 0) || (Name == ".") || (Name == ".."))
+                throw new ArgumentException($"GFS2: invalid hard link name '{Path}'");
+            if (Encoding.UTF8.GetByteCount(Name) > MaxNameLength)
+                throw new ArgumentException($"GFS2: hard link name '{Name}' is longer than {MaxNameLength} bytes");
+            if (Parent.Children.Exists(C => C.Name == Name) ||
+                Parent.ExtraEntries.Exists(E => E.Name == Name))
+                throw new ArgumentException($"GFS2: hard link name '{Path}' already exists");
+
+            Parent.ExtraEntries.Add(new ExtraDirEntry { Name = Name, Target = Target });
+            NodeByPath[NewPath] = Target;
+            Target.ExtraLinkCount++;
+        }
 
         // ------------------------------------------------------------- validation
 
@@ -435,6 +515,9 @@ namespace NyaFs.Filesystem.Gfs2
                 foreach (var C in Dir.Children)
                     if (!Names.Add(C.Name))
                         throw new PlanException($"GFS2 duplicate name '{C.Name}' in one directory");
+                foreach (var L in Dir.ExtraEntries)
+                    if (!Names.Add(L.Name))
+                        throw new PlanException($"GFS2 duplicate name '{L.Name}' in one directory");
             }
         }
 
@@ -1146,6 +1229,8 @@ namespace NyaFs.Filesystem.Gfs2
             {
                 foreach (var C in Dir.Children)
                     Entries.Add(MakeEntry(Dir, C.Name, C));
+                foreach (var L in Dir.ExtraEntries)
+                    Entries.Add(MakeEntry(Dir, L.Name, L.Target));
             }
 
             Dir.DirEntries = (uint)Entries.Count;
@@ -1412,7 +1497,7 @@ namespace NyaFs.Filesystem.Gfs2
             Gfs2Util.WriteU32(Buf, 40, ModeOf(N));
             Gfs2Util.WriteU32(Buf, 44, N.Uid);
             Gfs2Util.WriteU32(Buf, 48, N.Gid);
-            Gfs2Util.WriteU32(Buf, 52, (N.Links == 0) ? 1u : N.Links);
+            Gfs2Util.WriteU32(Buf, 52, (uint)(((N.Links == 0) ? 1u : N.Links) + (uint)N.ExtraLinkCount));
             Gfs2Util.WriteU64(Buf, 56, (ulong)Math.Max(N.Size, 0));
             Gfs2Util.WriteU64(Buf, 64, N.Blocks);
             Gfs2Util.WriteU64(Buf, 72, (ulong)Modified);

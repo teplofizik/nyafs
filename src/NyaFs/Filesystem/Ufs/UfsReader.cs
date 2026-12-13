@@ -820,7 +820,9 @@ namespace NyaFs.Filesystem.Ufs
                         : DateTime.MinValue,
                     Created = (Inode.Birthtime != 0)
                         ? Universal.Helper.FsHelper.UnixSecondsToTime(Inode.Birthtime)
-                        : DateTime.MinValue
+                        : DateTime.MinValue,
+                    InodeId = (ulong)Rec.Ino,
+                    LinkCount = (uint)Math.Max(0, (int)Inode.Nlink)
                 });
             }
 

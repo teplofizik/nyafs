@@ -106,6 +106,13 @@ namespace NyaFs.ImageFormat.Plugins.ImagePlugins.FilesystemPlugins
                     return;
                 }
 
+                // HFS+ hard links are indirect-node files: directories can never be linked.
+                if ((Item.ItemType == FilesystemItemType.Directory) && Item.HardlinkId.HasValue)
+                {
+                    Error = $"directory '{Short}' cannot be hard linked on HFS+";
+                    return;
+                }
+
                 foreach (var Existing in Names)
                 {
                     if (Filesystem.Hfs.HfsPlusUnicode.Compare(Existing, Short, CaseSensitive) == 0)

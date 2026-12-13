@@ -1,6 +1,7 @@
 using NyaFs.Filesystem.Universal;
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Text;
 
@@ -16,8 +17,18 @@ namespace NyaFs.Filesystem.Hfs
     /// run by default; <c>ExtentChunkBlocks</c> allows tests to force
     /// fragmentation so more than eight extents (and therefore extents overflow
     /// records) are produced.
+    ///
+    /// Hard links follow the Apple model: one hidden inode file
+    /// ("iNode&lt;CNID&gt;" inside the "\u2400\u2400\u2400\u2400HFS+ Private Data"
+    /// directory) holds the content, metadata and extended attributes, and every
+    /// visible name is an "hlnk"/"hfs+" link record that only points at the
+    /// inode (<c>bsdInfo.special.iNodeNum</c>). The chain is threaded through
+    /// <c>reserved1</c> of the inode and the owner/group ids of the link
+    /// records, and the first link is also stored in the
+    /// <c>com.apple.system.hfs.firstlink</c> attribute of the inode.
     /// </summary>
-    public sealed class HfsPlusFsBuilder : IFilesystemBuilder, IFilesystemStreamBuilder, IXattrBuilder, IFilesystemTimeBuilder
+    public sealed class HfsPlusFsBuilder : IFilesystemBuilder, IFilesystemStreamBuilder, IXattrBuilder,
+        IFilesystemTimeBuilder, IFilesystemHardlinkBuilder
     {
         private const int BlockSize = 4096;
         private const int NodeSize = 4096;
@@ -44,6 +55,31 @@ namespace NyaFs.Filesystem.Hfs
 
         private const int MaxInlineXattrSize = 3700;
 
+        /// <summary>
+        /// Private metadata folder that stores the hard link inode files.
+        ///
+        /// On disk the name is four U+0000 characters followed by "HFS+ Private Data": the
+        /// kernel's <c>HFSPLUSMETADATAFOLDER</c> is the UTF-8 form of four U+2400 symbols, and
+        /// <c>utf8_decodestr</c> maps U+2400 back to U+0000 when it builds the catalog key
+        /// (xnu <c>vfs_utfconv.c</c>: <c>if (ucs_ch == UCS_ALT_NULL) ucs_ch = '\0';</c>).
+        /// fsck.hfsplus, TSK and the Linux hfsplus driver all look for the NUL form on disk.
+        /// </summary>
+        private const string PrivateDirName = "\0\0\0\0HFS+ Private Data";
+
+        /// <summary>Prefix of the inode file name inside the private folder.</summary>
+        private const string InodePrefix = "iNode";
+
+        /// <summary>Apple private attribute that stores the first CNID of a link chain.</summary>
+        private const string FirstLinkXattrName = "com.apple.system.hfs.firstlink";
+
+        private const uint HardLinkFileType = 0x686C6E6B; // 'hlnk'
+        private const uint HardLinkCreator = 0x6866732B;  // 'hfs+'
+
+        // Catalog record flags.
+        private const ushort FlagThreadExists = 0x0002;
+        private const ushort FlagHasAttributes = 0x0004;
+        private const ushort FlagHasLinkChain = 0x0020;
+
         private enum Kind
         {
             Dir,
@@ -52,7 +88,9 @@ namespace NyaFs.Filesystem.Hfs
             Char,
             Block,
             Fifo,
-            Socket
+            Socket,
+            /// <summary>Visible "hlnk" catalog entry that points at a private inode file.</summary>
+            Link
         }
 
         private sealed class Extent
@@ -80,7 +118,35 @@ namespace NyaFs.Filesystem.Hfs
                 new Dictionary<string, byte[]>(StringComparer.Ordinal);
             public DateTime Created;
             public DateTime Modified;
+
+            /// <summary>Number of names that reference this file (hard link count).</summary>
+            public uint LinkCount = 1;
+
+            /// <summary>Additional names of a hard linked file, in the order they were added.</summary>
+            public readonly List<LinkName> ExtraLinks = new List<LinkName>();
+
+            /// <summary>True for the hidden "iNode&lt;CNID&gt;" file inside the private folder.</summary>
+            public bool IsInode;
+
+            /// <summary>For an inode file: the link records of its chain, first link first.</summary>
+            public readonly List<Node> Chain = new List<Node>();
+
+            /// <summary>CNID of the inode file (link records only).</summary>
+            public uint LinkReference;
+
+            /// <summary>CNID of the first link of the chain (inode files only).</summary>
+            public uint FirstLink;
+
+            public uint PrevLink;
+            public uint NextLink;
         }
+
+        private sealed class LinkName
+        {
+            public Node Parent;
+            public string Name;
+        }
+
 
         private sealed class TreeRecord
         {
@@ -103,6 +169,9 @@ namespace NyaFs.Filesystem.Hfs
         private readonly List<Node> Nodes = new List<Node>();
         private readonly Dictionary<string, Node> ByPath = new Dictionary<string, Node>(StringComparer.Ordinal);
         private Node Root;
+
+        private Node PrivateDir;
+        private bool HardlinksMaterialized;
 
         private int TotalBlocks;
         private bool[] Used;
@@ -154,6 +223,81 @@ namespace NyaFs.Filesystem.Hfs
 
         public void Socket(string Path, uint User, uint Group, uint Mode) =>
             Add(Path, Kind.Socket, null, User, Group, Mode);
+
+        /// <summary>
+        /// Add another name for the file that was written as <paramref name="TargetPath"/>.
+        ///
+        /// HFS+ stores hard links as link records: the target name is moved into the hidden
+        /// "HFS+ Private Data" directory as "iNode&lt;CNID&gt;" (that file keeps the content,
+        /// extended attributes, timestamps and permissions) and every visible name becomes an
+        /// empty "hlnk"/"hfs+" record that references it. Nothing is duplicated.
+        /// </summary>
+        public void HardLink(string Path, string TargetPath, uint User, uint Group, uint Mode)
+        {
+            if (HardlinksMaterialized)
+                throw new InvalidOperationException(
+                    "HFS+: hard links cannot be added after the image was built");
+
+            var Target = FindNode(TargetPath);
+            if (Target == null)
+                throw new ArgumentException($"HFS+: hard link target '{TargetPath}' does not exist");
+
+            if (Target.Kind == Kind.Dir)
+                throw new ArgumentException($"HFS+: directory '{TargetPath}' cannot be hard linked");
+
+            if ((Target.Kind == Kind.Char) || (Target.Kind == Kind.Block))
+                throw new ArgumentException(
+                    $"HFS+: '{TargetPath}' is a device; HFS+ stores the link count in the same " +
+                    "field as the device number, so devices cannot be hard linked");
+
+            string NewPath = Normalize(Path);
+            if (NewPath.Length == 0)
+                throw new ArgumentException($"HFS+: invalid hard link name '{Path}'");
+
+            if (ByPath.TryGetValue(NewPath, out var Existing))
+            {
+                // Re-running a write on the same builder instance must not add the entry twice.
+                if (ReferenceEquals(Existing, Target))
+                    return;
+
+                throw new ArgumentException($"HFS+: hard link name '{Path}' already exists");
+            }
+
+            string ParentPath = ParentOf(NewPath);
+            if (!ByPath.TryGetValue(ParentPath, out var Parent) || (Parent.Kind != Kind.Dir))
+                throw new InvalidOperationException($"HFS+: no parent directory for hard link '{Path}'");
+
+            string Name = NameOf(NewPath);
+            if (!HfsPlusUnicode.IsValidName(Name, out string Error))
+                throw new ArgumentException($"HFS+: invalid hard link name '{Name}': {Error}");
+
+            if (Parent.Children.Exists(C => SameName(C.Name, Name)) ||
+                Parent.ExtraLinks.Exists(L => SameName(L.Name, Name)))
+                throw new ArgumentException($"HFS+: hard link name '{Path}' already exists");
+
+            Parent.ExtraLinks.Add(new LinkName { Parent = Parent, Name = Name });
+            Target.ExtraLinks.Add(new LinkName { Parent = Parent, Name = Name });
+            Target.LinkCount++;
+            ByPath[NewPath] = Target;
+        }
+
+        /// <summary>Name identity as the catalog compares it (case folded unless HFSX).</summary>
+        private bool SameName(string A, string B) =>
+            HfsPlusUnicode.Compare(A, B, CaseSensitive) == 0;
+
+        private Node FindNode(string Path)
+        {
+            string Normalized = Normalize(Path);
+            if (ByPath.TryGetValue(Normalized, out var Node))
+                return Node;
+
+            string Decomposed = HfsPlusUnicode.Normalize(Normalized);
+            if (!String.Equals(Decomposed, Normalized, StringComparison.Ordinal) &&
+                ByPath.TryGetValue(Decomposed, out Node))
+                return Node;
+
+            return null;
+        }
 
         public void Xattr(string Path, string Name, byte[] Value)
         {
@@ -265,9 +409,12 @@ namespace NyaFs.Filesystem.Hfs
 
             PrepareLayout();
 
+            MaterializeHardlinks();
+
             Nodes.Clear();
             uint NextCnid = FirstUserCnid;
             Assign(Root, ref NextCnid);
+            FinishHardlinks();
 
             // Size the three metadata B-trees. Record sizes do not depend on the
             // allocated block numbers, so planned runs are enough for the first pass.
@@ -347,6 +494,129 @@ namespace NyaFs.Filesystem.Hfs
             Nodes.Add(Node);
             foreach (var Child in Node.Children)
                 Assign(Child, ref NextCnid);
+        }
+
+        // ------------------------------------------------------------------
+        // Hard links (Apple "indirect node" model)
+        // ------------------------------------------------------------------
+
+        /// <summary>
+        /// Turn every file with several names into an Apple hard link group: the file itself is
+        /// moved into the private metadata folder (it becomes the "iNode&lt;CNID&gt;" inode) and
+        /// each visible name becomes a link record that only references it. Runs once, before
+        /// CNIDs are assigned, so the chain is filled in by <see cref="FinishHardlinks"/>.
+        /// </summary>
+        private void MaterializeHardlinks()
+        {
+            if (HardlinksMaterialized)
+                return;
+
+            HardlinksMaterialized = true;
+
+            var Groups = new List<Node>();
+            CollectHardlinks(Root, Groups);
+            if (Groups.Count == 0)
+                return;
+
+            if (Root.Children.Exists(C => String.Equals(C.Name, PrivateDirName, StringComparison.Ordinal)))
+                throw new InvalidOperationException(
+                    "HFS+: the volume already contains a '" + PrivateDirName + "' directory");
+
+            PrivateDir = new Node
+            {
+                Path = "",
+                Name = PrivateDirName,
+                Kind = Kind.Dir,
+                User = 0,
+                Group = 0,
+                Mode = 0x1C0,   // 0700, as macOS creates it
+                Parent = Root
+            };
+            Root.Children.Add(PrivateDir);
+
+            foreach (var Inode in Groups)
+            {
+                var Names = new List<LinkName>
+                {
+                    new LinkName { Parent = Inode.Parent, Name = Inode.Name }
+                };
+                Names.AddRange(Inode.ExtraLinks);
+
+                Inode.ExtraLinks.Clear();
+                Inode.Parent.Children.Remove(Inode);
+                Inode.Parent = PrivateDir;
+                PrivateDir.Children.Add(Inode);
+                Inode.IsInode = true;
+                Inode.Name = "";   // "iNode<CNID>" once the CNID is known
+
+                foreach (var Name in Names)
+                {
+                    var Link = new Node
+                    {
+                        Path = "",
+                        Name = Name.Name,
+                        Kind = Kind.Link,
+                        Parent = Name.Parent,
+                        User = Inode.User,
+                        Group = Inode.Group,
+                        Mode = Inode.Mode,
+                        // The creation date of a link record must match the private
+                        // directory, so the timestamp is left at "now".
+                    };
+
+                    Name.Parent.Children.Add(Link);
+                    Inode.Chain.Add(Link);
+                }
+            }
+        }
+
+        private void CollectHardlinks(Node Node, List<Node> Groups)
+        {
+            foreach (var Child in Node.Children)
+            {
+                if (Child.Kind == Kind.Dir)
+                {
+                    CollectHardlinks(Child, Groups);
+                    continue;
+                }
+
+                if (Child.LinkCount > 1)
+                    Groups.Add(Child);
+            }
+        }
+
+        /// <summary>Name the inode files and thread the prev/next chain through the links.</summary>
+        private void FinishHardlinks()
+        {
+            if (PrivateDir == null)
+                return;
+
+            foreach (var Inode in Nodes)
+            {
+                if (!Inode.IsInode)
+                    continue;
+
+                if (Inode.Chain.Count < 2)
+                    throw new InvalidOperationException("HFS+: incomplete hard link chain");
+
+                Inode.Name = InodePrefix + Inode.Cnid.ToString(CultureInfo.InvariantCulture);
+
+                for (int I = 0; I < Inode.Chain.Count; I++)
+                {
+                    var Link = Inode.Chain[I];
+                    Link.LinkReference = Inode.Cnid;
+                    Link.PrevLink = (I > 0) ? Inode.Chain[I - 1].Cnid : 0;
+                    Link.NextLink = (I + 1 < Inode.Chain.Count) ? Inode.Chain[I + 1].Cnid : 0;
+                }
+
+                Inode.FirstLink = Inode.Chain[0].Cnid;
+                string First = Inode.FirstLink.ToString(CultureInfo.InvariantCulture);
+                var Value = new byte[First.Length + 1];
+                for (int I = 0; I < First.Length; I++)
+                    Value[I] = (byte)First[I];
+                Value[First.Length] = 0;   // macOS stores the CNID as a NUL terminated string
+                Inode.Xattrs[FirstLinkXattrName] = Value;
+            }
         }
 
         private int BlocksFor(int Bytes) => (Bytes + BlockSize - 1) / BlockSize;
@@ -601,10 +871,15 @@ namespace NyaFs.Filesystem.Hfs
 
         private byte[] FileRecord(Node Node, bool Actual)
         {
+            if (Node.Kind == Kind.Link)
+                return LinkRecord(Node);
+
             var Record = new byte[248];
-            ushort Flags = 0x0002; // thread exists
+            ushort Flags = FlagThreadExists;
+            if (Node.IsInode)
+                Flags |= FlagHasLinkChain;
             if (Node.Xattrs.Count > 0)
-                Flags |= 0x0004;
+                Flags |= FlagHasAttributes;
 
             ushort FileMode;
             uint Special = 0;
@@ -618,8 +893,15 @@ namespace NyaFs.Filesystem.Hfs
                 default: FileMode = 0x8000; break;
             }
 
+            // The hard link count shares the "special" field with the device number, so only
+            // non-device inodes carry it.
+            if (Node.IsInode)
+                Special = Node.LinkCount;
+
             PutBe16(Record, 0, 2);
             PutBe16(Record, 2, Flags);
+            // reserved1 is hl_firstLinkID on indirect nodes: the head of the link chain.
+            PutBe32(Record, 4, Node.IsInode ? Node.FirstLink : 0);
             PutBe32(Record, 8, Node.Cnid);
             uint FCreate = HfsTime(Node.Created, Now);
             uint FModify = HfsTime(Node.Modified, Now);
@@ -642,6 +924,50 @@ namespace NyaFs.Filesystem.Hfs
             PutBe32(Record, 168 + 8, 0);
             PutBe32(Record, 168 + 12, 0);
 
+            return Record;
+        }
+
+        /// <summary>
+        /// Visible hard link record: an empty file with Finder type "hlnk" and creator "hfs+".
+        /// Its "special" field is the inode CNID (hl_linkReference) and the owner/group ids are
+        /// the previous/next CNIDs of the chain (hl_prevLinkID / hl_nextLinkID).
+        /// </summary>
+        private byte[] LinkRecord(Node Node)
+        {
+            var Record = new byte[248];
+            ushort Flags = FlagThreadExists | FlagHasLinkChain;
+
+            PutBe16(Record, 0, 2);
+            PutBe16(Record, 2, Flags);
+            PutBe32(Record, 4, 0);
+            PutBe32(Record, 8, Node.Cnid);
+
+            // fsck.hfsplus requires the creation date of a link to equal the private
+            // directory's (or the root directory's) creation date.
+            uint Created = HfsTime(Node.Created, Now);
+            PutBe32(Record, 12, Created);
+            PutBe32(Record, 16, Created);
+            PutBe32(Record, 20, Created);
+            PutBe32(Record, 24, Created);
+            PutBe32(Record, 28, 0);
+
+            PutBe32(Record, 32, Node.PrevLink);
+            PutBe32(Record, 36, Node.NextLink);
+            Record[40] = 0;
+            Record[41] = 0x02;   // UF_IMMUTABLE, as createindirectlink() sets it in hfs_link.c
+            PutBe16(Record, 42, 0x8000 | 0x124);   // S_IFREG | 0444, the mode Apple gives links
+            PutBe32(Record, 44, Node.LinkReference);
+
+            // Finder info: fdType 'hlnk', fdCreator 'hfs+', fdFlags kHasBeenInited.
+            PutBe32(Record, 48, HardLinkFileType);
+            PutBe32(Record, 52, HardLinkCreator);
+            PutBe16(Record, 56, 0x0100);
+            PutBe32(Record, 60, 0);
+
+            PutBe32(Record, 80, 0);
+            PutBe32(Record, 84, 0);
+
+            // Both forks stay empty: the content lives in the inode file.
             return Record;
         }
 

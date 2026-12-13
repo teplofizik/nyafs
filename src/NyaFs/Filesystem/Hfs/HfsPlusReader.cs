@@ -39,6 +39,23 @@ namespace NyaFs.Filesystem.Hfs
         private const uint CatalogFileId = 4;
         private const uint AttributesFileId = 8;
 
+        /// <summary>
+        /// Private metadata folder that holds the hard link inode files. The on-disk name is
+        /// four U+0000 characters ("\0\0\0\0HFS+ Private Data"): the UTF-8 form of four U+2400
+        /// symbols used by the macOS kernel is converted back to U+0000 when the catalog key is
+        /// built, and fsck.hfsplus/TSK look for the NUL form.
+        /// </summary>
+        private const string PrivateDirName = "\0\0\0\0HFS+ Private Data";
+
+        /// <summary>Alternative spelling of the private folder that some tools write.</summary>
+        private const string PrivateDirNameAlt = "\u2400\u2400\u2400\u2400HFS+ Private Data";
+
+        /// <summary>Apple private attribute that stores the first CNID of a link chain.</summary>
+        private const string FirstLinkXattrName = "com.apple.system.hfs.firstlink";
+
+        private const uint HardLinkFileType = 0x686C6E6B; // 'hlnk'
+        private const uint HardLinkCreator = 0x6866732B;  // 'hfs+'
+
         private sealed class Extent
         {
             public uint Start;
@@ -69,6 +86,18 @@ namespace NyaFs.Filesystem.Hfs
             public Dictionary<string, byte[]> Xattrs;
             public DateTime Created;
             public DateTime Modified;
+
+            /// <summary>Visible "hlnk"/"hfs+" record that only references an inode file.</summary>
+            public bool IsLinkRecord;
+
+            /// <summary>CNID of the inode file a link record points at (hl_linkReference).</summary>
+            public uint LinkReference;
+
+            /// <summary>Number of names that reference the inode (bsdInfo.special.linkCount).</summary>
+            public uint LinkCount = 1;
+
+            /// <summary>Inode file this link record resolves to, when it was found.</summary>
+            public Node LinkTarget;
         }
 
         private sealed class ExtentRecord
@@ -123,7 +152,7 @@ namespace NyaFs.Filesystem.Hfs
 
         public byte[] Read(string Path)
         {
-            var Node = Find(Path);
+            var Node = Resolve(Find(Path));
             if ((Node == null) || Node.IsFolder || (Node.Data == null))
                 return null;
 
@@ -132,7 +161,7 @@ namespace NyaFs.Filesystem.Hfs
 
         public string ReadLink(string Path)
         {
-            var Node = Find(Path);
+            var Node = Resolve(Find(Path));
             if ((Node == null) || ((Node.Mode & FileTypeMask) != FileTypeLink))
                 return null;
 
@@ -142,7 +171,7 @@ namespace NyaFs.Filesystem.Hfs
 
         public DeviceInfo ReadDevice(string Path)
         {
-            var Node = Find(Path);
+            var Node = Resolve(Find(Path));
             if (Node == null)
                 return null;
 
@@ -163,17 +192,20 @@ namespace NyaFs.Filesystem.Hfs
             var Result = new List<FilesystemEntry>();
             foreach (var Child in Node.Children)
             {
+                var Info = Resolve(Child);
                 Result.Add(new FilesystemEntry(
-                    GetItemType(Child),
+                    GetItemType(Info),
                     Combine(Node.Path, Child.Name),
-                    Child.User,
-                    Child.Group,
-                    GetMode(Child),
-                    GetSize(Child))
+                    Info.User,
+                    Info.Group,
+                    GetMode(Info),
+                    GetSize(Info))
                 {
-                    Xattrs = Child.Xattrs,
-                    Created = Child.Created,
-                    Modified = Child.Modified
+                    Xattrs = FilterXattrs(Info.Xattrs),
+                    Created = Info.Created,
+                    Modified = Info.Modified,
+                    InodeId = Info.Cnid,
+                    LinkCount = GetLinkCount(Info)
                 });
             }
             return Result.ToArray();
@@ -270,8 +302,17 @@ namespace NyaFs.Filesystem.Hfs
                 Entries.Add(Node);
             }
 
+            // The "HFS+ Private Data" folder and its inode files are not part of the
+            // visible namespace: it only holds the files behind hard links.
+            Node PrivateDir = FindPrivateDir(Entries);
+
             foreach (var Entry in Entries)
             {
+                if (Entry == PrivateDir)
+                    continue;
+                if ((PrivateDir != null) && (Entry.Parent == PrivateDir.Cnid))
+                    continue;
+
                 if (Entry.Parent == RootFolderId)
                     Attach(Root, Entry);
                 else if (NodesById.TryGetValue(Entry.Parent, out var Parent) && Parent.IsFolder)
@@ -286,6 +327,80 @@ namespace NyaFs.Filesystem.Hfs
                 if (Attributes.TryGetValue(Node.Cnid, out var Xattrs))
                     Node.Xattrs = Xattrs;
             }
+
+            ResolveHardLinks(Entries);
+        }
+
+        private static Node FindPrivateDir(List<Node> Entries)
+        {
+            foreach (var Entry in Entries)
+                if (Entry.IsFolder && (Entry.Parent == RootFolderId) &&
+                    (String.Equals(Entry.Name, PrivateDirName, StringComparison.Ordinal) ||
+                     String.Equals(Entry.Name, PrivateDirNameAlt, StringComparison.Ordinal)))
+                    return Entry;
+
+            return null;
+        }
+
+        /// <summary>
+        /// Point every "hlnk"/"hfs+" link record at the inode file it references, so content,
+        /// metadata, xattrs and timestamps are served from the single inode.
+        /// </summary>
+        private void ResolveHardLinks(List<Node> Entries)
+        {
+            foreach (var Entry in Entries)
+            {
+                if (Entry.IsFolder || !Entry.IsLinkRecord)
+                    continue;
+
+                if (NodesById.TryGetValue(Entry.LinkReference, out var Inode) &&
+                    (Inode != Entry) && !Inode.IsFolder && !Inode.IsLinkRecord)
+                    Entry.LinkTarget = Inode;
+            }
+        }
+
+        /// <summary>Follow a hard link record to its inode; other nodes resolve to themselves.</summary>
+        private static Node Resolve(Node Node) =>
+            ((Node != null) && (Node.LinkTarget != null)) ? Node.LinkTarget : Node;
+
+        private static uint GetLinkCount(Node Node)
+        {
+            if (Node.IsFolder)
+                return 1;
+
+            // An unresolved link record stores the inode CNID in that field, not a count.
+            if (Node.IsLinkRecord)
+                return 1;
+
+            // The field is shared with the device number, so devices never report a count.
+            switch (Node.Mode & FileTypeMask)
+            {
+                case FileTypeChar:
+                case FileTypeBlock:
+                    return 1;
+                default:
+                    return (Node.LinkCount > 0) ? Node.LinkCount : 1;
+            }
+        }
+
+        /// <summary>Drop Apple private attributes (the hard link chain head) from the model.</summary>
+        private static Dictionary<string, byte[]> FilterXattrs(Dictionary<string, byte[]> Xattrs)
+        {
+            if ((Xattrs == null) || (Xattrs.Count == 0))
+                return null;
+
+            Dictionary<string, byte[]> Result = null;
+            foreach (var Xattr in Xattrs)
+            {
+                if (String.Equals(Xattr.Key, FirstLinkXattrName, StringComparison.Ordinal))
+                    continue;
+
+                if (Result == null)
+                    Result = new Dictionary<string, byte[]>(StringComparer.Ordinal);
+                Result[Xattr.Key] = Xattr.Value;
+            }
+
+            return ((Result != null) && (Result.Count > 0)) ? Result : null;
         }
 
         private Node ParseCatalogNode(byte[] Catalog, RecordLocation Record, bool IsFolder)
@@ -341,6 +456,20 @@ namespace NyaFs.Filesystem.Hfs
                 Node.Data = ReadForkDescriptor(Catalog, DataOffset + 88);
                 if ((Node.Mode & FileTypeMask) == 0)
                     Node.Mode |= FileTypeReg;
+
+                // Hard link records are recognised by Finder type/creator; their "special"
+                // field is the CNID of the inode file instead of a link count.
+                uint FdType = ReadBe32(Catalog, DataOffset + 48);
+                uint FdCreator = ReadBe32(Catalog, DataOffset + 52);
+                if ((FdType == HardLinkFileType) && (FdCreator == HardLinkCreator))
+                {
+                    Node.IsLinkRecord = true;
+                    Node.LinkReference = Special;
+                }
+                else
+                {
+                    Node.LinkCount = (Special > 0) ? Special : 1;
+                }
             }
 
             return Node;

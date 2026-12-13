@@ -91,6 +91,12 @@ namespace NyaFs.Filesystem.Ntfs
             public DateTime Created;
             public DateTime Modified;
 
+            /// <summary>First name of an inode; set on every later name that hard links to it.</summary>
+            public Node HardlinkTarget;
+
+            /// <summary>Later names of this inode (empty when the record has a single name).</summary>
+            public readonly List<Node> LinkNames = new();
+
             public bool DataResident;
             public bool HasDataAttribute = true;
             public List<Run> DataRuns;
@@ -231,10 +237,37 @@ namespace NyaFs.Filesystem.Ntfs
             UserNodes.Clear();
             UserNodes.Add(Root);
             Error = null;
-            return CollectDir(Fs.Fs.Root, Root, ref Error);
+            if (!CollectDir(Fs.Fs.Root, Root, new Dictionary<ulong, Node>(), ref Error))
+                return false;
+
+            // Every name of one inode is a FILE_NAME attribute of the same 1 KiB MFT record.
+            // NTFS would need an ATTRIBUTE_LIST beyond that, which the writer does not build.
+            foreach (var Item in UserNodes)
+            {
+                if (Item.LinkNames.Count == 0)
+                    continue;
+
+                int NameBytes = Align8(0x18 + 0x42 + 2 * Item.Name.Length);
+                foreach (var Link in Item.LinkNames)
+                    NameBytes += Align8(0x18 + 0x42 + 2 * Link.Name.Length);
+
+                // Mirror BuildFileData: resident DATA when it fits, otherwise one run.
+                int DataBytes = Align8(0x18 + (Item.Content?.Length ?? 0));
+                if ((0x38 + 96 + NameBytes + DataBytes + 8) > MftRecordSize)
+                    DataBytes = 0x50;
+
+                if ((0x38 + 96 + NameBytes + DataBytes + 8) > MftRecordSize)
+                {
+                    Error = "NTFS: too many hard links for one MFT record: " + Item.Name;
+                    return false;
+                }
+            }
+
+            return true;
         }
 
-        private bool CollectDir(Dir Dir, Node Parent, ref string Error)
+        private bool CollectDir(Dir Dir, Node Parent, Dictionary<ulong, Node> Hardlinks,
+            ref string Error)
         {
             var Names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (var Item in Dir.Items)
@@ -256,6 +289,28 @@ namespace NyaFs.Filesystem.Ntfs
                     return false;
                 }
 
+                // A directory is a single MFT record with one parent: NTFS cannot hard link it.
+                if ((Item.ItemType == FilesystemItemType.Directory) && Item.HardlinkId.HasValue)
+                {
+                    Error = "NTFS hard links of directories are not supported: " + Name;
+                    return false;
+                }
+
+                Node Target = null;
+                if (Item.HardlinkId.HasValue &&
+                    Hardlinks.TryGetValue(Item.HardlinkId.Value, out Node First))
+                {
+                    // A link may only repeat a name of a file from the same tree; an item of an
+                    // other type carrying the same identity is a cross-format target.
+                    if (First.IsDir || (Item.ItemType != FilesystemItemType.File))
+                    {
+                        Error = "NTFS hard link target has a different type: " + Name;
+                        return false;
+                    }
+
+                    Target = First;
+                }
+
                 var Node = new Node
                 {
                     Name = Name,
@@ -266,6 +321,16 @@ namespace NyaFs.Filesystem.Ntfs
                     Modified = Item.Modified
                 };
 
+                if (Target != null)
+                {
+                    // An extra directory entry for an already allocated MFT record: no new
+                    // record, no second copy of the content and no data runs.
+                    Node.HardlinkTarget = Target;
+                    Parent.Children.Add(Node);
+                    Target.LinkNames.Add(Node);
+                    continue;
+                }
+
                 switch (Item.ItemType)
                 {
                     case FilesystemItemType.Directory:
@@ -273,7 +338,7 @@ namespace NyaFs.Filesystem.Ntfs
                         Node.SiAttributes = FileAttributeDirectory;
                         Node.FnAttributes = FileAttributeDirectory;
                         Parent.Children.Add(Node);
-                        if (!CollectDir((Dir)Item, Node, ref Error))
+                        if (!CollectDir((Dir)Item, Node, Hardlinks, ref Error))
                             return false;
                         break;
 
@@ -281,6 +346,8 @@ namespace NyaFs.Filesystem.Ntfs
                     case FilesystemItemType.HardLink:
                         Node.Content = (Item as FsFile)?.Content ?? Array.Empty<byte>();
                         Parent.Children.Add(Node);
+                        if (Item.HardlinkId.HasValue)
+                            Hardlinks[Item.HardlinkId.Value] = Node;
                         break;
 
                     default:
@@ -372,7 +439,13 @@ namespace NyaFs.Filesystem.Ntfs
 
             foreach (var Node in UserNodes)
                 if (!Node.IsDir)
+                {
                     BuildFileData(Node);
+
+                    // The record header keeps the number of names pointing at the record.
+                    if (Node.LinkNames.Count > 0)
+                        Node.Links = (ushort)(1 + Node.LinkNames.Count);
+                }
 
             BuildDirectoryIndex(UserRoot);
             foreach (var Node in UserNodes)
@@ -433,9 +506,16 @@ namespace NyaFs.Filesystem.Ntfs
             byte[] Content = Node.Content ?? Array.Empty<byte>();
             Node.DataSize = (ulong)Content.Length;
 
+            // Every name of the inode contributes one more FILE_NAME attribute to this record.
             int FnLength = Align8(0x18 + 0x42 + 2 * Node.Name.Length);
+            foreach (var Link in Node.LinkNames)
+                FnLength += Align8(0x18 + 0x42 + 2 * Link.Name.Length);
+
             int ResidentLength = Align8(0x18 + Content.Length);
             bool Fits = 0x38 + 96 + FnLength + ResidentLength + 8 <= MftRecordSize;
+            if (!Fits && (0x38 + 96 + FnLength + 0x50 + 8 > MftRecordSize))
+                throw new InvalidOperationException(
+                    "NTFS: too many hard links for one MFT record: " + Node.Name);
 
             if ((Content.Length == 0) || Fits)
             {
@@ -603,15 +683,17 @@ namespace NyaFs.Filesystem.Ntfs
 
         private IndexItem ItemFor(Node Dir, Node Child)
         {
-            bool NoUnnamedData = (Child.Record == 8) || (Child.Record == 9);
+            // A hard linked name points at the record, sizes and attributes of the first name.
+            var Target = Child.HardlinkTarget ?? Child;
+            bool NoUnnamedData = (Target.Record == 8) || (Target.Record == 9);
             return new IndexItem
             {
                 Name = Child.Name,
-                Ref = Child.Ref,
+                Ref = Target.Ref,
                 Key = BuildFileName(Dir.Ref, Child.Name,
-                    NoUnnamedData ? 0 : Child.AllocatedSize,
-                    (Child.IsDir || NoUnnamedData) ? 0 : Child.DataSize, Child.FnAttributes,
-                    NodeFileTime(Child, true), NodeFileTime(Child, false))
+                    NoUnnamedData ? 0 : Target.AllocatedSize,
+                    (Target.IsDir || NoUnnamedData) ? 0 : Target.DataSize, Target.FnAttributes,
+                    NodeFileTime(Target, true), NodeFileTime(Target, false))
             };
         }
 
@@ -898,6 +980,17 @@ namespace NyaFs.Filesystem.Ntfs
                     BuildFileName(ParentRef, FnName,
                         Node.AllocatedSize, Node.IsDir ? 0 : Node.DataSize,
                         Node.FnAttributes, Created, Modified)));
+
+                // Hard links: one FILE_NAME attribute per extra parent/name pair, all inside the
+                // same record. The record's timestamps and data stay those of the first name.
+                foreach (var Link in Node.LinkNames)
+                {
+                    var LinkParent = Link.Parent?.Ref ?? ParentRef;
+                    Attributes.Add(Resident(AttrFileName, null,
+                        BuildFileName(LinkParent, Link.Name,
+                            Node.AllocatedSize, Node.DataSize,
+                            Node.FnAttributes, Created, Modified)));
+                }
             }
 
             if (Node.Placeholder)

@@ -37,6 +37,12 @@ namespace NyaFs.Filesystem.Ntfs
             public ulong InitSize;
         }
 
+        private sealed class NameInfo
+        {
+            public ulong Parent;
+            public string Name;
+        }
+
         private sealed class RecordInfo
         {
             public ulong Index;
@@ -45,6 +51,12 @@ namespace NyaFs.Filesystem.Ntfs
             public ulong Parent;
             public string Name;
             public string LongName;
+
+            /// <summary>
+            /// Names of this MFT record that become directory entries (one per FILE_NAME
+            /// attribute). Several names mean the record is hard linked; seam of the link.
+            /// </summary>
+            public readonly List<NameInfo> Names = new List<NameInfo>();
         }
 
         private sealed class Node
@@ -67,6 +79,7 @@ namespace NyaFs.Filesystem.Ntfs
         private readonly Dictionary<ulong, RecordInfo> Info = new Dictionary<ulong, RecordInfo>();
         private readonly Dictionary<string, Node> Nodes = new Dictionary<string, Node>(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<ulong, Node> NodesById = new Dictionary<ulong, Node>();
+        private readonly Dictionary<ulong, Node> DirNodes = new Dictionary<ulong, Node>();
         private Node Root;
 
         public long VolumeBytes => Data.Length;
@@ -159,6 +172,13 @@ namespace NyaFs.Filesystem.Ntfs
                     Entry.Created = FromFileTime(Created);
                 }
 
+                // NTFS has no link count field: the number of visible FILE_NAME attributes of the
+                // record is the number of names pointing at it. Directories can never be linked.
+                Entry.InodeId = Child.Info.Index;
+                if ((Child.Type != FilesystemItemType.Directory) && (Child.Info.Names != null) &&
+                    (Child.Info.Names.Count > 1))
+                    Entry.LinkCount = (uint)Child.Info.Names.Count;
+
                 Result.Add(Entry);
             }
             return Result.ToArray();
@@ -220,19 +240,32 @@ namespace NyaFs.Filesystem.Ntfs
                 if (Names.Count == 0)
                     continue;
 
-                var Preferred = Names[0];
-                foreach (var N in Names)
+                // Namespace 2 is the DOS 8.3 alias of another FILE_NAME attribute stored on
+                // the same record. It is not a second directory entry and must not inflate the
+                // link count. A record with only DOS names (broken vendor images) keeps them.
+                var Visible = Names.FindAll(N => N.Namespace != 2);
+                if (Visible.Count == 0)
+                    Visible = Names;
+
+                foreach (var N in Visible)
                 {
-                    if ((N.Namespace == 1) || (N.Namespace == 3) || (N.Namespace == 0))
-                    {
-                        Preferred = N;
-                        break;
-                    }
+                    if (InfoItem.Names.Exists(X => (X.Parent == N.Parent) &&
+                        String.Equals(X.Name, N.Name, StringComparison.OrdinalIgnoreCase)))
+                        continue;
+
+                    InfoItem.Names.Add(new NameInfo { Parent = N.Parent, Name = N.Name });
                 }
+
+                if (InfoItem.Names.Count == 0)
+                    continue;
+
+                int PreferredIndex = Visible.FindIndex(N =>
+                    (N.Namespace == 1) || (N.Namespace == 3) || (N.Namespace == 0));
+                var Preferred = PreferredIndex >= 0 ? Visible[PreferredIndex] : Visible[0];
 
                 InfoItem.Name = Preferred.Name;
                 InfoItem.Parent = Preferred.Parent;
-                var LongName = Names.Find(N => N.Namespace == 1);
+                var LongName = Visible.Find(N => N.Namespace == 1);
                 InfoItem.LongName = LongName.Name ?? Preferred.Name;
                 Info[I] = InfoItem;
                 Candidates.Add(InfoItem);
@@ -243,53 +276,102 @@ namespace NyaFs.Filesystem.Ntfs
             Root.Type = FilesystemItemType.Directory;
             Nodes[""] = Root;
             NodesById[5] = Root;
+            DirNodes[5] = Root;
+
+            // Directories are never hard linked, but a record may still be listed before its
+            // parent; attaching every directory first gives files a complete parent chain.
+            foreach (var C in Candidates)
+                if (C.Directory && (C.Index != 5))
+                    AttachDirectory(C.Index, new HashSet<ulong>());
 
             foreach (var C in Candidates)
             {
-                if ((C.Index == 5) || (C.Name.Length == 0) || C.Name.StartsWith("$", StringComparison.Ordinal))
+                if ((C.Index == 5) || C.Directory)
                     continue;
 
-                Attach(C, new HashSet<ulong>());
+                foreach (var N in C.Names)
+                    AttachName(C, N);
             }
         }
 
-        private Node Attach(RecordInfo C, HashSet<ulong> Visiting)
+        /// <summary>
+        /// Attaches one directory record (all of its names) to its parent and returns the first
+        /// attached node. A malformed parent cycle ends the recursion instead of looping.
+        /// </summary>
+        private Node AttachDirectory(ulong Index, HashSet<ulong> Visiting)
         {
-            if (NodesById.TryGetValue(C.Index, out Node Existing))
+            if (Index == 5)
+                return Root;
+            if (DirNodes.TryGetValue(Index, out Node Existing))
                 return Existing;
-            if (!Visiting.Add(C.Index))
+            if (!Info.TryGetValue(Index, out RecordInfo C) || !C.Directory)
+                return null;
+            if (!Visiting.Add(Index))
                 return null;
 
             try
             {
-                if (!Info.TryGetValue(C.Parent, out RecordInfo Parent))
-                    return null;
+                foreach (var N in C.Names)
+                {
+                    if ((N.Name.Length == 0) || N.Name.StartsWith("$", StringComparison.Ordinal))
+                        continue;
 
-                Node ParentNode;
-                if (C.Parent == 5)
-                    ParentNode = Root;
-                else
-                    ParentNode = Attach(Parent, Visiting);
+                    var ParentNode = AttachDirectory(N.Parent, Visiting);
+                    if ((ParentNode == null) || (ParentNode.Type != FilesystemItemType.Directory))
+                        continue;
 
-                if ((ParentNode == null) || (ParentNode.Type != FilesystemItemType.Directory))
-                    return null;
+                    string Path = Combine(ParentNode.Path, N.Name);
+                    if (Nodes.ContainsKey(Path))
+                        continue;
 
-                string Path = Combine(ParentNode.Path, C.Name);
-                if (Nodes.ContainsKey(Path))
-                    return null;
+                    var Node = CreateNode(Index, Path);
+                    Node.Name = N.Name;
+                    Node.Type = FilesystemItemType.Directory;
+                    ParentNode.Children.Add(Node);
+                    Nodes[Path] = Node;
+                    if (!NodesById.ContainsKey(Index))
+                        NodesById[Index] = Node;
+                    if (!DirNodes.ContainsKey(Index))
+                        DirNodes[Index] = Node;
+                }
 
-                var Node = CreateNode(C.Index, Path);
-                Node.Name = C.Name;
-                Node.Type = C.Directory ? FilesystemItemType.Directory : FilesystemItemType.File;
-                ParentNode.Children.Add(Node);
-                Nodes[Path] = Node;
-                NodesById[C.Index] = Node;
-                return Node;
+                return DirNodes.TryGetValue(Index, out Node Result) ? Result : null;
             }
             finally
             {
-                Visiting.Remove(C.Index);
+                Visiting.Remove(Index);
             }
+        }
+
+        /// <summary>
+        /// Adds one directory entry for a file record. Every FILE_NAME attribute of the record
+        /// becomes its own entry, so hard linked names resolve to the same MFT record.
+        /// </summary>
+        private void AttachName(RecordInfo C, NameInfo N)
+        {
+            if ((N.Name.Length == 0) || N.Name.StartsWith("$", StringComparison.Ordinal))
+                return;
+
+            Node ParentNode;
+            if (N.Parent == 5)
+                ParentNode = Root;
+            else
+                ParentNode = DirNodes.TryGetValue(N.Parent, out Node D) ? D : null;
+
+            if ((ParentNode == null) || (ParentNode.Type != FilesystemItemType.Directory))
+                return;
+
+            string Path = Combine(ParentNode.Path, N.Name);
+            if (Nodes.ContainsKey(Path))
+                return;
+
+            var Node = CreateNode(C.Index, Path);
+            Node.Name = N.Name;
+            Node.Type = FilesystemItemType.File;
+            ParentNode.Children.Add(Node);
+            Nodes[Path] = Node;
+            if (!NodesById.ContainsKey(C.Index))
+                NodesById[C.Index] = Node;
         }
 
         private Node CreateNode(ulong Index, string Path) =>

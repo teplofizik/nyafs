@@ -23,6 +23,11 @@ namespace NyaFs.Filesystem.Apfs
         public ushort Mode;
         public uint Uid;
         public uint Gid;
+        /// <summary>
+        /// <c>nchildren_or_nlink</c>: the child count for directories, the hard link
+        /// count for every other type.  Directories are never hard linked.
+        /// </summary>
+        public uint LinkCount;
         public long Size;
         public uint Rdev;
         public bool HasRdev;
@@ -786,6 +791,17 @@ namespace NyaFs.Filesystem.Apfs
                 : ("apfs:" + Id.ToString());
         }
 
+        /// <summary>
+        /// Inode identity reported to the universal model.  Hard links keep one inode but
+        /// get several directory records, so every name of an inode reports the same id
+        /// (and the inode link count).  Inode numbers are per volume, therefore the
+        /// volume index is mixed in when the container exposes several volumes.
+        /// </summary>
+        private ulong InodeIdentity(int VolumeIndex, ulong Ino) =>
+            MultiVolume
+                ? (((ulong)(uint)(VolumeIndex + 1) << 48) | (Ino & 0x0000FFFFFFFFFFFFUL))
+                : Ino;
+
         // ---------------------------------------------------------- single volume
 
         /// <summary>APFS volume state: one catalog tree per volume.</summary>
@@ -1026,6 +1042,7 @@ namespace NyaFs.Filesystem.Apfs
                     ModTime = (long)ApfsUtil.ReadU64(Val, 0x18),
                     Uid = ApfsUtil.ReadU32(Val, 0x48),
                     Gid = ApfsUtil.ReadU32(Val, 0x4C),
+                    LinkCount = ApfsUtil.ReadU32(Val, 0x38),
                     Mode = ApfsUtil.ReadU16(Val, 0x50)
                 };
 
@@ -1305,6 +1322,13 @@ namespace NyaFs.Filesystem.Apfs
                 uint Size = (uint)Math.Min(Math.Max(Inode.Size, 0), (long)uint.MaxValue);
                 var Result = new FilesystemEntry(Type, ChildPath, Inode.Uid, Inode.Gid,
                     (uint)(Inode.Mode & 0xFFF), Size);
+
+                // Hard links: several directory records resolve to one inode.  Directories
+                // store their child count in the same field and are never hard linked.
+                Result.InodeId = Owner.InodeIdentity(Index, Inode.Id);
+                Result.LinkCount = Inode.IsDirectory
+                    ? 1u
+                    : Math.Max(1u, Inode.LinkCount);
 
                 if (Inode.ModTime != 0)
                     Result.Modified = ApfsUtil.FromNanos(Inode.ModTime);

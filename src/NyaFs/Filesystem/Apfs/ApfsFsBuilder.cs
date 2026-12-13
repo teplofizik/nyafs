@@ -23,10 +23,12 @@ namespace NyaFs.Filesystem.Apfs
     /// inline extended attributes and extended attributes stored as data
     /// streams.  With <see cref="ApfsFsBuilder"/>'s split-volume mode every
     /// direct child directory of the universal root becomes a separate volume.
-    /// Snapshots, clones, encryption and hard link identity are not
-    /// implemented.
+    /// Hard links (one inode, several directory records, sibling link and
+    /// sibling map records) are supported for every non-directory type.
+    /// Snapshots, clones and encryption are not implemented.
     /// </summary>
-    public sealed class ApfsFsBuilder : IFilesystemBuilder, IXattrBuilder, IFilesystemTimeBuilder
+    public sealed class ApfsFsBuilder : IFilesystemBuilder, IXattrBuilder, IFilesystemTimeBuilder,
+        IFilesystemHardlinkBuilder
     {
         public const int BlockSize = 4096;
 
@@ -98,6 +100,8 @@ namespace NyaFs.Filesystem.Apfs
         private const ulong DstreamType = 6;
         private const ulong ExtentType = 8;
         private const ulong DirRecType = 9;
+        private const ulong SiblingLinkType = 5;
+        private const ulong SiblingMapType = 12;
 
         private const string SymlinkXattr = "com.apple.fs.symlink";
 
@@ -152,6 +156,19 @@ namespace NyaFs.Filesystem.Apfs
                 new SortedDictionary<string, byte[]>(StringComparer.Ordinal);
             public readonly List<Extent> Extents = new List<Extent>();
             public readonly List<XattrStream> XattrStreams = new List<XattrStream>();
+
+            /// <summary>
+            /// Shared inode model for an additional hard link name; <c>null</c> for the
+            /// first name of every inode.  A link name owns no inode/data/xattr records:
+            /// the catalog only gets one more directory record pointing at the inode.
+            /// </summary>
+            public Node LinkTarget;
+
+            /// <summary>Sibling link id (0 while the inode has a single name).</summary>
+            public ulong SiblingId;
+
+            /// <summary>Additional names of this inode, in the order they were linked.</summary>
+            public readonly List<Node> ExtraNames = new List<Node>();
 
             public bool IsDirectory => (Mode & 0xF000) == SIfDir;
             public bool IsRegular => (Mode & 0xF000) == SIfReg;
@@ -554,6 +571,81 @@ namespace NyaFs.Filesystem.Apfs
             AddNode(Vol, Relative, User, Group, (ushort)(SIfSock | (Mode & 0xFFF)));
         }
 
+        /// <summary>
+        /// Add another directory record for an inode that has already been written.
+        ///
+        /// APFS keeps one inode for all names of a file: no second inode, data stream, extent
+        /// set or attribute set is allocated.  Every name gets a directory record with its own
+        /// parent/name key and a sibling link id, and the inode gets one sibling link record
+        /// per name plus one sibling map record per sibling id (the
+        /// <c>APFS_FEATURE_HARDLINK_MAP_RECORDS</c> feature this builder always advertises).
+        /// The inode's <c>nchildren_or_nlink</c> ends up as the number of names.
+        /// </summary>
+        public void HardLink(string Path, string TargetPath, uint User, uint Group, uint Mode)
+        {
+            string Norm = NormPath(Path);
+
+            var Vol = VolumeForItem(Path, out string Relative);
+            if (Vol == null)
+                return;
+
+            string TargetNorm = NormPath(TargetPath);
+            var TargetVol = VolumeForItem(TargetPath, out string TargetRelative);
+            if (TargetVol == null)
+                return;
+
+            if (!ReferenceEquals(Vol, TargetVol))
+                throw new ArgumentException(
+                    $"APFS: hard link '{Norm}' cannot point at '{TargetNorm}' in another volume");
+
+            if (!Vol.ByPath.TryGetValue(NormPath(TargetRelative), out Node Target))
+                throw new ArgumentException($"APFS: hard link target '{TargetNorm}' does not exist");
+
+            // A target that is itself a link name resolves to the shared inode model.
+            while (Target.LinkTarget != null)
+                Target = Target.LinkTarget;
+
+            if (Target.IsDirectory)
+                throw new ArgumentException(
+                    $"APFS: directory '{TargetNorm}' cannot be hard linked");
+
+            string TargetPathNorm = NormPath(Relative);
+            if (Vol.ByPath.ContainsKey(TargetPathNorm))
+                throw new ArgumentException(
+                    $"APFS: hard link name '{Norm}' already exists");
+
+            string ParentPath = GetParent(TargetPathNorm);
+            if (!Vol.ByPath.TryGetValue(ParentPath, out Node Parent) || !Parent.IsDirectory)
+                throw new InvalidOperationException(
+                    $"APFS: no parent directory ('{ParentPath}') for hard link '{Norm}'");
+
+            // Sibling ids come from the inode pool, and the primary link must own the lowest
+            // one (apfsck compares the inode name against the first sibling), so the primary id
+            // is handed out when the first extra name appears.
+            if (Target.SiblingId == 0)
+                Target.SiblingId = Vol.NextIno++;
+
+            var Item = new Node
+            {
+                Ino = Target.Ino,
+                ParentIno = Parent.Ino,
+                Name = GetName(TargetPathNorm),
+                Path = TargetPathNorm,
+                Uid = Target.Uid,
+                Gid = Target.Gid,
+                Mode = Target.Mode,
+                Link = Target.Link,
+                Rdev = Target.Rdev,
+                HasRdev = Target.HasRdev,
+                LinkTarget = Target,
+                SiblingId = Vol.NextIno++
+            };
+
+            Parent.Children.Add(Item);
+            Vol.ByPath[Item.Path] = Item;
+            Target.ExtraNames.Add(Item);
+        }
+
         public void Xattr(string Path, string Name, byte[] Value)
         {
             string Norm = NormPath(Path);
@@ -584,6 +676,10 @@ namespace NyaFs.Filesystem.Apfs
                 Fail($"APFS extended attribute target '{Path}' is missing");
                 return;
             }
+
+            // Attributes belong to the inode, not to one of its hard link names.
+            while (Item.LinkTarget != null)
+                Item = Item.LinkTarget;
 
             Item.Xattrs[Name ?? ""] = Value ?? new byte[0];
         }
@@ -711,10 +807,10 @@ namespace NyaFs.Filesystem.Apfs
 
         private void Populate(NyaFs.ImageFormat.Elements.Fs.LinuxFilesystem Fs)
         {
-            WalkDirectory(Fs.Fs.Root);
+            WalkDirectory(Fs.Fs.Root, new Dictionary<ulong, string>());
         }
 
-        private void WalkDirectory(Universal.Items.Dir Dir)
+        private void WalkDirectory(Universal.Items.Dir Dir, Dictionary<ulong, string> Hardlinks)
         {
             Directory(Dir.Filename, Dir.User, Dir.Group, Dir.Mode);
             foreach (var X in Dir.Xattrs)
@@ -722,10 +818,29 @@ namespace NyaFs.Filesystem.Apfs
 
             foreach (var Item in Dir.Items)
             {
+                if ((Item.ItemType == FilesystemItemType.Directory) && Item.HardlinkId.HasValue)
+                {
+                    Fail($"APFS hard link '{Item.Filename}' cannot point at a directory");
+                    continue;
+                }
+
+                // Hard links: the first name writes the inode, every later name only adds a
+                // directory record (same contract as the universal writer).
+                if ((Item.ItemType != FilesystemItemType.Directory) && Item.HardlinkId.HasValue)
+                {
+                    if (Hardlinks.TryGetValue(Item.HardlinkId.Value, out string FirstPath))
+                    {
+                        HardLink(Item.Filename, FirstPath, Item.User, Item.Group, Item.Mode);
+                        continue;
+                    }
+
+                    Hardlinks[Item.HardlinkId.Value] = Item.Filename;
+                }
+
                 switch (Item.ItemType)
                 {
                     case FilesystemItemType.Directory:
-                        WalkDirectory(Item as Universal.Items.Dir);
+                        WalkDirectory(Item as Universal.Items.Dir, Hardlinks);
                         break;
                     case FilesystemItemType.File:
                         File(Item.Filename, (Item as Universal.Items.File).Content,
@@ -992,12 +1107,33 @@ namespace NyaFs.Filesystem.Apfs
             return Val;
         }
 
-        private byte[] DrecValue(ulong Child, ushort Type)
+        /// <summary>
+        /// A directory record value.  Names of a hard-linked inode carry a
+        /// <c>APFS_DREC_EXT_TYPE_SIBLING_ID</c> extended field (one 64-bit sibling link id),
+        /// which is what ties the names of one inode together on disk.
+        /// </summary>
+        private byte[] DrecValue(ulong Child, ushort Type, ulong SiblingId)
         {
-            var Val = new byte[18];
+            if (SiblingId == 0)
+            {
+                var Plain = new byte[18];
+                PutU64(Plain, 0, Child);
+                PutU64(Plain, 8, BuildTime);
+                PutU16(Plain, 16, Type);
+                return Plain;
+            }
+
+            // apfs_drec_val (18 bytes) + xf blob (4 bytes) + one xfield (4 bytes) + id (8 bytes).
+            var Val = new byte[34];
             PutU64(Val, 0, Child);
             PutU64(Val, 8, BuildTime);
             PutU16(Val, 16, Type);
+            PutU16(Val, 18, 1);                     // xf_num_exts
+            PutU16(Val, 20, 8);                     // xf_used_data
+            Val[22] = 1;                            // APFS_DREC_EXT_TYPE_SIBLING_ID
+            Val[23] = 0;                            // x_flags
+            PutU16(Val, 24, 8);                     // x_size
+            PutU64(Val, 26, SiblingId);
             return Val;
         }
 
@@ -1318,7 +1454,9 @@ namespace NyaFs.Filesystem.Apfs
                 foreach (var C in N.Children)
                 {
                     Nodes.Add(C);
-                    if (C.IsRegular)
+                    // Extra hard link names share the inode of their target: no data blocks,
+                    // no data stream and no inode of their own.
+                    if ((C.LinkTarget == null) && C.IsRegular)
                         Files.Add(C);
                     Queue.Enqueue(C);
                 }
@@ -1350,6 +1488,9 @@ namespace NyaFs.Filesystem.Apfs
             foreach (var N in Nodes)
             {
                 N.XattrStreams.Clear();
+                if (N.LinkTarget != null)
+                    continue;                   // attributes belong to the shared inode
+
                 foreach (var X in N.Xattrs)
                 {
                     if (!XattrUsesStream(X.Key, X.Value))
@@ -1497,6 +1638,8 @@ namespace NyaFs.Filesystem.Apfs
             {
                 if (ReferenceEquals(N, V.Root) || ReferenceEquals(N, V.Private))
                     continue;
+                if (N.LinkTarget != null)
+                    continue;                   // a name, not an inode
 
                 if (N.IsRegular)
                     V.NumFiles++;
@@ -1563,6 +1706,26 @@ namespace NyaFs.Filesystem.Apfs
 
             var Seen = new HashSet<string>(StringComparer.Ordinal);
             var All = CollectNodes(V);
+            var Inodes = new Dictionary<ulong, Node>();
+            foreach (var N in All)
+            {
+                if (N.LinkTarget != null)
+                {
+                    if (N.LinkTarget.IsDirectory || (N.LinkTarget.Ino != N.Ino))
+                    {
+                        Error = $"APFS hard link '{N.Path}' does not point at a file inode";
+                        return false;
+                    }
+                }
+                else if (Inodes.ContainsKey(N.Ino))
+                {
+                    Error = $"APFS inode number {N.Ino} is used by two objects";
+                    return false;
+                }
+                else
+                    Inodes[N.Ino] = N;
+            }
+
             foreach (var N in All)
             {
                 if (!Seen.Add(N.Path))
@@ -1659,15 +1822,27 @@ namespace NyaFs.Filesystem.Apfs
 
         private void AddNodeRecords(List<Rec> Res, Node Item, ulong Parent, Dictionary<Extent, Rec> ExtentRecs)
         {
+            // An extra hard link name owns no records of its own: its directory record was
+            // added by the parent and points at the shared inode.
+            if (Item.LinkTarget != null)
+                return;
+
             Res.Add(new Rec
             {
                 Order = new Order { Id = Item.Ino, Type = InodeType, Number = 0 },
                 Key = InodeKey(Item.Ino),
                 Value = InodeValue(Item, Parent,
-                    Item.IsDirectory ? (uint)Item.Children.Count : 1u)
+                    Item.IsDirectory ? (uint)Item.Children.Count : (uint)(1 + Item.ExtraNames.Count))
             });
 
             AddXattrs(Res, Item, ExtentRecs);
+
+            if (!Item.IsDirectory && (Item.SiblingId != 0))
+            {
+                AddSiblingRecords(Res, Item, Parent, Item.Name, Item.SiblingId);
+                foreach (var Link in Item.ExtraNames)
+                    AddSiblingRecords(Res, Item, Link.ParentIno, Link.Name, Link.SiblingId);
+            }
 
             if (Item.IsRegular)
             {
@@ -1703,6 +1878,34 @@ namespace NyaFs.Filesystem.Apfs
                 AddNodeRecords(Res, Child, Item.Ino, ExtentRecs);
         }
 
+        /// <summary>
+        /// One sibling link record (inode, sibling id) and the sibling map record
+        /// (sibling id -> inode) for a single name of a hard-linked inode.
+        /// </summary>
+        private void AddSiblingRecords(List<Rec> Res, Node Inode, ulong Parent, string Name,
+            ulong SiblingId)
+        {
+            var NameBytes = Encoding.UTF8.GetBytes(Name);
+            var Value = new byte[10 + NameBytes.Length + 1];
+            PutU64(Value, 0, Parent);
+            PutU16(Value, 8, (ushort)(NameBytes.Length + 1));
+            Array.Copy(NameBytes, 0, Value, 10, NameBytes.Length);
+
+            Res.Add(new Rec
+            {
+                Order = new Order { Id = Inode.Ino, Type = SiblingLinkType, Number = SiblingId },
+                Key = Concat(U64((SiblingLinkType << 60) | Inode.Ino), U64(SiblingId)),
+                Value = Value
+            });
+
+            Res.Add(new Rec
+            {
+                Order = new Order { Id = SiblingId, Type = SiblingMapType, Number = 0 },
+                Key = U64((SiblingMapType << 60) | SiblingId),
+                Value = U64(Inode.Ino)
+            });
+        }
+
         private Rec DrecRecord(ulong Parent, string Name, Node Child)
         {
             var Key = DrecKey(Parent, Name);
@@ -1716,7 +1919,7 @@ namespace NyaFs.Filesystem.Apfs
                     Name = Encoding.UTF8.GetBytes(Name)
                 },
                 Key = Key,
-                Value = DrecValue(Child.Ino, (ushort)TypeNibble(Child))
+                Value = DrecValue(Child.Ino, (ushort)TypeNibble(Child), Child.SiblingId)
             };
         }
 

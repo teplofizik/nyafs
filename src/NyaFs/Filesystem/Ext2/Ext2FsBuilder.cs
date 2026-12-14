@@ -273,9 +273,7 @@ namespace NyaFs.Filesystem.Ext2
 
             foreach (var D in Dirs)
             {
-                var Content = D.Content;
-                FinalizeDirectoryContent(D.Node, Content);
-                SetNodeBlockContent(D.Node, Content);
+                StoreDirectoryContent(D);
                 D.Node.LinksCount = Convert.ToUInt32(D.Entries.Count(E => GetINode(E.INode).FsNodeType == Universal.Types.FilesystemItemType.Directory));
             }
 
@@ -286,6 +284,17 @@ namespace NyaFs.Filesystem.Ext2
                 Output.Flush();
             else
                 CopyTo(Output);
+        }
+
+        /// <summary>
+        /// Write the payload of a directory. The default packs the entries into filesystem
+        /// blocks; ext4 overrides this to keep small directories inline in the inode.
+        /// </summary>
+        private protected virtual void StoreDirectoryContent(BuilderDirectory D)
+        {
+            var Content = D.Content;
+            FinalizeDirectoryContent(D.Node, Content);
+            SetNodeBlockContent(D.Node, Content);
         }
 
         /// <summary>
@@ -415,7 +424,8 @@ namespace NyaFs.Filesystem.Ext2
             {
                 var N = CreateNewINode(Types.ExtINodeType.BLOCK, User, Group, Mode);
                 //Log.Write(0, $"INode {N.Index}: {N.FsNodeType} offset {N.getOffset():x08} {Path}");
-                N.Block[0] = (Major & 0xFF) | ((Minor & 0xFF) << 8);
+                // ext2/3/4 store device numbers with old_encode_dev: (major << 8) | minor
+                N.UpdateBlockByIndex(0, ((Major & 0xFFF) << 8) | (Minor & 0xFF));
                 return N;
             });
         }
@@ -435,7 +445,8 @@ namespace NyaFs.Filesystem.Ext2
             {
                 var N = CreateNewINode(Types.ExtINodeType.CHAR, User, Group, Mode);
                 //Log.Write(0, $"INode {N.Index}: {N.FsNodeType} offset {N.getOffset():x08} {Path}");
-                N.Block[0] = (Major & 0xFF) | ((Minor & 0xFF) << 8);
+                // ext2/3/4 store device numbers with old_encode_dev: (major << 8) | minor
+                N.UpdateBlockByIndex(0, ((Major & 0xFFF) << 8) | (Minor & 0xFF));
                 return N;
             });
         }
@@ -964,7 +975,7 @@ namespace NyaFs.Filesystem.Ext2
             D[O + 3] = (byte)(V >> 24);
         }
 
-        class BuilderDirectory
+        internal class BuilderDirectory
         {
             public Types.ExtINode Node;
             public string Path;

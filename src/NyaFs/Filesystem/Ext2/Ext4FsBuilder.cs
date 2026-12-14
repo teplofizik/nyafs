@@ -28,11 +28,13 @@ namespace NyaFs.Filesystem.Ext2
         const uint INCOMPAT_EXTENTS = 0x0040;
         const uint INCOMPAT_64BIT = 0x0080;
         const uint INCOMPAT_CSUM_SEED = 0x2000;
+        const uint INCOMPAT_INLINE_DATA = 0x8000;
 
         const uint RO_COMPAT_EXTRA_ISIZE = 0x0040;
         const uint RO_COMPAT_METADATA_CSUM = 0x0400;
 
         const uint EXT4_EXTENTS_FL = 0x80000;
+        const uint EXT4_INLINE_DATA_FL = 0x10000000;
 
         const uint EXT4_INODE_SIZE = 256;
         const uint EXT4_GROUP_DESC_SIZE = 64;
@@ -46,16 +48,42 @@ namespace NyaFs.Filesystem.Ext2
 
         const int DIRENT_TAIL_SIZE = 12;     // ext4_dir_entry_tail
 
-        public Ext4FsBuilder(uint DiskBlockSize) : this(DiskBlockSize, new MemoryStore(DiskBlockSize))
+        const int XATTR_IBODY_HEADER = 4;    // struct ext4_xattr_ibody_header
+        const int XATTR_INDEX_SYSTEM = 7;    // EXT4_XATTR_INDEX_SYSTEM
+        const uint XATTR_MAGIC = 0xEA020000; // EXT4_XATTR_MAGIC
+
+        /// <summary>
+        /// Store small files and directories inside the inode (INCOMPAT_INLINE_DATA).
+        /// When false the feature bit is absent and the output is byte-identical to the
+        /// classic ext4 layout.
+        /// </summary>
+        public bool InlineData { get; }
+
+        public Ext4FsBuilder(uint DiskBlockSize) : this(DiskBlockSize, new MemoryStore(DiskBlockSize), false)
         {
         }
 
-        public Ext4FsBuilder(uint DiskBlockSize, IRandomAccessStore Store) : base(DiskBlockSize, Store)
+        public Ext4FsBuilder(uint DiskBlockSize, bool InlineData) : this(DiskBlockSize, new MemoryStore(DiskBlockSize), InlineData)
+        {
+        }
+
+        public Ext4FsBuilder(uint DiskBlockSize, IRandomAccessStore Store) : this(DiskBlockSize, Store, false)
+        {
+        }
+
+        public Ext4FsBuilder(uint DiskBlockSize, IRandomAccessStore Store, bool InlineData) : base(DiskBlockSize, Store)
         {
             // Features that affect the on-disk layout are supplied through the virtual hooks so
             // that the block groups are laid out with the ext4 geometry from the first block.
             Superblock.MinExtraIsize = EXT4_MIN_EXTRA_ISIZE;
             Superblock.WantExtraIsize = EXT4_MIN_EXTRA_ISIZE;
+
+            // INCOMPAT_INLINE_DATA does not change the geometry, so it can be applied after the
+            // groups have been laid out (the backup superblocks are copied from the primary one
+            // at the end of the build).
+            this.InlineData = InlineData;
+            if (InlineData)
+                Superblock.FeatureIncompatible |= INCOMPAT_INLINE_DATA;
         }
 
         // ---- modern ext4 geometry/features ----
@@ -379,6 +407,220 @@ namespace NyaFs.Filesystem.Ext2
 
                 BG.Checksum = Crc & 0xFFFF;
             }
+        }
+
+        // ---- inline data (INCOMPAT_INLINE_DATA) ----
+
+        /// <summary>
+        /// Bytes available for the `system.data` inode-body xattr value (the inline data tail).
+        /// Mirrors ext4 get_max_inline_xattr_value_size(): the inode body space left after
+        /// i_extra_isize, minus the xattr header, the system.data entry itself (16-byte header +
+        /// the 4-byte name, 4-byte aligned) and the 4-byte gap ext4 keeps before the value.
+        /// With 256-byte inodes and i_extra_isize = 0x20 this is 68, i.e. 128 bytes of payload.
+        /// </summary>
+        internal int InlineValueCapacity
+        {
+            get
+            {
+                if (INodeSize <= 0xA4)
+                    return 0;
+
+                int First = 0x80 + Convert.ToInt32(EXT4_MIN_EXTRA_ISIZE) + XATTR_IBODY_HEADER;
+                int Space = Convert.ToInt32(INodeSize) - First;
+                int Entry = 16 + ((4 + 3) & ~3);          // struct ext4_xattr_entry + "data"
+                int Free = Space - Entry - 3 - 4;         // EXT4_XATTR_ROUND and the 4-byte gap
+                int Value = (Free + 3) & ~3;              // EXT4_XATTR_SIZE rounds up
+
+                return (Value > 0) ? Value : 0;
+            }
+        }
+
+        /// <summary>Largest payload that still fits into one inode.</summary>
+        internal int InlineCapacity => INLINE_DATA_SIZE + InlineValueCapacity;
+
+        /// <summary>
+        /// Store a regular file payload. Small files go into the inode itself (i_block plus the
+        /// system.data xattr value); larger ones use the regular extent layout.
+        /// </summary>
+        internal override void SetNodeBlockContent(Types.ExtINode Node, byte[] Content)
+        {
+            if (InlineData && (Node.NodeType == Types.ExtINodeType.REG) && TryStoreInlineContent(Node, Content))
+                return;
+
+            base.SetNodeBlockContent(Node, Content);
+        }
+
+        /// <summary>
+        /// Write the payload into the inode: the first 60 bytes live in i_block, the rest in the
+        /// value of the `system.data` inode-body xattr (index 7). No data blocks are allocated,
+        /// i_blocks stays 0 (an external xattr block would still be counted) and the extent flag
+        /// must be clear.
+        /// </summary>
+        private bool TryStoreInlineContent(Types.ExtINode Node, byte[] Content)
+        {
+            int Capacity = InlineValueCapacity;
+            if ((Capacity == 0) || (Content.Length > INLINE_DATA_SIZE + Capacity))
+                return false;
+
+            var Head = new byte[INLINE_DATA_SIZE];
+            Array.Copy(Content, 0, Head, 0, Math.Min(Content.Length, INLINE_DATA_SIZE));
+
+            int TailSize = Math.Max(0, Content.Length - INLINE_DATA_SIZE);
+            var Tail = new byte[TailSize];
+            if (TailSize > 0)
+                Array.Copy(Content, INLINE_DATA_SIZE, Tail, 0, TailSize);
+
+            Node.SizeLo = Convert.ToUInt32(Content.Length);
+            Node.SizeHi = 0;
+            Node.BlocksLo = 0;
+            Node.Flags &= ~EXT4_EXTENTS_FL;
+            Node.Flags |= EXT4_INLINE_DATA_FL;
+            Node.SetINodeBlockArea(Head);
+
+            SetInlineXattr(Node, Tail);
+            return true;
+        }
+
+        /// <summary>
+        /// Write the `system.data` inode-body xattr that carries the inline data tail. An empty
+        /// tail still gets an entry with e_value_size = 0, exactly like the kernel creates it.
+        /// </summary>
+        private void SetInlineXattr(Types.ExtINode Node, byte[] Value)
+        {
+            int Header = 0x80 + Convert.ToInt32(EXT4_MIN_EXTRA_ISIZE);
+            int First = Header + XATTR_IBODY_HEADER;
+            int End = Convert.ToInt32(INodeSize);
+
+            int ValueOffset = 0;
+            if (Value.Length > 0)
+            {
+                // xattr values grow down from the end of the inode, 4-byte aligned.
+                int Position = (End - Value.Length) & ~3;
+                if (Position < First + 20 + 4)
+                    throw new InvalidOperationException("EXT: inline data does not fit into the inode");
+
+                ValueOffset = Position - First;
+                Node.WriteArray(Position, Value, Value.Length);
+            }
+
+            // struct ext4_xattr_ibody_header + struct ext4_xattr_entry + "data"
+            var Raw = new byte[XATTR_IBODY_HEADER + 16 + 4];
+            PutU32(Raw, 0, XATTR_MAGIC);
+            Raw[4] = 4;                                  // e_name_len
+            Raw[5] = XATTR_INDEX_SYSTEM;                 // e_name_index
+            PutU16(Raw, 6, ValueOffset);                 // e_value_offs
+            PutU32(Raw, 8, 0);                           // e_value_inum
+            PutU32(Raw, 12, Convert.ToUInt32(Value.Length)); // e_value_size
+            PutU32(Raw, 16, 0);                          // e_hash (ibody entries are not hashed)
+            Raw[20] = (byte)'d';
+            Raw[21] = (byte)'a';
+            Raw[22] = (byte)'t';
+            Raw[23] = (byte)'a';
+
+            Node.WriteArray(Header, Raw, Raw.Length);
+            Node.WriteUInt32(First + 20, 0);             // terminator of the entry list
+        }
+
+        /// <summary>
+        /// Store a directory. Small directories keep their entries inline: i_block starts with
+        /// the `..` inode number, the dirents follow at offset 4 and, once the 56 bytes of
+        /// i_block are used up, continue in the system.data value.
+        /// </summary>
+        private protected override void StoreDirectoryContent(BuilderDirectory D)
+        {
+            if (InlineData && (D.Path != "/") && TryStoreInlineDirectory(D))
+                return;
+
+            base.StoreDirectoryContent(D);
+        }
+
+        private bool TryStoreInlineDirectory(BuilderDirectory D)
+        {
+            int CapacityA = INLINE_DATA_SIZE - INLINE_DOTDOT_SIZE;   // bytes after the `..` inode number
+            int CapacityB = InlineValueCapacity;    // bytes in the system.data value
+            if (CapacityB <= 0)
+                return false;
+
+            uint Parent = 0;
+            var Entries = new List<Types.ExtDirectoryEntry>();
+            foreach (var E in D.Entries)
+            {
+                if (E.Name == "..")
+                    Parent = E.INode;
+                else if (E.Name != ".")
+                    Entries.Add(E);
+            }
+
+            // ext4 keeps two independent areas: a dirent never crosses the 60-byte boundary.
+            // Every entry first tries i_block and then the xattr value, exactly like
+            // ext4_try_add_inline_entry() does for each new name.
+            var AreaA = new List<Types.ExtDirectoryEntry>();
+            var AreaB = new List<Types.ExtDirectoryEntry>();
+            int UsedA = 0;
+            int UsedB = 0;
+
+            foreach (var E in Entries)
+            {
+                int Length = Convert.ToInt32(E.getLength());
+
+                if (UsedA + Length <= CapacityA)
+                {
+                    AreaA.Add(E);
+                    UsedA += Length;
+                    continue;
+                }
+
+                if (UsedB + Length > CapacityB)
+                    return false; // does not fit: fall back to a regular block directory
+
+                AreaB.Add(E);
+                UsedB += Length;
+            }
+
+            var Head = new byte[INLINE_DATA_SIZE];
+            PutU32(Head, 0, Parent);
+            WriteInlineDirArea(Head, INLINE_DOTDOT_SIZE, CapacityA, AreaA);
+
+            var Value = new byte[(AreaB.Count > 0) ? CapacityB : 0];
+            if (AreaB.Count > 0)
+                WriteInlineDirArea(Value, 0, CapacityB, AreaB);
+
+            D.Node.SizeLo = Convert.ToUInt32(INLINE_DATA_SIZE + Value.Length);
+            D.Node.SizeHi = 0;
+            D.Node.BlocksLo = 0;
+            D.Node.Flags &= ~EXT4_EXTENTS_FL;
+            D.Node.Flags |= EXT4_INLINE_DATA_FL;
+            D.Node.SetINodeBlockArea(Head);
+
+            SetInlineXattr(D.Node, Value);
+            return true;
+        }
+
+        /// <summary>
+        /// Pack the dirents of one inline area; the last record covers the rest of the area
+        /// (an empty area becomes a single free dirent with inode 0).
+        /// </summary>
+        private static void WriteInlineDirArea(byte[] Buffer, int Start, int Capacity, List<Types.ExtDirectoryEntry> Entries)
+        {
+            int Offset = Start;
+            int Last = Start;
+
+            foreach (var E in Entries)
+            {
+                var Packet = E.getPacket();
+                Array.Copy(Packet, 0, Buffer, Offset, Packet.Length);
+
+                Last = Offset;
+                Offset += Packet.Length;
+            }
+
+            if (Entries.Count == 0)
+            {
+                PutU32(Buffer, Start, 0);
+                PutU16(Buffer, Start + 4, Capacity);
+            }
+            else
+                PutU16(Buffer, Last + 4, Start + Capacity - Last);
         }
 
         // ---- little-endian helpers for raw buffers ----

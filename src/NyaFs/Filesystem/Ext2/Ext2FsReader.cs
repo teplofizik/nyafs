@@ -61,8 +61,9 @@ namespace NyaFs.Filesystem.Ext2
                 if ((Node.NodeType == Types.ExtINodeType.CHAR) || (Node.NodeType == Types.ExtINodeType.BLOCK))
                 {
                     var Raw = Node.Block[0];
-                    var Major = Raw & 0xff;
-                    var Minor = (Raw >> 8) & 0xFf;
+                    // ext2/3/4 store device numbers with old_encode_dev: (major << 8) | minor
+                    var Major = (Raw >> 8) & 0xFFF;
+                    var Minor = Raw & 0xFF;
                     return new Universal.Types.DeviceInfo(Major, Minor); // TODO
                 }
                 else
@@ -222,7 +223,11 @@ namespace NyaFs.Filesystem.Ext2
                 uint ValueSize = N.GetUInt32(Off + 8);
 
                 var Prefix = XattrPrefix((byte)Index);
-                if ((Prefix != null) && (NameLen >= 0) && (Off + 16 + NameLen <= End))
+                bool InlineData = IsInlineINode(N) && (Index == 7) && (NameLen == 4) &&
+                    (N.GetByte(Off + 16) == (byte)'d') && (N.GetByte(Off + 17) == (byte)'a') &&
+                    (N.GetByte(Off + 18) == (byte)'t') && (N.GetByte(Off + 19) == (byte)'a');
+
+                if (!InlineData && (Prefix != null) && (NameLen >= 0) && (Off + 16 + NameLen <= End))
                 {
                     byte[] Value = null;
                     if (ValueInum != 0)
@@ -351,6 +356,11 @@ namespace NyaFs.Filesystem.Ext2
         {
             if (Dir.NodeType != Types.ExtINodeType.DIR) throw new ArgumentException("Cannot read dir entries from non-dir INode");
 
+            // Inline directories do not have block content: i_block starts with the `..` inode
+            // number and the dirents follow it, possibly continuing in the inode-body xattr.
+            if (IsInlineINode(Dir))
+                return GetInlineDirEntries(Dir);
+
             var DirContent = GetINodeContent(Dir);
             List<Types.ExtDirectoryEntry> Entries = new List<Types.ExtDirectoryEntry>();
             int BlockSize = Convert.ToInt32(Superblock.BlockSize);
@@ -380,6 +390,56 @@ namespace NyaFs.Filesystem.Ext2
             }
 
             return Entries.OrderBy(E => E.Name).ToArray();
+        }
+
+        /// <summary>
+        /// Entries of an inline directory. i_block starts with the parent inode number (the
+        /// target of `..`), the dirents follow at offset 4 and never cross the 60-byte
+        /// boundary: the remainder (if the directory grew) lives in the inode-body
+        /// `system.data` value as an independent second area. `.` and `..` are not stored and
+        /// are synthesized here, like ext4 does.
+        /// </summary>
+        private Types.ExtDirectoryEntry[] GetInlineDirEntries(Types.ExtINode Dir)
+        {
+            var Content = GetINodeContent(Dir);
+            var Entries = new List<Types.ExtDirectoryEntry>();
+
+            uint Parent = (Content.Length >= 4)
+                ? (uint)(Content[0] | (Content[1] << 8) | (Content[2] << 16) | (Content[3] << 24))
+                : 0;
+
+            Entries.Add(new Types.ExtDirectoryEntry(Dir.Index, Types.ExtINodeType.DIR, "."));
+            Entries.Add(new Types.ExtDirectoryEntry(Parent, Types.ExtINodeType.DIR, ".."));
+
+            ReadInlineDirArea(Content, INLINE_DOTDOT_SIZE, Math.Min(INLINE_DATA_SIZE, Content.Length), Entries);
+
+            if (Content.Length > INLINE_DATA_SIZE)
+                ReadInlineDirArea(Content, INLINE_DATA_SIZE, Content.Length, Entries);
+
+            return Entries.OrderBy(E => E.Name).ToArray();
+        }
+
+        /// <summary>
+        /// Read the dirents of one inline directory area (the i_block part or the xattr part).
+        /// </summary>
+        private static void ReadInlineDirArea(byte[] Content, int Start, int End, List<Types.ExtDirectoryEntry> Entries)
+        {
+            int Offset = Start;
+
+            while (Offset + 8 <= End)
+            {
+                var Entry = new Types.ExtDirectoryEntry(Content, Offset);
+                if (Entry.INode == 0)
+                    break; // free space of this area
+
+                Entries.Add(Entry);
+
+                var Step = Entry.RecordLength;
+                if ((Step < 8) || (Offset + Step > End))
+                    break;
+
+                Offset += Convert.ToInt32(Step);
+            }
         }
 
         internal Types.ExtINode GetRootDir()

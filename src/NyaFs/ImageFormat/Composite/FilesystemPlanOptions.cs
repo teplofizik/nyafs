@@ -166,6 +166,9 @@ namespace NyaFs.ImageFormat.Composite
                     return true;
                 case "cramfs.endian":
                     return SetCramFsEndian(Fs, Value, out Error);
+
+                case "ext4.inline-data":
+                    return SetBool(Fs, Value, out var InlineData, out Error) && SetExt4InlineData(Fs, InlineData, out Error);
             }
 
             // Unprefixed aliases for a filesystem root (or a node with a known format).
@@ -265,6 +268,11 @@ namespace NyaFs.ImageFormat.Composite
                 case "endian":
                     if (Fmt == "cramfs")
                         return SetCramFsEndian(Fs, Value, out Error);
+                    break;
+
+                case "inline-data":
+                    if (Fmt == "ext4")
+                        return SetBool(Fs, Value, out var Inline, out Error) && SetExt4InlineData(Fs, Inline, out Error);
                     break;
 
                 case "pagesize":
@@ -614,6 +622,13 @@ namespace NyaFs.ImageFormat.Composite
 
             if (!Fs.EroFsXattrPrefixes.Contains(Prefix))
                 Fs.EroFsXattrPrefixes.Add(Prefix);
+            return true;
+        }
+
+        private static bool SetExt4InlineData(LinuxFilesystem Fs, bool Value, out string Error)
+        {
+            Error = null;
+            Fs.SetFilesystemOption("ext4", "inline-data", Value ? "true" : "false");
             return true;
         }
 

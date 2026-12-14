@@ -9,15 +9,35 @@ namespace NyaFs.Filesystem.Ntfs
     /// <summary>
     /// Read-only NTFS reader. Enumerates the MFT, uses FILE_NAME attributes for
     /// the directory tree and reads unnamed DATA attributes (resident and
-    /// non-resident runlists).
+    /// non-resident runlists). Symbolic links are read from $REPARSE_POINT
+    /// (Windows symlink/junction and WSL/LX tags) and from the Interix
+    /// "IntxLNK" layout written by ntfs-3g for POSIX symlinks.
     /// </summary>
     public sealed class NtfsReader : IFilesystemReader
     {
         private const uint FileSignature = 0x454C4946; // FILE
         private const uint AttrFileName = 0x30;
+        private const uint AttrAttributeList = 0x20;
         private const uint AttrData = 0x80;
+        private const uint AttrReparsePoint = 0xC0;
         private const uint AttrStandardInfo = 0x10;
         private const uint AttrEnd = 0xFFFFFFFF;
+
+        /// <summary>IO_REPARSE_TAG_MOUNT_POINT (directory junction).</summary>
+        public const uint TagMountPoint = 0xA0000003;
+
+        /// <summary>IO_REPARSE_TAG_SYMLINK (Windows symbolic link).</summary>
+        public const uint TagSymlink = 0xA000000C;
+
+        /// <summary>IO_REPARSE_TAG_LX_SYMLINK (WSL/POSIX symbolic link).</summary>
+        public const uint TagLxSymlink = 0xA000001D;
+
+        private const uint FileAttributeSystem = 0x4;
+        private const int MaxLinkBytes = 8 + 2 * 8192;
+
+        /// <summary>INTX_SYMBOLIC_LINK: "IntxLNK\1" (ntfs-3g POSIX symlink data).</summary>
+        private static readonly byte[] InterixSymlinkMagic =
+            { (byte)'I', (byte)'n', (byte)'t', (byte)'x', (byte)'L', (byte)'N', (byte)'K', 1 };
 
         private sealed class Run
         {
@@ -51,6 +71,12 @@ namespace NyaFs.Filesystem.Ntfs
             public ulong Parent;
             public string Name;
             public string LongName;
+
+            /// <summary>
+            /// Target of a symbolic link / junction stored on this record, or <c>null</c>
+            /// when the record is not a reparse point/symlink. An empty target is "".
+            /// </summary>
+            public string LinkTarget;
 
             /// <summary>
             /// Names of this MFT record that become directory entries (one per FILE_NAME
@@ -99,7 +125,7 @@ namespace NyaFs.Filesystem.Ntfs
             MftRecordSize = (RecordClusters > 0) ? RecordClusters * ClusterSize : (1 << -RecordClusters);
 
             var Mft = ReadRecordAt(MftLcn * (ulong)ClusterSize);
-            var MftData = FindAttribute(Mft, AttrData, true);
+            var MftData = FindAttributeInRecord(Mft, AttrData, true);
             if (MftData == null)
                 throw new InvalidOperationException("NTFS: no $MFT data attribute");
             if (MftData.NonResident)
@@ -124,15 +150,20 @@ namespace NyaFs.Filesystem.Ntfs
         public byte[] Read(string Path)
         {
             var Node = Find(Path);
-            if ((Node == null) || (Node.Type == FilesystemItemType.Directory) || (Node.Info == null))
+            if ((Node == null) || (Node.Type == FilesystemItemType.Directory) || (Node.Info == null) ||
+                (Node.Type == FilesystemItemType.SymLink))
                 return null;
 
             var Record = ReadRecord(Node.Info.Index);
-            var DataAttr = FindAttribute(Record, AttrData, true);
+            var DataAttr = FindAttribute(Node.Info.Index, Record, AttrData, true);
             return DataAttr == null ? Array.Empty<byte>() : ReadAttr(DataAttr);
         }
 
-        public string ReadLink(string Path) => null;
+        /// <summary>
+        /// Target of a symbolic link or junction, or <c>null</c> for any other entry.
+        /// Directory junctions keep their directory type but still report a target.
+        /// </summary>
+        public string ReadLink(string Path) => Find(Path)?.Info?.LinkTarget;
 
         public DeviceInfo ReadDevice(string Path) => null;
 
@@ -147,23 +178,26 @@ namespace NyaFs.Filesystem.Ntfs
             foreach (var Child in Node.Children)
             {
                 var Record = ReadRecord(Child.Info.Index);
+                bool IsLink = Child.Info.LinkTarget != null;
                 var Size = 0UL;
-                if (Child.Type != FilesystemItemType.Directory)
+                if ((Child.Type != FilesystemItemType.Directory) && !IsLink)
                 {
-                    var Attr = FindAttribute(Record, AttrData, true);
+                    var Attr = FindAttribute(Child.Info.Index, Record, AttrData, true);
                     if (Attr != null)
                         Size = Attr.NonResident ? Attr.RealSize : (ulong)(Attr.Value?.Length ?? 0);
                 }
 
+                // The reparse point itself is not user data: a link always has size 0.
                 var Entry = new FilesystemEntry(
                     Child.Type,
                     Combine(Parent, Child.Name),
                     0,
                     0,
-                    (Child.Type == FilesystemItemType.Directory) ? 0x1EDu : 0x1A4u,
+                    (Child.Type == FilesystemItemType.Directory) ? 0x1EDu
+                        : (Child.Type == FilesystemItemType.SymLink) ? 0x1FFu : 0x1A4u,
                     (uint)Math.Min(Size, UInt32.MaxValue));
 
-                var Si = FindAttribute(Record, AttrStandardInfo, true);
+                var Si = FindAttribute(Child.Info.Index, Record, AttrStandardInfo, true);
                 if ((Si?.Value != null) && (Si.Value.Length >= 0x18))
                 {
                     long Created = (long)ReadLe64(Si.Value, 0x00);
@@ -233,10 +267,11 @@ namespace NyaFs.Filesystem.Ntfs
                 {
                     Index = I,
                     InUse = true,
-                    Directory = (Flags & 2) != 0
+                    Directory = (Flags & 2) != 0,
+                    LinkTarget = ReadLinkTarget(I, Record)
                 };
 
-                var Names = ReadFileNames(Record);
+                var Names = ReadFileNames(I, Record);
                 if (Names.Count == 0)
                     continue;
 
@@ -367,7 +402,8 @@ namespace NyaFs.Filesystem.Ntfs
 
             var Node = CreateNode(C.Index, Path);
             Node.Name = N.Name;
-            Node.Type = FilesystemItemType.File;
+            Node.Type = (C.LinkTarget != null) ? FilesystemItemType.SymLink
+                : FilesystemItemType.File;
             ParentNode.Children.Add(Node);
             Nodes[Path] = Node;
             if (!NodesById.ContainsKey(C.Index))
@@ -383,9 +419,23 @@ namespace NyaFs.Filesystem.Ntfs
             return Nodes.TryGetValue(Normalized, out Node Result) ? Result : null;
         }
 
-        private List<(ulong Parent, string Name, int Namespace)> ReadFileNames(byte[] Record)
+        private List<(ulong Parent, string Name, int Namespace)> ReadFileNames(ulong Index,
+            byte[] Record)
         {
             var Result = new List<(ulong, string, int)>();
+            CollectFileNames(Record, Result);
+
+            // FILE_NAME attributes of a linked record can live in extension records.
+            var Chain = AttributeRecords(Index, Record);
+            if (Chain != null)
+                foreach (var Extension in Chain)
+                    CollectFileNames(Extension, Result);
+
+            return Result;
+        }
+
+        private void CollectFileNames(byte[] Record, List<(ulong Parent, string Name, int Namespace)> Result)
+        {
             int Pos = ReadLe16(Record, 0x14);
             int End = (int)Math.Min((ulong)Record.Length, ReadLe32(Record, 0x18));
 
@@ -418,8 +468,143 @@ namespace NyaFs.Filesystem.Ntfs
 
                 Pos += Length;
             }
+        }
 
-            return Result;
+        /// <summary>
+        /// Reads the link target of a record: a supported $REPARSE_POINT value, or the
+        /// "IntxLNK" unnamed DATA blob that ntfs-3g writes for POSIX symbolic links.
+        /// Returns <c>null</c> when the record is not a symbolic link/junction.
+        /// </summary>
+        private string ReadLinkTarget(ulong Index, byte[] Record)
+        {
+            var Reparse = FindAttribute(Index, Record, AttrReparsePoint, true);
+            if (Reparse != null)
+            {
+                var Value = ReadAttr(Reparse);
+                string Target = ParseReparseData(Value);
+                if (Target != null)
+                    return Target;
+
+                // A reparse point with an unknown tag is still not a regular file with user
+                // data; only the supported link tags are exposed as links.
+                return null;
+            }
+
+            return ReadInterixLink(Index, Record);
+        }
+
+        private static string ParseReparseData(byte[] Value)
+        {
+            if ((Value == null) || (Value.Length < 8))
+                return null;
+
+            uint Tag = ReadLe32(Value, 0);
+            int DataLength = ReadLe16(Value, 4);
+            if (DataLength == 0)
+                return null;
+
+            switch (Tag)
+            {
+                case TagMountPoint:
+                    {
+                        // REPARSE_DATA_BUFFER + subst/print offsets (no flags): 16-byte prefix.
+                        if (Value.Length < 16)
+                            return null;
+                        return PreferPrint(Value, 16,
+                            ReadLe16(Value, 8), ReadLe16(Value, 10),
+                            ReadLe16(Value, 12), ReadLe16(Value, 14));
+                    }
+
+                case TagSymlink:
+                    {
+                        // REPARSE_DATA_BUFFER + subst/print offsets + flags: 20-byte prefix.
+                        if (Value.Length < 20)
+                            return null;
+                        return PreferPrint(Value, 20,
+                            ReadLe16(Value, 8), ReadLe16(Value, 10),
+                            ReadLe16(Value, 12), ReadLe16(Value, 14));
+                    }
+
+                case TagLxSymlink:
+                    {
+                        // u32 version (2 currently) + UTF-8 target.
+                        if (Value.Length < 12)
+                            return null;
+                        int Length = Math.Min(DataLength - 4, Value.Length - 12);
+                        if (Length < 0)
+                            return null;
+                        return Encoding.UTF8.GetString(Value, 12, Length).TrimEnd('\0');
+                    }
+
+                default:
+                    return null;
+            }
+        }
+
+        /// <summary>
+        /// The print name is what the link was created from and is used for display; fall
+        /// back to the substitute name (NT object prefix stripped) when it is absent.
+        /// </summary>
+        private static string PreferPrint(byte[] Value, int PathOffset,
+            int SubstituteOffset, int SubstituteLength, int PrintOffset, int PrintLength)
+        {
+            string Print = ReadUtf16(Value, PathOffset + PrintOffset, PrintLength);
+            if (!String.IsNullOrEmpty(Print))
+                return Print;
+
+            string Substitute = ReadUtf16(Value, PathOffset + SubstituteOffset, SubstituteLength);
+            if (String.IsNullOrEmpty(Substitute))
+                return Substitute ?? "";
+
+            const string NtPrefix = @"\??\";
+            return Substitute.StartsWith(NtPrefix, StringComparison.Ordinal)
+                ? Substitute.Substring(NtPrefix.Length)
+                : Substitute;
+        }
+
+        private static string ReadUtf16(byte[] Value, int Offset, int Length)
+        {
+            if ((Length <= 0) || (Offset < 0) || ((Offset & 1) != 0))
+                return "";
+            if ((Offset + Length) > Value.Length)
+                return "";
+
+            return Encoding.Unicode.GetString(Value, Offset, Length);
+        }
+
+        /// <summary>
+        /// ntfs-3g stores POSIX symlinks as a SYSTEM file whose unnamed DATA starts with
+        /// "IntxLNK\1" followed by the UTF-16LE target. Normal files never carry the SYSTEM
+        /// attribute, so the magic alone identifies the entry.
+        /// </summary>
+        private string ReadInterixLink(ulong Index, byte[] Record)
+        {
+            var Info = FindAttribute(Index, Record, AttrStandardInfo, true);
+            if ((Info?.Value == null) || (Info.Value.Length < 0x24))
+                return null;
+            if ((ReadLe32(Info.Value, 0x20) & FileAttributeSystem) == 0)
+                return null;
+
+            var Data = FindAttribute(Index, Record, AttrData, true);
+            if (Data == null)
+                return null;
+
+            ulong Size = Data.NonResident ? Data.RealSize : (ulong)(Data.Value?.Length ?? 0);
+            if ((Size < (ulong)InterixSymlinkMagic.Length) || (Size > (ulong)MaxLinkBytes))
+                return null;
+
+            var Content = ReadAttr(Data);
+            if (Content.Length < InterixSymlinkMagic.Length)
+                return null;
+            for (int I = 0; I < InterixSymlinkMagic.Length; I++)
+                if (Content[I] != InterixSymlinkMagic[I])
+                    return null;
+
+            int Count = Content.Length - InterixSymlinkMagic.Length;
+            if ((Count & 1) != 0)
+                Count--;
+            return Encoding.Unicode.GetString(Content, InterixSymlinkMagic.Length, Count)
+                .TrimEnd('\0');
         }
 
         private byte[] ReadRecord(ulong Index)
@@ -487,7 +672,7 @@ namespace NyaFs.Filesystem.Ntfs
                 if (Copy <= 0)
                     break;
 
-                long Src = (long)((Found.Lcn + Cluster) * ClusterBytes + InCluster);
+                long Src = (long)((Found.Lcn + (Cluster - Vcn)) * ClusterBytes + InCluster);
                 if ((Src < 0) || (Src + Copy > Data.Length))
                     break;
                 Array.Copy(Data, Src, Buffer, Done, Copy);
@@ -522,7 +707,62 @@ namespace NyaFs.Filesystem.Ntfs
             return true;
         }
 
-        private Attr FindAttribute(byte[] Record, uint Type, bool Unnamed)
+        /// <summary>
+        /// Finds an attribute of a record, following its $ATTRIBUTE_LIST: ntfs-3g moves
+        /// large attributes (a long symlink DATA, for example) into an extension MFT record.
+        /// </summary>
+        private Attr FindAttribute(ulong Index, byte[] Record, uint Type, bool Unnamed)
+        {
+            var Found = FindAttributeInRecord(Record, Type, Unnamed);
+            if (Found != null)
+                return Found;
+
+            var Chain = AttributeRecords(Index, Record);
+            if (Chain == null)
+                return null;
+
+            foreach (var Extension in Chain)
+            {
+                Found = FindAttributeInRecord(Extension, Type, Unnamed);
+                if (Found != null)
+                    return Found;
+            }
+            return null;
+        }
+
+        /// <summary>
+        /// Reads the extension records named by an $ATTRIBUTE_LIST, or <c>null</c> when the
+        /// record has none.
+        /// </summary>
+        private List<byte[]> AttributeRecords(ulong Index, byte[] Record)
+        {
+            var List = FindAttributeInRecord(Record, AttrAttributeList, true);
+            if (List == null)
+                return null;
+
+            var Value = ReadAttr(List);
+            var Result = new List<byte[]>();
+            var Seen = new HashSet<ulong> { Index };
+            int Pos = 0;
+            while (Pos + 0x1A <= Value.Length)
+            {
+                int Length = ReadLe16(Value, Pos + 0x04);
+                if ((Length < 0x1A) || (Pos + Length > Value.Length))
+                    break;
+
+                ulong Ref = ReadLe64(Value, Pos + 0x10) & 0x0000FFFFFFFFFFFFUL;
+                Pos += Length;
+                if ((Ref == Index) || !Seen.Add(Ref))
+                    continue;
+
+                var Extension = ReadRecord(Ref);
+                if (Extension != null)
+                    Result.Add(Extension);
+            }
+            return Result;
+        }
+
+        private Attr FindAttributeInRecord(byte[] Record, uint Type, bool Unnamed)
         {
             if (Record == null)
                 return null;
@@ -628,14 +868,18 @@ namespace NyaFs.Filesystem.Ntfs
             ulong ClusterBytes = (ulong)ClusterSize;
             ulong Max = Math.Min((ulong)Size, A.InitSize);
 
+            ulong Vcn = 0;
             foreach (var R in A.Runs)
             {
                 if (R.Sparse)
+                {
+                    Vcn += R.Length;
                     continue;
+                }
 
                 for (ulong I = 0; I < R.Length; I++)
                 {
-                    ulong Logical = I * ClusterBytes;
+                    ulong Logical = (Vcn + I) * ClusterBytes;
                     if (Logical >= Max)
                         break;
 
@@ -648,6 +892,8 @@ namespace NyaFs.Filesystem.Ntfs
                     if (Copy > 0)
                         Array.Copy(Data, Src, Result, (int)Logical, Copy);
                 }
+
+                Vcn += R.Length;
             }
 
             return Result;

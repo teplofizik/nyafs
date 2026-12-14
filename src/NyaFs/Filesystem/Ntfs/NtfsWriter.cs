@@ -16,7 +16,8 @@ namespace NyaFs.Filesystem.Ntfs
     /// Builds a fresh, minimal NTFS 3.1 volume (the "first clean snapshot"):
     /// 4 KiB clusters, 512-byte sectors, 1024-byte MFT records, standard
     /// directory indexes, clean $Volume and an all-0xFF $LogFile. No USN
-    /// journal, no reparse points, no compression/encryption.
+    /// journal, no compression/encryption. Symbolic links are written as
+    /// $REPARSE_POINT attributes (Windows or WSL tag, see <c>ntfs.symlink-tag</c>).
     /// </summary>
     public sealed class NtfsWriter : Writer
     {
@@ -35,6 +36,9 @@ namespace NyaFs.Filesystem.Ntfs
         private const long MinimumImageSize = 16L << 20;
         private const int RootRecord = 5;
 
+        /// <summary>MAXIMUM_REPARSE_DATA_BUFFER_SIZE: the on-disk limit for link data.</summary>
+        public const int MaximumReparseData = 16384;
+
         private const uint AttrStandardInformation = 0x10;
         private const uint AttrFileName = 0x30;
         private const uint AttrVolumeName = 0x60;
@@ -43,12 +47,21 @@ namespace NyaFs.Filesystem.Ntfs
         private const uint AttrIndexRoot = 0x90;
         private const uint AttrIndexAllocation = 0xA0;
         private const uint AttrBitmap = 0xB0;
+        private const uint AttrReparsePoint = 0xC0;
 
         private const uint FileAttributeHidden = 0x2;
         private const uint FileAttributeSystem = 0x4;
         private const uint FileAttributeArchive = 0x20;
+        private const uint FileAttributeReparsePoint = 0x400;
         private const uint FileAttributeDirectory = 0x10000000;
         private const uint FileAttributeSparse = 0x8000;
+
+        private const uint ReparseTagSymlink = 0xA000000C;
+        private const uint ReparseTagLxSymlink = 0xA000001D;
+        private const uint ReparseFlagRelative = 0x1;
+
+        /// <summary>NT object prefix used by Windows in an absolute substitute name.</summary>
+        private const string NtObjectPrefix = @"\??\";
 
         private sealed class Run
         {
@@ -111,11 +124,28 @@ namespace NyaFs.Filesystem.Ntfs
             public int IndexBlockCount;
             public List<IndexBlock> IndexBlocks;
 
+            /// <summary>Symbolic link: the record carries $REPARSE_POINT and no unnamed DATA.</summary>
+            public bool IsSymLink;
+            public string LinkTarget;
+            public byte[] ReparseValue;
+            public bool ReparseResident;
+            public List<Run> ReparseRuns;
+            public ulong ReparseAllocated;
+
+            /// <summary>
+            /// A link whose target resolves to a directory inside the tree. Windows keeps
+            /// directory reparse points as directories (with an empty $I30 index root), and
+            /// ntfs-3g only resolves those to the target directory.
+            /// </summary>
+            public bool IsReparseDirectory;
+
             public ulong Ref => ((ulong)Sequence << 48) | (uint)Record;
         }
 
         private readonly long VolumeBytes;
         private readonly string Label;
+        private readonly bool LxSymlinks;
+        private readonly string SymlinkTag;
 
         private byte[] FsData;
 
@@ -146,11 +176,41 @@ namespace NyaFs.Filesystem.Ntfs
 
         private Node[] Records;
 
-        public NtfsWriter(long VolumeBytes, string Label = null)
+        /// <summary>
+        /// Default on-disk form of symbolic links: the WSL/POSIX tag, because ntfs-3g and
+        /// WSL return its target verbatim from readlink. <c>windows</c> is available for
+        /// images that native Windows has to resolve.
+        /// </summary>
+        public const string DefaultSymlinkTag = "lx";
+
+        /// <param name="VolumeBytes">Image size.</param>
+        /// <param name="Label">Volume label.</param>
+        /// <param name="SymlinkTag">
+        /// <c>lx</c> (default) writes IO_REPARSE_TAG_LX_SYMLINK with the raw UTF-8 target,
+        /// which ntfs-3g/WSL return byte for byte; <c>windows</c> writes
+        /// IO_REPARSE_TAG_SYMLINK with substitute/print names.
+        /// </param>
+        public NtfsWriter(long VolumeBytes, string Label = null,
+            string SymlinkTag = DefaultSymlinkTag)
         {
             this.VolumeBytes = VolumeBytes;
             this.Label = Label ?? "";
+            this.SymlinkTag = NormalizeSymlinkTag(SymlinkTag);
+            LxSymlinks = IsLxSymlinkTag(this.SymlinkTag);
         }
+
+        private static string NormalizeSymlinkTag(string Tag)
+        {
+            if (String.IsNullOrWhiteSpace(Tag))
+                return DefaultSymlinkTag;
+            return Tag.Trim().ToLowerInvariant();
+        }
+
+        private static bool IsLxSymlinkTag(string Tag) =>
+            (Tag == "lx") || (Tag == "wsl") || (Tag == "posix") || (Tag == "linux");
+
+        private static bool IsWindowsSymlinkTag(string Tag) =>
+            (Tag == "windows") || (Tag == "win") || (Tag == "ntfs");
 
         public override bool HasRawStreamData => FsData != null;
         public override byte[] RawStream => FsData;
@@ -183,6 +243,8 @@ namespace NyaFs.Filesystem.Ntfs
             }
             else if (Item is FsFile File)
                 Callback(new Node { Content = File.Content });
+            else if (Item is SymLink Link)
+                Callback(new Node { IsSymLink = true, LinkTarget = Link.Target });
         }
 
         public override bool CheckFilesystem(LinuxFilesystem Fs)
@@ -190,6 +252,11 @@ namespace NyaFs.Filesystem.Ntfs
             if ((Fs == null) || (Fs.Fs?.Root == null))
                 return false;
 
+            if (!IsWindowsSymlinkTag(SymlinkTag) && !IsLxSymlinkTag(SymlinkTag))
+            {
+                Log.Error(0, "NTFS symlink tag must be 'windows' or 'lx'");
+                return false;
+            }
             if (!TryCollect(Fs, out _, out string Error))
             {
                 Log.Error(0, Error);
@@ -240,6 +307,8 @@ namespace NyaFs.Filesystem.Ntfs
             if (!CollectDir(Fs.Fs.Root, Root, new Dictionary<ulong, Node>(), ref Error))
                 return false;
 
+            ResolveSymlinkDirectories();
+
             // Every name of one inode is a FILE_NAME attribute of the same 1 KiB MFT record.
             // NTFS would need an ATTRIBUTE_LIST beyond that, which the writer does not build.
             foreach (var Item in UserNodes)
@@ -251,8 +320,12 @@ namespace NyaFs.Filesystem.Ntfs
                 foreach (var Link in Item.LinkNames)
                     NameBytes += Align8(0x18 + 0x42 + 2 * Link.Name.Length);
 
-                // Mirror BuildFileData: resident DATA when it fits, otherwise one run.
-                int DataBytes = Align8(0x18 + (Item.Content?.Length ?? 0));
+                // Mirror BuildFileData/BuildSymlinkData: resident attribute when it fits,
+                // otherwise one run (0x50 bytes of attribute metadata).
+                int DataBytes = Item.IsSymLink
+                    ? Align8(0x18 + (Item.ReparseValue?.Length ?? 0)) +
+                        (Item.IsReparseDirectory ? Align8(0x18 + 0x30) : 0)
+                    : Align8(0x18 + (Item.Content?.Length ?? 0));
                 if ((0x38 + 96 + NameBytes + DataBytes + 8) > MftRecordSize)
                     DataBytes = 0x50;
 
@@ -300,9 +373,11 @@ namespace NyaFs.Filesystem.Ntfs
                 if (Item.HardlinkId.HasValue &&
                     Hardlinks.TryGetValue(Item.HardlinkId.Value, out Node First))
                 {
-                    // A link may only repeat a name of a file from the same tree; an item of an
-                    // other type carrying the same identity is a cross-format target.
-                    if (First.IsDir || (Item.ItemType != FilesystemItemType.File))
+                    // A link may only repeat a name of an entry from the same tree; an item of
+                    // another type carrying the same identity is a cross-format target.
+                    bool LinkItem = Item.ItemType == FilesystemItemType.SymLink;
+                    if (First.IsDir || (LinkItem != First.IsSymLink) ||
+                        (!LinkItem && (Item.ItemType != FilesystemItemType.File)))
                     {
                         Error = "NTFS hard link target has a different type: " + Name;
                         return false;
@@ -350,6 +425,26 @@ namespace NyaFs.Filesystem.Ntfs
                             Hardlinks[Item.HardlinkId.Value] = Node;
                         break;
 
+                    case FilesystemItemType.SymLink:
+                        {
+                            string LinkTarget = (Item as SymLink)?.Target ?? "";
+                            Node.IsSymLink = true;
+                            Node.LinkTarget = LinkTarget;
+                            Node.ReparseValue = BuildReparseValue(LinkTarget);
+                            if (Node.ReparseValue.Length > MaximumReparseData)
+                            {
+                                Error = "NTFS symlink target is longer than the 16 KiB " +
+                                    "reparse point limit: " + Name;
+                                return false;
+                            }
+                            Node.SiAttributes |= FileAttributeReparsePoint;
+                            Node.FnAttributes |= FileAttributeReparsePoint;
+                            Parent.Children.Add(Node);
+                            if (Item.HardlinkId.HasValue)
+                                Hardlinks[Item.HardlinkId.Value] = Node;
+                        }
+                        break;
+
                     default:
                         Error = $"NTFS writer has no entry for {Item.ItemType} ({Name})";
                         return false;
@@ -360,8 +455,82 @@ namespace NyaFs.Filesystem.Ntfs
             return true;
         }
 
+        /// <summary>
+        /// Marks symbolic links whose target is a directory of this tree. Only those may be
+        /// written as directory records; a target outside the tree stays a file link because
+        /// its type is unknown.
+        /// </summary>
+        private void ResolveSymlinkDirectories()
+        {
+            var ByPath = new Dictionary<string, Node>(StringComparer.OrdinalIgnoreCase);
+            foreach (var Node in UserNodes)
+                ByPath[NodePath(Node)] = Node;
+
+            foreach (var Node in UserNodes)
+            {
+                if (!Node.IsSymLink || (Node.LinkTarget == null))
+                    continue;
+
+                string Resolved = ResolveTargetPath(NodePath(Node.Parent), Node.LinkTarget);
+                if (Resolved == null)
+                    continue;
+
+                if (ByPath.TryGetValue(Resolved, out Node Target) && Target.IsDir &&
+                    !Target.IsSymLink)
+                {
+                    Node.IsReparseDirectory = true;
+                    Node.SiAttributes |= FileAttributeDirectory | FileAttributeReparsePoint;
+                    Node.FnAttributes |= FileAttributeDirectory | FileAttributeReparsePoint;
+                }
+            }
+        }
+
+        private string NodePath(Node Node)
+        {
+            var Parts = new List<string>();
+            for (var Current = Node; (Current != null) && (Current != UserRoot);
+                Current = Current.Parent)
+                Parts.Add(Current.Name);
+            Parts.Reverse();
+            return String.Join("/", Parts);
+        }
+
+        /// <summary>
+        /// Resolves a link target against the directory that contains the link. Absolute
+        /// targets are volume rooted; <c>.</c>/<c>..</c> components are folded. Returns
+        /// <c>null</c> for a Windows-style target that this tree cannot address.
+        /// </summary>
+        private static string ResolveTargetPath(string ParentPath, string Target)
+        {
+            if (String.IsNullOrEmpty(Target))
+                return null;
+            if (IsAbsoluteLinkTarget(Target) && (Target[0] != '/') && (Target[0] != '\\'))
+                return null;
+
+            var Parts = new List<string>();
+            if ((Target[0] != '/') && (Target[0] != '\\') && !String.IsNullOrEmpty(ParentPath))
+                Parts.AddRange(ParentPath.Split('/'));
+
+            foreach (var Part in Target.TrimStart('/', '\\').Split('/', '\\'))
+            {
+                if ((Part.Length == 0) || (Part == "."))
+                    continue;
+                if (Part == "..")
+                {
+                    if (Parts.Count > 0)
+                        Parts.RemoveAt(Parts.Count - 1);
+                    continue;
+                }
+                Parts.Add(Part);
+            }
+
+            return String.Join("/", Parts);
+        }
+
         public override void WriteFs(LinuxFilesystem Fs)
         {
+            if (!IsWindowsSymlinkTag(SymlinkTag) && !IsLxSymlinkTag(SymlinkTag))
+                throw new InvalidOperationException("NTFS symlink tag must be 'windows' or 'lx'");
             if (!TryCollect(Fs, out _, out string Error))
                 throw new InvalidOperationException(Error);
 
@@ -440,7 +609,10 @@ namespace NyaFs.Filesystem.Ntfs
             foreach (var Node in UserNodes)
                 if (!Node.IsDir)
                 {
-                    BuildFileData(Node);
+                    if (Node.IsSymLink)
+                        BuildSymlinkData(Node);
+                    else
+                        BuildFileData(Node);
 
                     // The record header keeps the number of names pointing at the record.
                     if (Node.LinkNames.Count > 0)
@@ -494,6 +666,15 @@ namespace NyaFs.Filesystem.Ntfs
                     (long)Node.DataRuns[0].Lcn * ClusterSize, Node.Content.Length);
             }
 
+            foreach (var Node in UserNodes)
+            {
+                if (Node.ReparseResident || (Node.ReparseValue == null) ||
+                    (Node.ReparseRuns == null) || (Node.ReparseRuns.Count == 0))
+                    continue;
+                Array.Copy(Node.ReparseValue, 0, Image,
+                    (long)Node.ReparseRuns[0].Lcn * ClusterSize, Node.ReparseValue.Length);
+            }
+
             var Bitmap = BuildClusterBitmap();
             Array.Copy(Bitmap, 0, Image, (long)BitmapLcn * ClusterSize, Bitmap.Length);
 
@@ -536,6 +717,139 @@ namespace NyaFs.Filesystem.Ntfs
             NextFree += (ulong)Clusters;
             Node.AllocatedSize = (ulong)Clusters * ClusterSize;
             Node.InitializedSize = Node.DataSize;
+        }
+
+        /// <summary>
+        /// Places the $REPARSE_POINT value of a symbolic link: resident while it fits into
+        /// the MFT record (the normal case for Windows), otherwise a single contiguous
+        /// non-resident run (long POSIX targets).
+        /// </summary>
+        private void BuildSymlinkData(Node Node)
+        {
+            Node.DataSize = 0;
+            Node.AllocatedSize = 0;
+
+            if (Node.ReparseValue == null)
+                Node.ReparseValue = BuildReparseValue(Node.LinkTarget ?? "");
+
+            int FnLength = Align8(0x18 + 0x42 + 2 * Node.Name.Length);
+            foreach (var Link in Node.LinkNames)
+                FnLength += Align8(0x18 + 0x42 + 2 * Link.Name.Length);
+
+            // A directory link keeps an (empty) $I30 index root attribute.
+            int ExtraLength = Node.IsReparseDirectory ? Align8(0x18 + 0x30) : 0;
+            int ResidentLength = Align8(0x18 + Node.ReparseValue.Length);
+            if (0x38 + 96 + ExtraLength + FnLength + ResidentLength + 8 <= MftRecordSize)
+            {
+                Node.ReparseResident = true;
+                return;
+            }
+
+            if (0x38 + 96 + ExtraLength + FnLength + 0x50 + 8 > MftRecordSize)
+                throw new InvalidOperationException(
+                    "NTFS: too many hard links for one MFT record: " + Node.Name);
+
+            Node.ReparseResident = false;
+            int Clusters = (Node.ReparseValue.Length + ClusterSize - 1) / ClusterSize;
+            if (NextFree + (ulong)Clusters >= (ulong)TotalClusters)
+                throw new NoSpaceException("NTFS image is too small for the requested files");
+            Node.ReparseRuns = new List<Run>
+            {
+                new() { Vcn = 0, Lcn = NextFree, Length = (ulong)Clusters }
+            };
+            Node.ReparseAllocated = (ulong)Clusters * ClusterSize;
+            NextFree += (ulong)Clusters;
+        }
+
+        /// <summary>
+        /// Builds the $REPARSE_POINT value for a link target.
+        /// </summary>
+        /// <remarks>
+        /// <c>windows</c>: IO_REPARSE_TAG_SYMLINK. The substitute name (the one Windows and
+        /// ntfs-3g resolve) is rooted in the NT object namespace (<c>\??\C:\...</c>) for an
+        /// absolute target and stored verbatim with the relative flag for a relative one.
+        /// The print name (used for display, and preferred by this reader) is the original
+        /// POSIX target, so a POSIX path round-trips exactly.
+        /// <c>lx</c>: IO_REPARSE_TAG_LX_SYMLINK with version 2 and the UTF-8 target, which
+        /// ntfs-3g and WSL return byte for byte.
+        /// </remarks>
+        private byte[] BuildReparseValue(string Target)
+        {
+            Target ??= "";
+
+            if (LxSymlinks)
+            {
+                byte[] Utf8 = Encoding.UTF8.GetBytes(Target);
+                // ntfs-3g rejects a value that carries the version only (data length must be
+                // greater than 4), so an empty target gets a single NUL byte.
+                if (Utf8.Length == 0)
+                    Utf8 = new byte[1];
+
+                var Value = new byte[12 + Utf8.Length];
+                WriteU32(Value, 0, ReparseTagLxSymlink);
+                WriteU16(Value, 4, (ushort)(4 + Utf8.Length));
+                WriteU16(Value, 6, 0);
+                WriteU32(Value, 8, 2);
+                Array.Copy(Utf8, 0, Value, 12, Utf8.Length);
+                return Value;
+            }
+
+            bool Relative = !IsAbsoluteLinkTarget(Target);
+            string Substitute = BuildSubstituteName(Target);
+            string Print = Target;
+
+            byte[] SubstituteBytes = Encoding.Unicode.GetBytes(Substitute);
+            byte[] PrintBytes = Encoding.Unicode.GetBytes(Print);
+            var Data = new byte[8 + 12 + SubstituteBytes.Length + PrintBytes.Length];
+            WriteU32(Data, 0, ReparseTagSymlink);
+            WriteU16(Data, 4, (ushort)(12 + SubstituteBytes.Length + PrintBytes.Length));
+            WriteU16(Data, 6, 0);
+            WriteU16(Data, 8, 0);
+            WriteU16(Data, 10, (ushort)SubstituteBytes.Length);
+            WriteU16(Data, 12, (ushort)SubstituteBytes.Length);
+            WriteU16(Data, 14, (ushort)PrintBytes.Length);
+            WriteU32(Data, 16, Relative ? ReparseFlagRelative : 0);
+            Array.Copy(SubstituteBytes, 0, Data, 20, SubstituteBytes.Length);
+            Array.Copy(PrintBytes, 0, Data, 20 + SubstituteBytes.Length, PrintBytes.Length);
+            return Data;
+        }
+
+        private static bool IsAbsoluteLinkTarget(string Target)
+        {
+            if (String.IsNullOrEmpty(Target))
+                return false;
+            if ((Target[0] == '/') || (Target[0] == '\\'))
+                return true;
+            // Windows drive-qualified path ("C:\dir") or an already rooted NT path.
+            return (Target.Length >= 3) && System.Char.IsLetter(Target[0]) && (Target[1] == ':') &&
+                ((Target[2] == '\\') || (Target[2] == '/'));
+        }
+
+        /// <summary>
+        /// Resolvable substitute name: NT object prefix + drive for absolute POSIX targets,
+        /// backslash separators for relative Windows symlinks (ntfs-3g splits on '\').
+        /// </summary>
+        private static string BuildSubstituteName(string Target)
+        {
+            if (String.IsNullOrEmpty(Target))
+                return "";
+
+            if (Target.StartsWith(NtObjectPrefix, StringComparison.Ordinal))
+                return Target.Replace('/', '\\');
+
+            if (Target[0] == '/')
+            {
+                string Rest = Target.TrimStart('/').Replace('/', '\\');
+                return NtObjectPrefix + "C:\\" + Rest;
+            }
+
+            if (Target[0] == '\\')
+                return NtObjectPrefix + "C:" + Target.Replace('/', '\\');
+
+            if (IsAbsoluteLinkTarget(Target))
+                return NtObjectPrefix + Target.Replace('/', '\\');
+
+            return Target.Replace('/', '\\');
         }
 
         private void BuildDirectoryIndex(Node Dir)
@@ -1078,6 +1392,23 @@ namespace NyaFs.Filesystem.Ntfs
                             Node.IndexRuns));
                         Attributes.Add(Resident(AttrBitmap, "$I30", Node.IndexBitmapValue));
                     }
+                    else if (Node.IsSymLink)
+                    {
+                        // A directory link is still a directory: Windows expects its index
+                        // root, and attributes are stored in ascending type order.
+                        if (Node.IsReparseDirectory)
+                            Attributes.Add(Resident(AttrIndexRoot, "$I30",
+                                BuildEmptyIndexRoot()));
+
+                        // A reparse point replaces the unnamed DATA: the record keeps no file
+                        // content, only the link definition.
+                        if (Node.ReparseResident)
+                            Attributes.Add(Resident(AttrReparsePoint, null, Node.ReparseValue));
+                        else
+                            Attributes.Add(NonResident(AttrReparsePoint, null,
+                                (ulong)Node.ReparseValue.Length, Node.ReparseAllocated,
+                                (ulong)Node.ReparseValue.Length, Node.ReparseRuns));
+                    }
                     else if (Node.DataResident)
                         Attributes.Add(Resident(AttrData, null, Node.Content ?? Array.Empty<byte>()));
                     else
@@ -1086,7 +1417,7 @@ namespace NyaFs.Filesystem.Ntfs
                     break;
             }
 
-            ushort Flags = (ushort)(Node.IsDir ? 0x3 : 0x1);
+            ushort Flags = (ushort)((Node.IsDir || Node.IsReparseDirectory) ? 0x3 : 0x1);
             if (Node.Record == 9)
                 Flags = 0x9;
             return Assemble(Node, Attributes, Flags);
@@ -1221,6 +1552,10 @@ namespace NyaFs.Filesystem.Ntfs
 
         private byte[] Assemble(Node Node, List<byte[]> Attributes, ushort Flags)
         {
+            // NTFS requires the attributes of a record in ascending type order; ntfs-3g
+            // validates this and reports "Bad end of MFT record" otherwise.
+            Attributes.Sort((A, B) => AttrType(A).CompareTo(AttrType(B)));
+
             var Record = new byte[MftRecordSize];
             Encoding.ASCII.GetBytes("FILE").CopyTo(Record, 0);
             WriteU16(Record, 4, 0x30);
@@ -1291,6 +1626,10 @@ namespace NyaFs.Filesystem.Ntfs
             {
                 if ((Node.DataRuns != null) && !Node.DataResident)
                     foreach (var Run in Node.DataRuns)
+                        if (!Run.Sparse)
+                            Mark(Run.Lcn, Run.Length);
+                if ((Node.ReparseRuns != null) && !Node.ReparseResident)
+                    foreach (var Run in Node.ReparseRuns)
                         if (!Run.Sparse)
                             Mark(Run.Lcn, Run.Length);
                 if (Node.IndexRuns != null)
@@ -1369,6 +1708,9 @@ namespace NyaFs.Filesystem.Ntfs
 
         private static int Align8(int Value) => (Value + 7) & ~7;
         private static ulong Align8(ulong Value) => (Value + 7) & ~7UL;
+
+        private static uint AttrType(byte[] Attr) =>
+            (uint)(Attr[0] | (Attr[1] << 8) | (Attr[2] << 16) | (Attr[3] << 24));
 
         private static void WriteU16(byte[] Data, int Offset, ushort Value)
         {

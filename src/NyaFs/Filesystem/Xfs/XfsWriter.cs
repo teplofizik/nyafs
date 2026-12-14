@@ -23,9 +23,12 @@ namespace NyaFs.Filesystem.Xfs
     /// several allocation groups. Directories use shortform, a single XDB3
     /// block, XDD3 data blocks with one leaf1 block, or the node/leafn/free
     /// format. Symlinks are local while they fit the literal area, otherwise
-    /// remote. Character/block devices, fifos and sockets are supported, as are
-    /// shortform (inline) extended attributes in the user/trusted/security
-    /// namespaces.
+    /// remote. Character/block devices, fifos and sockets are supported.
+    ///
+    /// Extended attributes use the shortform list while they fit, otherwise a
+    /// v5 attribute leaf (XFS_ATTR3_LEAF_MAGIC), a node plus several leaves and
+    /// remote value blocks (XFS_ATTR3_RMT_MAGIC) for values that do not fit the
+    /// leaf inline area. Values up to 64 KiB are supported.
     /// </summary>
     public sealed class XfsWriter : Writer
     {
@@ -57,6 +60,13 @@ namespace NyaFs.Filesystem.Xfs
         private const int DirFreeBestCapacity = (BlockSize - 64) / 2;
         private const int BmbtLeafRecordCapacity = (BlockSize - 72) / 16;
         private const int AttrShortFormMinForkBytes = 144;
+        private const int AttrLeafHdrSize = 80;
+        private const int AttrLeafEntrySize = 8;
+        private const int AttrNodeHdrSize = 0x40;
+        private const int AttrRmtHdrSize = 56;
+        private const int AttrRmtPayload = BlockSize - AttrRmtHdrSize;
+        private const int AttrLocalMaxEntrySize = (BlockSize >> 1) + (BlockSize >> 2);
+        private const int MaxAttrValue = 65536;
         private const long MinimumImageSize = 32L << 20;
         private const long MaximumImageSize = 0x7FF00000L;
         private const int MaxShortBtreeRecords = (BlockSize - 56) / 8;
@@ -75,6 +85,8 @@ namespace NyaFs.Filesystem.Xfs
         private const uint DirBlockMagic = 0x58444233; // XDB3
         private const uint DirDataMagic = 0x58444433;  // XDD3
         private const uint DirFreeMagic = 0x58444633;  // XDF3
+        private const uint AttrLeafMagic = 0x3BEE;  // attribute leaf (v3)
+        private const uint AttrRmtMagic = 0x5841524D; // XARM
         private const ushort DirLeaf1Magic = 0x3DF1;
         private const ushort DirLeafNMagic = 0x3DFF;
         private const ushort DirNodeMagic = 0x3EBE;
@@ -131,6 +143,32 @@ namespace NyaFs.Filesystem.Xfs
             public byte[] NameBytes;
             public byte[] Value;
             public byte Flags;
+            public bool Remote;
+            public int NameSize;     // on-disk name/value struct size (aligned)
+            public int ValueBlock;   // first logical dablk of a remote value
+            public int RemoteBlocks;
+            public uint Hash;
+        }
+
+        private sealed class AttrLeaf
+        {
+            public readonly List<AttrInfo> Entries = new List<AttrInfo>();
+            public int Index;
+            public int Logical;
+            public int NameBytes;
+            public int EntriesEnd;
+            public int FirstUsed;
+        }
+
+        private sealed class AttrBlock
+        {
+            public int Logical;
+            public ulong Fsb;
+            public int Kind;         // 0 leaf, 1 node, 2 remote
+            public AttrLeaf Leaf;
+            public AttrInfo Remote;
+            public int RemoteOffset;
+            public int RemoteBytes;
         }
 
         private sealed class Node
@@ -164,6 +202,16 @@ namespace NyaFs.Filesystem.Xfs
             public int ForkOff;
             public int DataForkBytes;
             public bool HasAttrs;
+
+            // non-shortform attribute fork
+            public int AttrFormat;       // 1 shortform, 2 extents
+            public int AttrLeafCount;
+            public bool AttrHasNode;
+            public readonly List<AttrLeaf> AttrLeaves = new List<AttrLeaf>();
+            public readonly List<AttrBlock> AttrBlocks = new List<AttrBlock>();
+            public readonly List<Extent> AttrExtents = new List<Extent>();
+            public int AttrDiskBlocks;
+            public int AttrANextents;
 
             // directory layout
             public bool ShortForm;
@@ -218,6 +266,8 @@ namespace NyaFs.Filesystem.Xfs
 
         private readonly long VolumeBytes;
         private readonly int MaxRunBlocks;
+        private readonly bool SparseInodes;
+        private readonly string Label;
 
         private long ImageBytes;
         private uint AgBlocks;
@@ -252,10 +302,22 @@ namespace NyaFs.Filesystem.Xfs
         /// multi-extent / bmbt code paths can be exercised deterministically.
         /// 0 means "no cap" (normal behaviour).
         /// </summary>
-        internal XfsWriter(long VolumeBytes, int MaxRunBlocks)
+        internal XfsWriter(long VolumeBytes, int MaxRunBlocks) : this(VolumeBytes, MaxRunBlocks, false, null)
+        {
+        }
+
+        /// <summary>
+        /// Full constructor used by the filesystem plugin. <paramref name="SparseInodes"/>
+        /// enables the v5 sparse-inode feature (XFS_SB_FEAT_INCOMPAT_SPINODES) while
+        /// still writing dense 64-inode chunks; <paramref name="Label"/> is the
+        /// 12-byte volume label.
+        /// </summary>
+        public XfsWriter(long VolumeBytes, int MaxRunBlocks, bool SparseInodes, string Label)
         {
             this.VolumeBytes = VolumeBytes;
             this.MaxRunBlocks = MaxRunBlocks;
+            this.SparseInodes = SparseInodes;
+            this.Label = Label ?? "";
         }
 
         public override bool HasRawStreamData => Image != null;
@@ -759,9 +821,12 @@ namespace NyaFs.Filesystem.Xfs
                     case NodeKind.Fifo:
                     case NodeKind.Socket:
                         Node.DataFormat = 0;
-                        Node.DataForkBytes = 8;
-                        Node.ForkOff = 1;
-                        Node.AttrBytes = LitinoSize - 8;
+                        if (!Node.HasAttrs)
+                        {
+                            Node.DataForkBytes = 8;
+                            Node.ForkOff = 1;
+                            Node.AttrBytes = LitinoSize - 8;
+                        }
                         if (Node.HasAttrs && (Node.AttrServiceBytes > Node.AttrBytes))
                             throw new PlanException($"XFS attributes of '{Node.Path}' do not fit the device inode");
                         break;
@@ -777,41 +842,271 @@ namespace NyaFs.Filesystem.Xfs
                 Node.AttrServiceBytes = 0;
                 Node.AttrBytes = 0;
                 Node.ForkOff = 0;
-                Node.DataForkBytes = LitinoSize;
+                Node.AttrFormat = 0;
+                Node.DataForkBytes = LitinoSize - (IsDeviceNode(Node) ? 8 : 0);
                 return;
             }
 
             Node.HasAttrs = true;
 
-            int Total = 4;
+            long Total = 4;
+            bool ShortFormPossible = true;
             foreach (var Attr in Node.Attrs)
             {
                 SplitAttrName(Node.Path, Attr);
 
                 if (Attr.NameBytes.Length > 255)
                     throw new PlanException($"XFS attribute name '{Attr.Name}' is longer than 255 bytes");
+                if (Attr.Value.Length > MaxAttrValue)
+                    throw new PlanException($"XFS attribute value of '{Attr.Name}' is larger than 64 KiB");
+
                 if (Attr.Value.Length > 255)
-                    throw new PlanException($"XFS attribute value of '{Attr.Name}' is longer than 255 bytes (shortform only)");
+                    ShortFormPossible = false;
 
                 Total += 3 + Attr.NameBytes.Length + Attr.Value.Length;
             }
 
-            if (Total > LitinoSize)
-                throw new PlanException($"XFS attribute set of '{Node.Path}' is too large for a shortform attribute fork");
+            bool FixedData = IsDeviceNode(Node);
 
-            Node.AttrServiceBytes = Total;
+            if (ShortFormPossible && (Total <= LitinoSize))
+            {
+                int AttrBytes = FixedData
+                    ? LitinoSize - 8
+                    : ((Total <= AttrShortFormMinForkBytes) ? AttrShortFormMinForkBytes : Align8((int)Total));
 
-            int AttrBytes = (Total <= AttrShortFormMinForkBytes)
-                ? AttrShortFormMinForkBytes
-                : Align8(Total);
+                if (Total <= AttrBytes)
+                {
+                    int DataBytes = LitinoSize - AttrBytes;
+                    if (DataBytes < 8)
+                        ShortFormPossible = false;
+                    else
+                    {
+                        Node.AttrFormat = 1;
+                        Node.AttrServiceBytes = (int)Total;
+                        Node.AttrBytes = AttrBytes;
+                        Node.DataForkBytes = DataBytes;
+                        Node.ForkOff = DataBytes / 8;
+                        return;
+                    }
+                }
+            }
 
-            if (AttrBytes > LitinoSize - 8)
-                throw new PlanException($"XFS attribute set of '{Node.Path}' is too large for a shortform attribute fork");
-
-            Node.AttrBytes = AttrBytes;
-            Node.DataForkBytes = LitinoSize - AttrBytes;
-            Node.ForkOff = Node.DataForkBytes / 8;
+            PrepareAttributeFork(Node, FixedData);
         }
+
+        private static bool IsDeviceNode(Node Node) =>
+            (Node.Kind == NodeKind.Character) || (Node.Kind == NodeKind.Block) ||
+            (Node.Kind == NodeKind.Fifo) || (Node.Kind == NodeKind.Socket);
+
+        /// <summary>
+        /// Lay out a non-shortform attribute fork: hash-sorted entries packed into
+        /// one or more v3 attribute leaves (with a node block when more than one
+        /// leaf is needed) and remote value blocks for values that do not fit the
+        /// leaf inline area.
+        /// </summary>
+        private void PrepareAttributeFork(Node Node, bool FixedData)
+        {
+            var Sorted = new List<AttrInfo>(Node.Attrs);
+            foreach (var Attr in Sorted)
+            {
+                int LocalSize = Align4(3 + Attr.NameBytes.Length + Attr.Value.Length);
+                Attr.Hash = HashName(Attr.NameBytes);
+                Attr.Remote = (LocalSize >= AttrLocalMaxEntrySize) || (Attr.Value.Length > MaxAttrValue);
+                Attr.NameSize = Attr.Remote
+                    ? Align4(11 + Attr.NameBytes.Length)
+                    : LocalSize;
+                Attr.RemoteBlocks = Attr.Remote
+                    ? (Attr.Value.Length + AttrRmtPayload - 1) / AttrRmtPayload
+                    : 0;
+            }
+
+            Sorted.Sort((A, B) =>
+            {
+                int C = A.Hash.CompareTo(B.Hash);
+                if (C != 0) return C;
+                return String.CompareOrdinal(A.Name, B.Name);
+            });
+
+            Node.Attrs.Clear();
+            Node.Attrs.AddRange(Sorted);
+
+            var Leaves = new List<AttrLeaf>();
+            AttrLeaf Current = null;
+
+            int BlockCount = 0;
+            foreach (var Attr in Sorted)
+            {
+                int Count = (Current?.Entries.Count ?? 0) + 1;
+                int Names = (Current?.NameBytes ?? 0) + Attr.NameSize;
+                int EntriesEnd = AttrLeafHdrSize + Count * AttrLeafEntrySize;
+                int FirstUsed = BlockSize - Names;
+
+                if ((Current == null) || (EntriesEnd > FirstUsed))
+                {
+                    Current = new AttrLeaf();
+                    Leaves.Add(Current);
+
+                    Count = 1;
+                    Names = Attr.NameSize;
+                    EntriesEnd = AttrLeafHdrSize + AttrLeafEntrySize;
+                    FirstUsed = BlockSize - Names;
+                }
+
+                if (EntriesEnd > FirstUsed)
+                    throw new PlanException($"XFS attribute set of '{Node.Path}' is too large for an attribute leaf block");
+
+                Current.Entries.Add(Attr);
+                Current.NameBytes = Names;
+                Current.EntriesEnd = EntriesEnd;
+                Current.FirstUsed = FirstUsed;
+                BlockCount += Attr.RemoteBlocks;
+            }
+
+            if (Leaves.Count == 0)
+                throw new PlanException($"XFS attribute set of '{Node.Path}' is empty");
+
+            bool HasNode = Leaves.Count > 1;
+            int TotalBlocks = BlockCount + Leaves.Count + (HasNode ? 1 : 0);
+
+            Node.AttrLeafCount = Leaves.Count;
+            Node.AttrHasNode = HasNode;
+            Node.AttrLeaves.Clear();
+            Node.AttrLeaves.AddRange(Leaves);
+            Node.AttrBlocks.Clear();
+            Node.AttrExtents.Clear();
+            Node.AttrDiskBlocks = TotalBlocks;
+
+            AllocateAttrSpace(Node, TotalBlocks);
+
+            int Logical = 0;
+            if (HasNode)
+            {
+                Node.AttrBlocks.Add(new AttrBlock
+                {
+                    Logical = Logical,
+                    Fsb = AttrFsb(Node, Logical),
+                    Kind = 1
+                });
+                Logical++;
+            }
+
+            for (int Index = 0; Index < Leaves.Count; Index++)
+            {
+                var Leaf = Leaves[Index];
+                Leaf.Index = Index;
+                Leaf.Logical = Logical;
+                Node.AttrBlocks.Add(new AttrBlock
+                {
+                    Logical = Logical,
+                    Fsb = AttrFsb(Node, Logical),
+                    Kind = 0,
+                    Leaf = Leaf
+                });
+                Logical++;
+            }
+
+            foreach (var Attr in Sorted)
+            {
+                if (!Attr.Remote)
+                    continue;
+
+                Attr.ValueBlock = Logical;
+                for (int I = 0; I < Attr.RemoteBlocks; I++)
+                {
+                    int Offset = I * AttrRmtPayload;
+                    int Bytes = Math.Min(AttrRmtPayload, Attr.Value.Length - Offset);
+                    Node.AttrBlocks.Add(new AttrBlock
+                    {
+                        Logical = Logical,
+                        Fsb = AttrFsb(Node, Logical),
+                        Kind = 2,
+                        Remote = Attr,
+                        RemoteOffset = Offset,
+                        RemoteBytes = Bytes
+                    });
+                    Logical++;
+                }
+            }
+
+            int ANextents = Node.AttrExtents.Count;
+            int ForkOff;
+
+            if (FixedData)
+            {
+                if (ANextents * 16 > LitinoSize - 8)
+                    throw new PlanException($"XFS attributes of '{Node.Path}' need too many extents for the device inode");
+
+                ForkOff = 1;
+            }
+            else
+            {
+                if (ANextents * 16 <= LitinoSize - AttrShortFormMinForkBytes)
+                    ForkOff = AttrShortFormMinForkBytes / 8;
+                else
+                    ForkOff = (ANextents * 16 + 7) / 8;
+
+                // Keep at least 24 bytes for the data fork.
+                if (ForkOff > (LitinoSize - 24) / 8)
+                    throw new PlanException($"XFS attributes of '{Node.Path}' need too many extents for the inode");
+            }
+
+            Node.AttrFormat = 2;
+            Node.AttrANextents = ANextents;
+            Node.AttrBytes = LitinoSize - ForkOff * 8;
+            Node.ForkOff = ForkOff;
+            Node.DataForkBytes = ForkOff * 8;
+        }
+
+        private void AllocateAttrSpace(Node Node, int Blocks)
+        {
+            int Done = 0;
+            while (Done < Blocks)
+            {
+                int Want = Blocks - Done;
+                if (MaxRunBlocks > 0)
+                    Want = Math.Min(Want, MaxRunBlocks);
+
+                if (!FindLargestRun(out int Ag, out int Start, out int Length))
+                    throw new PlanException($"XFS image has no free space for the attributes of '{Node.Path}'", true);
+
+                int Take = Math.Min(Want, Length);
+                for (int I = 0; I < Take; I++)
+                    Used[Ag][Start + I] = true;
+
+                AddAttrExtent(Node, (ulong)Done,
+                    ((ulong)Ag << AgBlkLog) | (ulong)Start, (uint)Take);
+
+                Done += Take;
+            }
+        }
+
+        private static void AddAttrExtent(Node Node, ulong Logical, ulong Fsb, uint Blocks)
+        {
+            if (Node.AttrExtents.Count > 0)
+            {
+                var Last = Node.AttrExtents[Node.AttrExtents.Count - 1];
+                if ((Last.StartOff + Last.Blocks == Logical) && (Last.StartBlock + Last.Blocks == Fsb))
+                {
+                    Last.Blocks += Blocks;
+                    return;
+                }
+            }
+
+            Node.AttrExtents.Add(new Extent { StartOff = Logical, StartBlock = Fsb, Blocks = Blocks });
+        }
+
+        private static ulong AttrFsb(Node Node, int Logical)
+        {
+            foreach (var Extent in Node.AttrExtents)
+            {
+                if ((Logical >= (int)Extent.StartOff) && (Logical < (int)(Extent.StartOff + Extent.Blocks)))
+                    return Extent.StartBlock + (ulong)(Logical - (int)Extent.StartOff);
+            }
+
+            throw new PlanException($"XFS internal error: missing attribute block {Logical} for '{Node.Path}'");
+        }
+
+        private static int Align4(int Value) => (Value + 3) & ~3;
 
         private static void SplitAttrName(string Path, AttrInfo Attr)
         {
@@ -1202,7 +1497,7 @@ namespace NyaFs.Filesystem.Xfs
             foreach (var Extent in Node.Extents)
                 Blocks += (int)Extent.Blocks;
 
-            Node.DiNblocks = Blocks + Node.BmbtLeafCount;
+            Node.DiNblocks = Blocks + Node.BmbtLeafCount + Node.AttrDiskBlocks;
         }
 
         private ulong AllocateSingleBlock()
@@ -1329,6 +1624,9 @@ namespace NyaFs.Filesystem.Xfs
 
                 if (Node.BmbtLeafCount > 0)
                     WriteBmbtLeaves(Buffer, Node);
+
+                if (Node.AttrFormat == 2)
+                    WriteAttrBlocks(Buffer, Node);
             }
 
             foreach (var Chunk in Chunks)
@@ -1714,6 +2012,139 @@ namespace NyaFs.Filesystem.Xfs
                 PutBe64(Data, 0xB0 + 4 + MaxRecords * 8 + I * 8, Node.BmbtFsbs[I]);
         }
 
+        // --------------------------------------------------------- attributes
+
+        private void WriteAttrBlocks(byte[] Buffer, Node Node)
+        {
+            foreach (var Descriptor in Node.AttrBlocks)
+            {
+                switch (Descriptor.Kind)
+                {
+                    case 0:
+                        WriteAttrLeafBlock(Buffer, Node, Descriptor);
+                        break;
+
+                    case 1:
+                        WriteAttrNodeBlock(Buffer, Node);
+                        break;
+
+                    case 2:
+                        WriteAttrRemoteBlock(Buffer, Node, Descriptor);
+                        break;
+                }
+            }
+        }
+
+        private void WriteAttrLeafBlock(byte[] Buffer, Node Node, AttrBlock Descriptor)
+        {
+            var Leaf = Descriptor.Leaf;
+            var Block = new byte[BlockSize];
+
+            int Pos = BlockSize;
+            for (int I = 0; I < Leaf.Entries.Count; I++)
+            {
+                var Attr = Leaf.Entries[I];
+                Pos -= Attr.NameSize;
+
+                int Entry = AttrLeafHdrSize + I * AttrLeafEntrySize;
+                PutBe32(Block, Entry, Attr.Hash);
+                PutBe16(Block, Entry + 4, Pos);
+                Block[Entry + 6] = (byte)(Attr.Flags | (Attr.Remote ? 0 : (byte)0x01));
+                Block[Entry + 7] = 0;
+
+                if (Attr.Remote)
+                {
+                    PutBe32(Block, Pos, (uint)Attr.ValueBlock);
+                    PutBe32(Block, Pos + 4, (uint)Attr.Value.Length);
+                    Block[Pos + 8] = (byte)Attr.NameBytes.Length;
+                    System.Buffer.BlockCopy(Attr.NameBytes, 0, Block, Pos + 9, Attr.NameBytes.Length);
+                }
+                else
+                {
+                    PutBe16(Block, Pos, (ushort)Attr.Value.Length);
+                    Block[Pos + 2] = (byte)Attr.NameBytes.Length;
+                    System.Buffer.BlockCopy(Attr.NameBytes, 0, Block, Pos + 3, Attr.NameBytes.Length);
+                    System.Buffer.BlockCopy(Attr.Value, 0, Block, Pos + 3 + Attr.NameBytes.Length, Attr.Value.Length);
+                }
+            }
+
+            PutBe32(Block, 0x00, ForwLeaf(Node, Leaf));
+            PutBe32(Block, 0x04, BackLeaf(Node, Leaf));
+
+            WriteDa3Header(Block, (ushort)AttrLeafMagic, Descriptor.Fsb, Node.Ino);
+
+            PutBe16(Block, 0x38, (ushort)Leaf.Entries.Count);
+            PutBe16(Block, 0x3A, (ushort)Leaf.NameBytes);
+            PutBe16(Block, 0x3C, (ushort)Leaf.FirstUsed);
+            Block[0x3E] = 0;
+            Block[0x3F] = 0;
+
+            int Free = Leaf.FirstUsed - Leaf.EntriesEnd;
+            if (Free > 0)
+            {
+                PutBe16(Block, 0x40, (ushort)Leaf.EntriesEnd);
+                PutBe16(Block, 0x42, (ushort)Free);
+            }
+
+            PutBe32(Block, 0x4C, 0);
+
+            SetCrc(Block, 0x0C, BlockSize);
+            System.Buffer.BlockCopy(Block, 0, Buffer, (int)FsbToByte(Descriptor.Fsb), BlockSize);
+        }
+
+        private static uint ForwLeaf(Node Node, AttrLeaf Leaf)
+        {
+            int Next = Leaf.Index + 1;
+            return (Next < Node.AttrLeaves.Count) ? (uint)Node.AttrLeaves[Next].Logical : 0;
+        }
+
+        private static uint BackLeaf(Node Node, AttrLeaf Leaf)
+        {
+            int Previous = Leaf.Index - 1;
+            return (Previous >= 0) ? (uint)Node.AttrLeaves[Previous].Logical : 0;
+        }
+
+        private void WriteAttrNodeBlock(byte[] Buffer, Node Node)
+        {
+            var Block = new byte[BlockSize];
+            var Descriptor = Node.AttrBlocks[0];
+
+            WriteDa3Header(Block, DirNodeMagic, Descriptor.Fsb, Node.Ino);
+            PutBe16(Block, 0x38, (ushort)Node.AttrLeaves.Count);
+            PutBe16(Block, 0x3A, 1);
+
+            int Pos = AttrNodeHdrSize;
+            foreach (var Leaf in Node.AttrLeaves)
+            {
+                PutBe32(Block, Pos, Leaf.Entries[Leaf.Entries.Count - 1].Hash);
+                PutBe32(Block, Pos + 4, (uint)Leaf.Logical);
+                Pos += 8;
+            }
+
+            SetCrc(Block, 0x0C, BlockSize);
+            System.Buffer.BlockCopy(Block, 0, Buffer, (int)FsbToByte(Descriptor.Fsb), BlockSize);
+        }
+
+        private void WriteAttrRemoteBlock(byte[] Buffer, Node Node, AttrBlock Descriptor)
+        {
+            var Block = new byte[BlockSize];
+            var Attr = Descriptor.Remote;
+
+            PutBe32(Block, 0x00, AttrRmtMagic);
+            PutBe32(Block, 0x04, (uint)Descriptor.RemoteOffset);
+            PutBe32(Block, 0x08, (uint)Descriptor.RemoteBytes);
+            System.Buffer.BlockCopy(VolumeUuid, 0, Block, 0x10, VolumeUuid.Length);
+            PutBe64(Block, 0x20, Node.Ino);
+            PutBe64(Block, 0x28, Daddr(Descriptor.Fsb));
+            PutBe64(Block, 0x30, 0);
+
+            System.Buffer.BlockCopy(Attr.Value, Descriptor.RemoteOffset, Block,
+                AttrRmtHdrSize, Descriptor.RemoteBytes);
+
+            SetCrc(Block, 0x0C, BlockSize);
+            System.Buffer.BlockCopy(Block, 0, Buffer, (int)FsbToByte(Descriptor.Fsb), BlockSize);
+        }
+
         // ----------------------------------------------------------------- inodes
 
         private void WriteInodeChunk(byte[] Buffer, Chunk Chunk)
@@ -1758,8 +2189,9 @@ namespace NyaFs.Filesystem.Xfs
             PutBe64(Data, 0x38, (ulong)Node.DiSize);
             PutBe64(Data, 0x40, (ulong)Node.DiNblocks);
             PutBe32(Data, 0x4C, (uint)Node.DiNextents);
+            PutBe16(Data, 0x50, (ushort)Node.AttrANextents);
             Data[0x52] = (byte)Node.ForkOff;
-            Data[0x53] = (byte)(Node.HasAttrs ? 1 : 2);  // di_aformat
+            Data[0x53] = (byte)((Node.AttrFormat == 1) ? 1 : 2);  // di_aformat
             PutBe32(Data, 0x5C, Node.Ino);               // di_gen
             PutBe32(Data, 0x60, 0xFFFFFFFF);             // di_next_unlinked
             PutBe64(Data, 0x68, 2);                      // di_changecount
@@ -1825,6 +2257,14 @@ namespace NyaFs.Filesystem.Xfs
         private void WriteAttrFork(byte[] Data, Node Node)
         {
             int Pos = 0xB0 + Node.DataForkBytes;
+
+            if (Node.AttrFormat == 2)
+            {
+                for (int I = 0; I < Node.AttrExtents.Count; I++)
+                    WriteExtentRecord(Data, Pos + I * 16, Node.AttrExtents[I]);
+                return;
+            }
+
             int Total = 4;
             foreach (var Attr in Node.Attrs)
                 Total += 3 + Attr.NameBytes.Length + Attr.Value.Length;
@@ -1975,7 +2415,16 @@ namespace NyaFs.Filesystem.Xfs
                         Free |= (1UL << I);
 
                 PutBe32(Ino, InoCount * 16, Chunk.StartIno);
-                PutBe32(Ino, InoCount * 16 + 4, (uint)Chunk.FreeCount);
+                if (SparseInodes)
+                {
+                    PutBe16(Ino, InoCount * 16 + 4, 0);              // no holes: dense chunk
+                    Ino[InoCount * 16 + 6] = (byte)InodesPerChunk;   // ir_count
+                    Ino[InoCount * 16 + 7] = (byte)Chunk.FreeCount;  // ir_freecount
+                }
+                else
+                {
+                    PutBe32(Ino, InoCount * 16 + 4, (uint)Chunk.FreeCount);
+                }
                 PutBe64(Ino, InoCount * 16 + 8, Free);
                 InoCount++;
             }
@@ -2101,10 +2550,17 @@ namespace NyaFs.Filesystem.Xfs
             PutBe32(Data, 0x58, AgCount);
             PutBe32(Data, 0x5C, 0);                             // rbmblocks
             PutBe32(Data, 0x60, LogBlocks);
-            PutBe16(Data, 0x64, 0xB4A5);                        // versionnum
+            PutBe16(Data, 0x64, SparseInodes ? 0xB4B5 : 0xB4A5); // versionnum
             PutBe16(Data, 0x66, SectorSize);
             PutBe16(Data, 0x68, InodeSize);
             PutBe16(Data, 0x6A, InodesPerBlock);
+
+            if (!String.IsNullOrEmpty(Label))
+            {
+                byte[] Name = Encoding.UTF8.GetBytes(Label);
+                int Count = Math.Min(12, Name.Length);
+                System.Buffer.BlockCopy(Name, 0, Data, 0x6C, Count);
+            }
 
             Data[0x78] = BlockLog;
             Data[0x79] = SectLog;
@@ -2121,14 +2577,15 @@ namespace NyaFs.Filesystem.Xfs
             PutBe64(Data, 0x98, 0);                             // frextents
             PutBe64(Data, 0xA0, 0);                             // uquotino
             PutBe64(Data, 0xA8, 0);                             // gquotino
-            PutBe32(Data, 0xB4, 4);                             // inoalignmt
+            PutBe32(Data, 0xB4, SparseInodes ? 8u : 4u);        // inoalignmt
             PutBe32(Data, 0xC4, 1);                             // logsunit
             PutBe32(Data, 0xC8, 0x18A);                         // features2
             PutBe32(Data, 0xCC, 0x18A);                         // bad_features2
             PutBe32(Data, 0xD0, 0);                             // features_compat
             PutBe32(Data, 0xD4, 0);                             // features_ro_compat
-            PutBe32(Data, 0xD8, 1);                             // features_incompat (FTYPE)
+            PutBe32(Data, 0xD8, SparseInodes ? 3u : 1u);        // features_incompat (FTYPE[, SPINODES])
             PutBe32(Data, 0xDC, 0);                             // features_log_incompat
+            PutBe32(Data, 0xE4, SparseInodes ? 4u : 0u);        // spino_align
             PutBe64(Data, 0xF0, 0);                             // lsn
 
             SetCrc(Data, 0xE0, SectorSize);

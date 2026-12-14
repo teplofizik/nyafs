@@ -26,6 +26,15 @@ namespace NyaFs.Filesystem.Xfs
         private const uint BmapMagic = 0x424d4150;      // BMAP
         private const uint BmapCrcMagic = 0x424d4133;   // BMA3
 
+        private const uint AttrLeafMagic = 0x3BEE;      // XFS_ATTR3_LEAF_MAGIC
+        private const ushort AttrNodeMagic = 0x3EBE;    // XFS_DA3_NODE_MAGIC
+        private const uint AttrRmtMagic = 0x5841524D;   // XARM
+        private const int AttrLeafHdrSize = 80;
+        private const int AttrLeafEntrySize = 8;
+        private const int AttrRmtHdrSize = 56;
+        private const int InodeChunkInodes = 64;
+        private const int InodesPerHolemaskBit = 16;
+
         private const int Dir2DataHdrSize = 16;
         private const int Dir3DataHdrSize = 64;
         private const int Dir2LeafEntrySize = 8;
@@ -46,20 +55,32 @@ namespace NyaFs.Filesystem.Xfs
             public ushort Mode;
             public int Version;
             public int Format;
+            public int AFormat;
             public uint Uid;
             public uint Gid;
             public uint Nlink;
             public ulong Size;
             public ulong Nextents;
+            public int ANextents;
             public byte ForkOff;
             public int DataForkStart;
             public int DataForkLength;
+            public int AttrForkStart;
+            public int AttrForkLength;
             public FilesystemItemType Type;
             public DateTime Atime;
             public DateTime Mtime;
             public DateTime Ctime;
             public DateTime Crtime;
             public Dictionary<string, byte[]> Xattrs;
+        }
+
+        /// <summary>One inobt record: a 64-inode window, possibly sparse.</summary>
+        private sealed class InodeChunk
+        {
+            public uint StartIno;
+            public ulong AllocMask;
+            public ulong FreeMask;
         }
 
         private sealed class DirEntry
@@ -89,9 +110,13 @@ namespace NyaFs.Filesystem.Xfs
         private readonly ulong RootIno;
         private readonly bool V5;
         private readonly bool HasFtype;
+        private readonly bool SparseInodes;
         private readonly Dictionary<ulong, Inode> Inodes = new Dictionary<ulong, Inode>();
         private readonly Dictionary<string, Node> Nodes = new Dictionary<string, Node>(StringComparer.Ordinal);
         private readonly Dictionary<ulong, Node> NodesById = new Dictionary<ulong, Node>();
+        private readonly List<InodeChunk> Chunks = new List<InodeChunk>();
+        private readonly List<InodeChunk>[] ChunksByAg;
+        private readonly bool ChunksValid;
         private readonly Node Root;
 
         public long VolumeBytes => Data.Length;
@@ -115,6 +140,13 @@ namespace NyaFs.Filesystem.Xfs
             V5 = (Version == 5);
             var Features2 = ReadBe32(0xC8) | ReadBe32(0xCC);
             HasFtype = V5 || ((Features2 & 0x00000200) != 0);
+            SparseInodes = (ReadBe32(0xD8) & 0x00000002) != 0;
+
+            ChunksByAg = new List<InodeChunk>[AgCount];
+            for (int Ag = 0; Ag < AgCount; Ag++)
+                ChunksByAg[Ag] = new List<InodeChunk>();
+
+            ChunksValid = BuildInodeChunks();
 
             var RootInode = ReadInode(RootIno);
             if (RootInode == null)
@@ -187,21 +219,31 @@ namespace NyaFs.Filesystem.Xfs
             if (H.Xattrs != null)
                 return H.Xattrs;
 
-            if ((H.ForkOff == 0) || (H.DataForkStart <= 0))
+            if ((H.ForkOff == 0) || (H.AttrForkStart <= 0) || (H.AttrForkLength < 4) ||
+                (H.AttrForkStart + H.AttrForkLength > Data.Length))
                 return null;
 
-            int CoreSize = (H.Version == 3) ? 176 : 100;
-            int Start = H.DataForkStart + H.DataForkLength;
-            int Length = (int)InodeSize - CoreSize - H.DataForkLength;
-            if ((Start <= 0) || (Length < 4) || (Start + Length > Data.Length))
-                return null;
+            var Result = new Dictionary<string, byte[]>(StringComparer.Ordinal);
+
+            if (H.AFormat == 1)
+                ReadShortFormAttrs(H, Result);
+            else if ((H.AFormat == 2) || (H.AFormat == 3))
+                ReadLeafAttrs(H, Result);
+
+            H.Xattrs = Result;
+            return Result;
+        }
+
+        private void ReadShortFormAttrs(Inode H, Dictionary<string, byte[]> Result)
+        {
+            int Start = H.AttrForkStart;
+            int Length = H.AttrForkLength;
 
             int Total = ReadBe16(Start);
             int Count = Data[Start + 2];
             if ((Total < 4) || (Total > Length))
                 Total = Length;
 
-            var Result = new Dictionary<string, byte[]>(StringComparer.Ordinal);
             int Pos = Start + 4;
             int End = Start + Total;
             for (int I = 0; (I < Count) && (Pos + 3 <= End); I++)
@@ -219,18 +261,180 @@ namespace NyaFs.Filesystem.Xfs
                 Array.Copy(Data, Pos, Value, 0, ValueLength);
                 Pos += ValueLength;
 
-                string Name;
-                if ((Flags & 0x04) != 0)
-                    Name = "security." + Suffix;
-                else if ((Flags & 0x02) != 0)
-                    Name = "trusted." + Suffix;
-                else
-                    Name = "user." + Suffix;
-                Result[Name] = Value;
+                Result[AttrFullName(Flags, Suffix)] = Value;
+            }
+        }
+
+        private static string AttrFullName(byte Flags, string Suffix)
+        {
+            if ((Flags & 0x04) != 0)
+                return "security." + Suffix;
+            if ((Flags & 0x02) != 0)
+                return "trusted." + Suffix;
+            return "user." + Suffix;
+        }
+
+        private List<Extent> GetAttrExtents(Inode H)
+        {
+            var Result = new List<Extent>();
+            if ((H.AttrForkStart <= 0) || (H.AttrForkLength < 4))
+                return Result;
+
+            if (H.AFormat == 2)
+            {
+                int Count = (int)Math.Min((uint)H.ANextents, (uint)(H.AttrForkLength / 16));
+                for (int I = 0; I < Count; I++)
+                    AddExtent(H.AttrForkStart + I * 16, Result);
+                return Result;
             }
 
-            H.Xattrs = Result;
+            if (H.AFormat == 3)
+            {
+                int Start = H.AttrForkStart;
+                int Level = ReadBe16(Start);
+                int Count = ReadBe16(Start + 2);
+                int MaxRecords = (H.AttrForkLength - 4) / 16;
+                if (MaxRecords <= 0)
+                    return Result;
+
+                if (Level == 0)
+                {
+                    for (int I = 0; (I < Count) && (I < MaxRecords); I++)
+                        AddExtent(Start + 4 + I * 16, Result);
+                    return Result;
+                }
+
+                int PtrStart = Start + 4 + MaxRecords * 8;
+                for (int I = 0; (I < Count) && (PtrStart + (I + 1) * 8 <= Start + H.AttrForkLength); I++)
+                    ReadBmbtBlock(ReadBe64(PtrStart + I * 8), Result, 1);
+            }
+
             return Result;
+        }
+
+        private void ReadLeafAttrs(Inode H, Dictionary<string, byte[]> Result)
+        {
+            var Extents = GetAttrExtents(H);
+            if (Extents.Count == 0)
+                return;
+
+            foreach (var Extent in Extents)
+            {
+                if (Extent.Hole || Extent.Unwritten)
+                    continue;
+
+                for (ulong I = 0; I < Extent.BlockCount; I++)
+                {
+                    long Offset = FsbOffset(Extent.StartBlock + I);
+                    if ((Offset < 0) || (Offset + BlockSize > Data.Length))
+                        continue;
+
+                    uint Magic = ReadBe16(Offset + 0x08);
+                    if (Magic != AttrLeafMagic)
+                        continue;
+
+                    ParseAttrLeaf(H, Extents, Offset, Result);
+                }
+            }
+        }
+
+        private void ParseAttrLeaf(Inode H, List<Extent> Extents, long Offset, Dictionary<string, byte[]> Result)
+        {
+            int Count = ReadBe16(Offset + 0x38);
+            int FirstUsed = ReadBe16(Offset + 0x3C);
+            if (FirstUsed == 0)
+                FirstUsed = (int)BlockSize;
+
+            int Max = (int)Math.Min((uint)Count, (uint)((BlockSize - AttrLeafHdrSize) / AttrLeafEntrySize));
+            for (int I = 0; I < Max; I++)
+            {
+                int Entry = (int)Offset + AttrLeafHdrSize + I * AttrLeafEntrySize;
+                int NameIdx = ReadBe16(Entry + 4);
+                byte Flags = Data[Entry + 6];
+                if ((Flags & 0x80) != 0)      // XFS_ATTR_INCOMPLETE
+                    continue;
+                if ((NameIdx < FirstUsed) || (NameIdx + 3 > BlockSize))
+                    continue;
+
+                int NameOffset = (int)Offset + NameIdx;
+                string Suffix;
+                byte[] Value;
+
+                if ((Flags & 0x01) != 0)
+                {
+                    int ValueLength = ReadBe16(NameOffset);
+                    int NameLength = Data[NameOffset + 2];
+                    if ((NameLength == 0) || (NameOffset + 3 + NameLength + ValueLength > Data.Length))
+                        continue;
+
+                    Suffix = Encoding.UTF8.GetString(Data, NameOffset + 3, NameLength);
+                    Value = new byte[ValueLength];
+                    Array.Copy(Data, NameOffset + 3 + NameLength, Value, 0, ValueLength);
+                }
+                else
+                {
+                    uint ValueBlock = ReadBe32(NameOffset);
+                    uint ValueLength = ReadBe32(NameOffset + 4);
+                    int NameLength = Data[NameOffset + 8];
+                    if ((NameLength == 0) || (NameOffset + 9 + NameLength > Data.Length))
+                        continue;
+
+                    Suffix = Encoding.UTF8.GetString(Data, NameOffset + 9, NameLength);
+                    Value = ReadRemoteValue(Extents, ValueBlock, ValueLength);
+                    if (Value == null)
+                        continue;
+                }
+
+                Result[AttrFullName(Flags, Suffix)] = Value;
+            }
+        }
+
+        private byte[] ReadRemoteValue(List<Extent> Extents, uint ValueBlock, uint ValueLength)
+        {
+            if (ValueLength > 65536)
+                return null;
+
+            var Result = new byte[ValueLength];
+            int Payload = (int)BlockSize - AttrRmtHdrSize;
+            long Blocks = ((long)ValueLength + Payload - 1) / Payload;
+
+            for (long I = 0; I < Blocks; I++)
+            {
+                long Offset = AttrLogicalOffset(Extents, (ulong)(ValueBlock + I));
+                if ((Offset < 0) || (Offset + BlockSize > Data.Length))
+                    return null;
+                if (ReadBe32(Offset) != AttrRmtMagic)
+                    return null;
+
+                uint RemoteOffset = ReadBe32(Offset + 4);
+                uint RemoteBytes = ReadBe32(Offset + 8);
+                if (RemoteOffset >= ValueLength)
+                    continue;
+
+                int Copy = (int)Math.Min(RemoteBytes, ValueLength - RemoteOffset);
+                Copy = Math.Min(Copy, Payload);
+                if (Copy <= 0)
+                    continue;
+
+                Array.Copy(Data, Offset + AttrRmtHdrSize, Result, (int)RemoteOffset, Copy);
+            }
+
+            return Result;
+        }
+
+        private long AttrLogicalOffset(List<Extent> Extents, ulong Logical)
+        {
+            foreach (var Extent in Extents)
+            {
+                if (Extent.Hole || Extent.Unwritten)
+                    continue;
+                if ((Logical < Extent.StartOff) || (Logical >= Extent.StartOff + Extent.BlockCount))
+                    continue;
+
+                return FsbOffset(Extent.StartBlock + (Logical - Extent.StartOff));
+            }
+
+            return -1;
         }
 
         private byte[] ReadExtentBlocks(Inode H)
@@ -389,6 +593,8 @@ namespace NyaFs.Filesystem.Xfs
                 return null;
             if (ReadBe16(Offset) != InodeMagic)
                 return null;
+            if (!InodeChunkHas(Ino))
+                return null;
 
             int Version = Data[Offset + 4];
             int Format = Data[Offset + 5];
@@ -419,14 +625,18 @@ namespace NyaFs.Filesystem.Xfs
                 Mode = ReadBe16(Offset + 0x02),
                 Version = Version,
                 Format = Format,
+                AFormat = Data[Offset + 0x53],
                 Uid = ReadBe32(Offset + 0x08),
                 Gid = ReadBe32(Offset + 0x0C),
                 Nlink = ReadBe32(Offset + 0x10),
                 Size = ReadBe64(Offset + 0x38),
                 Nextents = Nextents,
+                ANextents = ReadBe16(Offset + 0x50),
                 ForkOff = ForkOff,
                 DataForkStart = (int)Offset + CoreSize,
                 DataForkLength = DataEnd - CoreSize,
+                AttrForkStart = (int)Offset + CoreSize + ForkOff * 8,
+                AttrForkLength = Math.Max(0, (int)InodeSize - CoreSize - ForkOff * 8),
                 Atime = ReadTimestamp(Offset + 0x20),
                 Mtime = ReadTimestamp(Offset + 0x28),
                 Ctime = ReadTimestamp(Offset + 0x30),
@@ -454,6 +664,156 @@ namespace NyaFs.Filesystem.Xfs
             ulong Fsb = Agno * AgBlocks + AgBno;
             long Result = (long)(Fsb * BlockSize + OffInBlock * InodeSize);
             return (Result >= 0 && Result < Data.Length) ? Result : -1;
+        }
+
+        /// <summary>
+        /// Walk every AG's inode btree and remember the allocated inode ranges.
+        /// Dense and sparse (ir_holemask/ir_count) records are both decoded.
+        /// </summary>
+        private bool BuildInodeChunks()
+        {
+            bool Any = false;
+
+            for (int Ag = 0; Ag < AgCount; Ag++)
+            {
+                long AgBase = FsbOffset(((ulong)Ag << AgBlkLog));
+                if ((AgBase < 0) || (AgBase + 3 * 512 > Data.Length))
+                    continue;
+
+                long Agi = AgBase + 2 * 512;
+                if (ReadBe32(Agi) != 0x58414749) // XAGI
+                    continue;
+
+                uint Root = ReadBe32(Agi + 0x14);
+                if (Root == 0)
+                    continue;
+
+                if (ReadInobtBlock(Ag, Root, 0))
+                    Any = true;
+            }
+
+            return Any;
+        }
+
+        private bool ReadInobtBlock(int Ag, uint AgBno, int Depth)
+        {
+            if (Depth > 10)
+                return false;
+
+            long Offset = FsbOffset(((ulong)Ag << AgBlkLog) | AgBno);
+            if ((Offset < 0) || (Offset + 16 > Data.Length))
+                return false;
+
+            uint Magic = ReadBe32(Offset);
+            if ((Magic != 0x49414233) && (Magic != 0x49414254)) // IAB3 / IABT
+                return false;
+
+            int Header = (Magic == 0x49414233) ? 56 : 16;
+            int Level = ReadBe16(Offset + 4);
+            int Count = ReadBe16(Offset + 6);
+            if ((Offset + Header > Data.Length) || (Count < 0))
+                return false;
+
+            if (Level == 0)
+            {
+                int Max = (int)((BlockSize - Header) / 16);
+                for (int I = 0; (I < Count) && (I < Max); I++)
+                    DecodeInobtRecord(Ag, Offset + Header + I * 16);
+
+                return true;
+            }
+
+            int MaxRecs = (int)((BlockSize - Header) / 8);
+            if (MaxRecs <= 0)
+                return false;
+
+            long Ptr = Offset + Header + MaxRecs * 4;
+            bool Any = false;
+            for (int I = 0; (I < Count) && (Ptr + (I + 1) * 4 <= Offset + BlockSize); I++)
+            {
+                uint Child = ReadBe32(Ptr + I * 4);
+                if (ReadInobtBlock(Ag, Child, Depth + 1))
+                    Any = true;
+            }
+
+            return Any;
+        }
+
+        private void DecodeInobtRecord(int Ag, long Offset)
+        {
+            if ((Offset < 0) || (Offset + 16 > Data.Length))
+                return;
+
+            uint StartIno = ReadBe32(Offset);
+            ulong Free = ReadBe64(Offset + 8);
+            ushort HoleMask = 0;
+
+            if (SparseInodes)
+                HoleMask = ReadBe16(Offset + 4);
+
+            ulong AllocMask = SparseInodes ? ChunkAllocMask(HoleMask) : ulong.MaxValue;
+
+            var Chunk = new InodeChunk
+            {
+                StartIno = StartIno,
+                AllocMask = AllocMask,
+                FreeMask = Free & AllocMask
+            };
+
+            ChunksByAg[Ag].Add(Chunk);
+            Chunks.Add(Chunk);
+        }
+
+        /// <summary>
+        /// Expand the 16-bit sparse inode hole mask to a per-inode allocation mask:
+        /// a clear hole-mask bit means the 16 inodes of that group are owned.
+        /// </summary>
+        internal static ulong ChunkAllocMask(ushort HoleMask)
+        {
+            // A 64-inode chunk is covered by the four low holemask bits
+            // (XFS_INODES_PER_HOLEMASK_BIT = 16). Higher bits are not valid on
+            // disk and are ignored.
+            ulong Result = 0;
+            for (int Bit = 0; Bit < 4; Bit++)
+            {
+                if ((HoleMask & (1 << Bit)) != 0)
+                    continue;
+
+                ulong Group = ((1UL << InodesPerHolemaskBit) - 1) << (Bit * InodesPerHolemaskBit);
+                Result |= Group;
+            }
+
+            return Result;
+        }
+
+        private bool InodeChunkHas(ulong Ino)
+        {
+            if (!ChunksValid)
+                return true;
+
+            int InoBits = AgBlkLog + InopBlog;
+            if ((InoBits <= 0) || (InoBits >= 63))
+                return true;
+
+            ulong Agno = Ino >> InoBits;
+            if (Agno >= AgCount)
+                return false;
+
+            uint AgIno = (uint)(Ino & ((1UL << InoBits) - 1));
+            uint Start = AgIno & ~(uint)(InodeChunkInodes - 1);
+
+            foreach (var Chunk in ChunksByAg[Agno])
+            {
+                if (Chunk.StartIno != Start)
+                    continue;
+
+                int Slot = (int)(AgIno - Start);
+                if (((Chunk.AllocMask >> Slot) & 1) == 0)
+                    return false;
+                return ((Chunk.FreeMask >> Slot) & 1) == 0;
+            }
+
+            return true;
         }
 
         private List<DirEntry> ReadDirectory(Inode Dir)

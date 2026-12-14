@@ -365,6 +365,15 @@ namespace NyaFs.Filesystem.Ext2
             List<Types.ExtDirectoryEntry> Entries = new List<Types.ExtDirectoryEntry>();
             int BlockSize = Convert.ToInt32(Superblock.BlockSize);
 
+            // Hashed directories (dir_index): block 0 is a dx_root index, so a linear walk would
+            // return the index metadata as garbage names. Follow the htree instead.
+            if ((Dir.Flags & EXT4_INDEX_FL) != 0)
+            {
+                var Indexed = TryGetIndexedDirEntries(Dir, DirContent, BlockSize);
+                if (Indexed != null)
+                    return Indexed.OrderBy(E => E.Name).ToArray();
+            }
+
             // Walk block by block: with metadata_csum every directory block ends with a 12-byte
             // ext4_dir_entry_tail whose first dword is 0, so a linear scan would stop after the
             // first block of a multi-block directory.
@@ -390,6 +399,142 @@ namespace NyaFs.Filesystem.Ext2
             }
 
             return Entries.OrderBy(E => E.Name).ToArray();
+        }
+
+        /// <summary>
+        /// EXT4_INDEX_FL: the directory has hashed indexes and block 0 is a `dx_root`.
+        /// </summary>
+        const uint EXT4_INDEX_FL = 0x1000;
+
+        private static int DirU16(byte[] Data, int Offset) => Data[Offset] | (Data[Offset + 1] << 8);
+
+        private static uint DirU32(byte[] Data, int Offset) =>
+            (uint)(Data[Offset] | (Data[Offset + 1] << 8) | (Data[Offset + 2] << 16) | (Data[Offset + 3] << 24));
+
+        /// <summary>
+        /// Enumerate a hashed directory through its dx index (root, optional dx_node levels and
+        /// leaf blocks). Returns null when the root does not look like a valid dx_root, so the
+        /// caller can fall back to a plain linear scan. The hash values are not needed for
+        /// enumeration: every leaf is visited in index order.
+        /// </summary>
+        private Types.ExtDirectoryEntry[] TryGetIndexedDirEntries(Types.ExtINode Dir, byte[] Content, int BlockSize)
+        {
+            int Blocks = Content.Length / BlockSize;
+            if (Blocks < 2)
+                return null;
+
+            byte[] GetBlock(int Index)
+            {
+                if ((Index < 0) || (Index >= Blocks))
+                    return null;
+
+                var Res = new byte[BlockSize];
+                Array.Copy(Content, Index * BlockSize, Res, 0, BlockSize);
+                return Res;
+            }
+
+            var Root = GetBlock(0);
+            if (Root == null)
+                return null;
+
+            // struct dx_root: "." (rec_len 12), ".." (rec_len blocksize-12), struct dx_root_info.
+            if ((Root[6] != 1) || (Root[8] != (byte)'.'))
+                return null;
+            if (DirU16(Root, 4) != 12)
+                return null;
+            if ((Root[18] != 2) || (Root[20] != (byte)'.') || (Root[21] != (byte)'.'))
+                return null;
+            if (DirU16(Root, 16) != BlockSize - 12)
+                return null;
+
+            if (DirU32(Root, 24) != 0)
+                return null; // dx_root_info.reserved_zero
+
+            int InfoLength = Root[29];
+            if ((InfoLength < 8) || (24 + InfoLength + 8 > BlockSize))
+                return null;
+
+            int Levels = Root[30];
+            if (Levels > 4)
+                return null;
+
+            uint Parent = DirU32(Root, 12);
+
+            var Entries = new List<Types.ExtDirectoryEntry>();
+            var Visited = new HashSet<int>();
+
+            if (!WalkDxBlock(Root, 24 + InfoLength, Levels, GetBlock, Blocks, Entries, Visited, 0))
+                return null;
+
+            Entries.Add(new Types.ExtDirectoryEntry(Dir.Index, Types.ExtINodeType.DIR, "."));
+            Entries.Add(new Types.ExtDirectoryEntry(Parent, Types.ExtINodeType.DIR, ".."));
+            return Entries.ToArray();
+        }
+
+        /// <summary>
+        /// One index block: dx_countlimit at <paramref name="CountOffset"/>, then one dx_entry per
+        /// child. Entry 0's hash field is the countlimit, its block field the first child.
+        /// </summary>
+        private bool WalkDxBlock(byte[] Block, int CountOffset, int Levels, Func<int, byte[]> GetBlock,
+            int Blocks, List<Types.ExtDirectoryEntry> Out, HashSet<int> Visited, int Depth)
+        {
+            if (Depth > 4)
+                return false;
+            if (CountOffset + 8 > Block.Length)
+                return false;
+
+            int Limit = DirU16(Block, CountOffset);
+            int Count = DirU16(Block, CountOffset + 2);
+
+            if ((Count <= 0) || (Count > Limit))
+                return false;
+            if (CountOffset + Limit * 8 + 8 > Block.Length)
+                return false;
+
+            for (int i = 0; i < Count; i++)
+            {
+                int Child = Convert.ToInt32(DirU32(Block, CountOffset + i * 8 + 4));
+                if ((Child < 0) || (Child >= Blocks))
+                    return false;
+
+                if (!Visited.Add(Child))
+                    return false;
+
+                var Data = GetBlock(Child);
+                if (Data == null)
+                    return false;
+
+                if (Levels == 0)
+                    ReadIndexedLeaf(Data, Out);
+                else if (!WalkDxBlock(Data, 8, Levels - 1, GetBlock, Blocks, Out, Visited, Depth + 1))
+                    return false;
+            }
+
+            return true;
+        }
+
+        /// <summary>
+        /// A leaf block of an indexed directory: plain dirents up to the ext4_dir_entry_tail.
+        /// </summary>
+        private static void ReadIndexedLeaf(byte[] Block, List<Types.ExtDirectoryEntry> Out)
+        {
+            int Offset = 0;
+
+            while (Offset + 8 <= Block.Length)
+            {
+                var Entry = new Types.ExtDirectoryEntry(Block, Offset);
+                if (Entry.INode == 0)
+                    break;
+
+                int RecordLength = Convert.ToInt32(Entry.RecordLength);
+                int NameLength = Convert.ToInt32(Entry.NameLength);
+
+                if ((RecordLength < 8) || (Offset + RecordLength > Block.Length) || (8 + NameLength > RecordLength))
+                    break;
+
+                Out.Add(Entry);
+                Offset += RecordLength;
+            }
         }
 
         /// <summary>

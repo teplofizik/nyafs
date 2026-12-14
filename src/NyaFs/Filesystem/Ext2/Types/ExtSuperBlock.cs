@@ -609,6 +609,41 @@ namespace NyaFs.Filesystem.Ext2.Types
         }
 
         /// <summary>
+        /// Default directory hash version (COMPAT_DIR_INDEX): 0 = legacy, 1 = HALF_MD4, 2 = TEA,
+        /// 3 = SipHash. mke2fs writes 1 (half_md4).
+        /// u8 s_def_hash_version (0xFC)
+        /// </summary>
+        public uint DefHashVersion
+        {
+            get { return ReadByte(0xFC); }
+            set { WriteByte(0xFC, (byte)(value & 0xFF)); }
+        }
+
+        /// <summary>
+        /// Directory hash seed: four 32-bit words. All zero means "use the MD4 default state",
+        /// which is what both the kernel and e2fsprogs do.
+        /// u32 s_hash_seed[4] (0xEC)
+        /// </summary>
+        public uint[] HashSeed
+        {
+            get
+            {
+                var Res = new uint[4];
+                for (int i = 0; i < 4; i++)
+                    Res[i] = ReadUInt32(0xEC + i * 4);
+                return Res;
+            }
+            set
+            {
+                if (value == null) throw new ArgumentNullException("Hash seed must be not null value");
+                if (value.Length != 4) throw new ArgumentException("Hash seed length must be 4 dwords");
+
+                for (int i = 0; i < 4; i++)
+                    WriteUInt32(0xEC + i * 4, value[i]);
+            }
+        }
+
+        /// <summary>
         /// Inode number of the journal file. If the filesystem has an external journal, this is 0.
         /// u32 s_journal_inum (0xE0)
         /// </summary>

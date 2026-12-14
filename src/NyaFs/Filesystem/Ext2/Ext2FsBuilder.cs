@@ -116,6 +116,8 @@ namespace NyaFs.Filesystem.Ext2
                 Superblock.ChecksumType = 1; // crc32c
                 Superblock.ChecksumSeed = ExtChecksum.Seed(Superblock.UUID);
             }
+
+            Superblock.DefHashVersion = InitialHashVersion;
         }
 
         // ---- variant hooks (ext2 = plain 128-byte inodes, ext3 = journal, ext4 = modern) ----
@@ -127,6 +129,12 @@ namespace NyaFs.Filesystem.Ext2
         protected virtual uint InitialFeatureIncompatible => 0;
         protected virtual uint InitialFeatureReadonly => 0;
         protected virtual bool InitialMetadataChecksum => false;
+
+        /// <summary>
+        /// s_def_hash_version (COMPAT_DIR_INDEX). ext2/ext3 keep 0 (the historical value), ext4
+        /// writes 1 (half_md4) like mke2fs.
+        /// </summary>
+        protected virtual uint InitialHashVersion => 0;
 
         /// <summary>
         /// s_blocks_per_group. ext2/ext3 keep the historical 8192; ext4 uses the same value
@@ -470,7 +478,7 @@ namespace NyaFs.Filesystem.Ext2
         /// Type byte stored in directory entries. ext2/ext3 write 0 (the feature is off);
         /// ext4 records the real type.
         /// </summary>
-        private Types.ExtINodeType DirEntryType(Types.ExtINodeType Type) =>
+        private protected Types.ExtINodeType DirEntryType(Types.ExtINodeType Type) =>
             UseDirectoryFileTypes ? Type : Types.ExtINodeType.NONE;
 
         /// <summary>

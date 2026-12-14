@@ -30,8 +30,11 @@ namespace NyaFs.Filesystem.Ext2
     ///   * COMPAT_EXT_ATTR, COMPAT_DIR_INDEX, RO_COMPAT_LARGE_FILE, RO_COMPAT_HUGE_FILE,
     ///     RO_COMPAT_DIR_NLINK and EXT2_FLAGS_SIGNED_HASH (signed r5 directory hashes).
     ///
-    /// Directories are still written linearly (no htree index blocks yet); dir_index is only
-    /// advertised, which is valid for ext4 and accepted by e2fsck.
+    /// Directories are written as a real htree (dir_index): a `dx_root` index block plus leaf
+    /// blocks, with `dx_node` blocks for larger directories (up to two levels, like e2fsprogs).
+    /// Entries are hashed with s_def_hash_version = 1 (half_md4, signed) and s_hash_seed, the
+    /// index blocks/leaves are sorted by hash and every index block carries the metadata_csum
+    /// `dx_tail`. Directories that fit one block stay plain linear directories.
     ///
     /// ext2/ext3 output is untouched (they inherit the original 128-byte/32-byte layout).
     /// </summary>
@@ -59,6 +62,7 @@ namespace NyaFs.Filesystem.Ext2
         const uint EXT2_FLAGS_SIGNED_HASH = 0x0001;
 
         const uint EXT4_EXTENTS_FL = 0x80000;
+        const uint EXT4_INDEX_FL = 0x1000;
         const uint EXT4_INLINE_DATA_FL = 0x10000000;
 
         const uint EXT4_INODE_SIZE = 256;
@@ -164,6 +168,9 @@ namespace NyaFs.Filesystem.Ext2
         protected override bool InitialMetadataChecksum => true;
 
         protected override uint InitialState => 1; // cleanly unmounted (mke2fs default)
+
+        /// <summary>mke2fs writes s_def_hash_version = 1 (half_md4) with dir_index.</summary>
+        protected override uint InitialHashVersion => 1;
 
         protected override bool UseDirectoryFileTypes => true;
 
@@ -1033,7 +1040,426 @@ namespace NyaFs.Filesystem.Ext2
             if (InlineData && (D.Path != "/") && TryStoreInlineDirectory(D))
                 return;
 
+            if (TryStoreIndexedDirectory(D))
+                return;
+
             base.StoreDirectoryContent(D);
+        }
+
+        // ---- dir_index htree ----
+
+        /// <summary>Dirents of a dx root block start after "." (12) + ".." (12) + dx_root_info (8).</summary>
+        const int DX_ROOT_HEADER = 32;
+
+        /// <summary>Dirents of a dx node start right after the 8-byte fake dirent.</summary>
+        const int DX_NODE_HEADER = 8;
+
+        /// <summary>ext4_dx_tail: dt_reserved + dt_checksum (8 bytes at the end of an index block).</summary>
+        const int DX_TAIL_SIZE = 8;
+
+        /// <summary>One dirent of a directory plus the hash the htree sorts it by.</summary>
+        private struct HashedEntry
+        {
+            public uint Hash;
+            public byte[] Name;
+            public Types.ExtDirectoryEntry Entry;
+        }
+
+        /// <summary>One dx_entry: the hash of the first name in the referenced child, plus its logical block.</summary>
+        private sealed class DxEntry
+        {
+            public uint Hash;
+            public uint Block;
+        }
+
+        /// <summary>
+        /// Number of directory blocks a plain linear directory would need. A directory that fits
+        /// into a single block stays linear (no EXT4_INDEX_FL), exactly like ext4.
+        /// </summary>
+        private static int CountDirectoryBlocks(List<Types.ExtDirectoryEntry> Entries, int Capacity)
+        {
+            int Blocks = 1;
+            int Used = 0;
+
+            foreach (var E in Entries)
+            {
+                int Length = Convert.ToInt32(E.getLength());
+                if (Used + Length > Capacity)
+                {
+                    Blocks++;
+                    Used = 0;
+                }
+
+                Used += Length;
+            }
+
+            return Blocks;
+        }
+
+        /// <summary>
+        /// Build a hashed directory: dx_root, optional dx_node level, leaves. Returns false when
+        /// the directory fits into one block (the caller then writes it linearly).
+        /// </summary>
+        private bool TryStoreIndexedDirectory(BuilderDirectory D)
+        {
+            int BlockSize = Convert.ToInt32(Superblock.BlockSize);
+            int Capacity = BlockSize - DIRENT_TAIL_SIZE;
+
+            // "." and ".." live in the dx root; the leaves hold the real names.
+            var Payload = new List<Types.ExtDirectoryEntry>(D.Entries.Count);
+            uint Parent = D.Node.Index;
+
+            foreach (var E in D.Entries)
+            {
+                if (E.Name == ".")
+                    continue;
+
+                if (E.Name == "..")
+                {
+                    Parent = E.INode;
+                    continue;
+                }
+
+                Payload.Add(E);
+            }
+
+            if (CountDirectoryBlocks(D.Entries, Capacity) <= 1)
+                return false;
+
+            var Sorted = HashDirectoryEntries(Payload);
+            var Leaves = PackDirectoryLeaves(Sorted, Capacity);
+
+            int CsumSize = HasMetadataChecksum ? DX_TAIL_SIZE : 0;
+            int RootLimit = (BlockSize - DX_ROOT_HEADER - CsumSize) / 8;
+            int NodeLimit = (BlockSize - DX_NODE_HEADER - CsumSize) / 8;
+
+            int Levels;
+            int Nodes = 0;
+
+            if (Leaves.Count <= RootLimit)
+                Levels = 0;
+            else if (Leaves.Count <= RootLimit * NodeLimit)
+            {
+                Levels = 1;
+                Nodes = (Leaves.Count + NodeLimit - 1) / NodeLimit;
+            }
+            else
+                throw new InvalidOperationException(
+                    "EXT4: the directory needs a 3-level htree, which requires the large_dir feature");
+
+            int LeafStart = 1 + Nodes;
+            var Blocks = new List<byte[]>(1 + Nodes + Leaves.Count);
+
+            // The index root is always logical block 0; its first entry carries the implicit
+            // hash 0 (the countlimit overlays that hash field), the rest hold the first hash of
+            // the child they point at.
+            var RootIndex = new List<DxEntry>();
+
+            if (Levels == 0)
+            {
+                for (int l = 0; l < Leaves.Count; l++)
+                    RootIndex.Add(new DxEntry
+                    {
+                        Hash = (l == 0) ? 0 : Leaves[l][0].Hash,
+                        Block = Convert.ToUInt32(LeafStart + l)
+                    });
+            }
+            else
+            {
+                for (int n = 0; n < Nodes; n++)
+                {
+                    int First = n * NodeLimit;
+                    RootIndex.Add(new DxEntry
+                    {
+                        Hash = (n == 0) ? 0 : Leaves[First][0].Hash,
+                        Block = Convert.ToUInt32(1 + n)
+                    });
+                }
+            }
+
+            Blocks.Add(BuildDxRoot(D.Node, Parent, Levels, RootIndex, BlockSize, RootLimit));
+
+            if (Levels == 1)
+            {
+                for (int n = 0; n < Nodes; n++)
+                {
+                    int First = n * NodeLimit;
+                    int Count = Math.Min(NodeLimit, Leaves.Count - First);
+                    var NodeIndex = new List<DxEntry>(Count);
+
+                    for (int k = 0; k < Count; k++)
+                    {
+                        int Leaf = First + k;
+                        NodeIndex.Add(new DxEntry
+                        {
+                            Hash = (k == 0) ? 0 : Leaves[Leaf][0].Hash,
+                            Block = Convert.ToUInt32(LeafStart + Leaf)
+                        });
+                    }
+
+                    Blocks.Add(BuildDxNode(D.Node, NodeIndex, BlockSize, NodeLimit));
+                }
+            }
+
+            foreach (var Leaf in Leaves)
+                Blocks.Add(BuildLeafBlock(D.Node, Leaf, BlockSize, Capacity));
+
+            var Phys = new List<uint>(Blocks.Count);
+            foreach (var Block in Blocks)
+            {
+                var P = GetNewBlock();
+                WriteArray((long)P * Superblock.BlockSize, Block, Block.Length);
+                Phys.Add(P);
+            }
+
+            ulong Size = (ulong)Blocks.Count * Superblock.BlockSize;
+            D.Node.SizeLo = Convert.ToUInt32(Size & 0xFFFFFFFF);
+            D.Node.SizeHi = Convert.ToUInt32(Size >> 32);
+            D.Node.Flags |= EXT4_INDEX_FL;
+
+            StoreBlocks(D.Node, Phys);
+            return true;
+        }
+
+        /// <summary>
+        /// Hash every dirent name with s_def_hash_version / s_hash_seed and sort by (hash, name).
+        /// Equal hashes stay together so the index keys never cut a hash run.
+        /// </summary>
+        private List<HashedEntry> HashDirectoryEntries(List<Types.ExtDirectoryEntry> Entries)
+        {
+            var Seed = Superblock.HashSeed;
+            uint Version = Superblock.DefHashVersion;
+            bool Unsigned = (Superblock.Flags & 0x2) != 0; // EXT2_FLAGS_UNSIGNED_HASH
+
+            var Res = new List<HashedEntry>(Entries.Count);
+
+            foreach (var E in Entries)
+            {
+                var Packet = E.getPacket();
+                int NameLength = Math.Min(Convert.ToInt32(E.NameLength), Math.Max(0, Packet.Length - 8));
+                var Name = new byte[NameLength];
+                Array.Copy(Packet, 8, Name, 0, NameLength);
+
+                Res.Add(new HashedEntry
+                {
+                    Hash = ExtDirectoryHash.Hash(Name, Seed, Version, Unsigned),
+                    Name = Name,
+                    Entry = E
+                });
+            }
+
+            Res.Sort((A, B) =>
+            {
+                int C = A.Hash.CompareTo(B.Hash);
+                if (C != 0)
+                    return C;
+
+                int Length = Math.Min(A.Name.Length, B.Name.Length);
+                for (int i = 0; i < Length; i++)
+                {
+                    if (A.Name[i] != B.Name[i])
+                        return A.Name[i].CompareTo(B.Name[i]);
+                }
+
+                return A.Name.Length.CompareTo(B.Name.Length);
+            });
+
+            return Res;
+        }
+
+        /// <summary>
+        /// Pack the sorted dirents into leaf blocks. A leaf never splits a run of equal hashes
+        /// unless that run alone is larger than one block.
+        /// </summary>
+        private static List<List<HashedEntry>> PackDirectoryLeaves(List<HashedEntry> Sorted, int Capacity)
+        {
+            var Res = new List<List<HashedEntry>>();
+            var Cur = new List<HashedEntry>();
+            int Used = 0;
+            int i = 0;
+
+            while (i < Sorted.Count)
+            {
+                int End = i;
+                int Group = 0;
+                while ((End < Sorted.Count) && (Sorted[End].Hash == Sorted[i].Hash))
+                {
+                    Group += Convert.ToInt32(Sorted[End].Entry.getLength());
+                    End++;
+                }
+
+                if (Used + Group <= Capacity)
+                {
+                    for (int k = i; k < End; k++)
+                        Cur.Add(Sorted[k]);
+
+                    Used += Group;
+                    i = End;
+                    continue;
+                }
+
+                if (Cur.Count > 0)
+                {
+                    Res.Add(Cur);
+                    Cur = new List<HashedEntry>();
+                    Used = 0;
+                    continue;
+                }
+
+                int Split = i;
+                while ((Split < End) &&
+                       (Used + Convert.ToInt32(Sorted[Split].Entry.getLength()) <= Capacity))
+                {
+                    Cur.Add(Sorted[Split]);
+                    Used += Convert.ToInt32(Sorted[Split].Entry.getLength());
+                    Split++;
+                }
+
+                if (Split == i)
+                    throw new InvalidOperationException("EXT4: a directory entry does not fit into one block");
+
+                Res.Add(Cur);
+                Cur = new List<HashedEntry>();
+                Used = 0;
+                i = Split;
+            }
+
+            if (Cur.Count > 0)
+                Res.Add(Cur);
+
+            return Res;
+        }
+
+        /// <summary>
+        /// The dx_root block: "." (rec_len 12), ".." (rec_len blocksize-12), dx_root_info and the
+        /// dx entries. The metadata_csum dx_tail closes the block.
+        /// </summary>
+        private byte[] BuildDxRoot(Types.ExtINode Node, uint Parent, int Levels, List<DxEntry> Entries,
+            int BlockSize, int Limit)
+        {
+            var Buf = new byte[BlockSize];
+
+            PutU32(Buf, 0, Node.Index);
+            PutU16(Buf, 4, 12);
+            Buf[6] = 1;
+            Buf[7] = 2; // EXT2_FT_DIR
+            Buf[8] = (byte)'.';
+
+            PutU32(Buf, 12, Parent);
+            PutU16(Buf, 16, BlockSize - 12);
+            Buf[18] = 2;
+            Buf[19] = 2;
+            Buf[20] = (byte)'.';
+            Buf[21] = (byte)'.';
+
+            // struct dx_root_info
+            PutU32(Buf, 24, 0);                        // reserved_zero
+            Buf[28] = (byte)Superblock.DefHashVersion; // hash_version
+            Buf[29] = 8;                               // info_length = sizeof(dx_root_info)
+            Buf[30] = (byte)Levels;                    // indirect_levels
+            Buf[31] = 0;                               // unused_flags
+
+            WriteDxEntries(Buf, DX_ROOT_HEADER, Limit, Entries);
+            FinalizeDxBlock(Node, Buf, DX_ROOT_HEADER, Entries.Count);
+            return Buf;
+        }
+
+        /// <summary>
+        /// A second-level index block: an 8-byte fake dirent (inode 0, rec_len = blocksize), the
+        /// dx entries and the dx_tail.
+        /// </summary>
+        private byte[] BuildDxNode(Types.ExtINode Node, List<DxEntry> Entries, int BlockSize, int Limit)
+        {
+            var Buf = new byte[BlockSize];
+
+            PutU32(Buf, 0, 0);
+            PutU16(Buf, 4, BlockSize);
+            Buf[6] = 0;
+            Buf[7] = 0;
+
+            WriteDxEntries(Buf, DX_NODE_HEADER, Limit, Entries);
+            FinalizeDxBlock(Node, Buf, DX_NODE_HEADER, Entries.Count);
+            return Buf;
+        }
+
+        /// <summary>
+        /// dx_entry array: entry 0's hash field holds limit/count (struct dx_countlimit), so the
+        /// first child block lives in entry 0's block field.
+        /// </summary>
+        private static void WriteDxEntries(byte[] Buf, int Offset, int Limit, List<DxEntry> Entries)
+        {
+            if ((Entries.Count == 0) || (Entries.Count > Limit))
+                throw new InvalidOperationException("EXT4: invalid htree index entry count");
+
+            PutU16(Buf, Offset + 0, Limit);
+            PutU16(Buf, Offset + 2, Entries.Count);
+            PutU32(Buf, Offset + 4, Entries[0].Block);
+
+            for (int i = 1; i < Entries.Count; i++)
+            {
+                PutU32(Buf, Offset + i * 8 + 0, Entries[i].Hash);
+                PutU32(Buf, Offset + i * 8 + 4, Entries[i].Block);
+            }
+        }
+
+        /// <summary>
+        /// Write the dx_tail (8 bytes at the end of the index block) and its crc32c:
+        /// crc32c(seed, inode, generation, dirent[0..count_offset+count*8), dt_reserved, 0^4).
+        /// The tail starts right after the last addressable dx_entry slot, so the bytes before it
+        /// belong to the entries and must not be touched. dt_reserved mirrors what a converted
+        /// leaf's dirent tail leaves there in kernel-created images (rec_len 12 / 0xDE); only
+        /// dt_checksum is meaningful.
+        /// </summary>
+        private void FinalizeDxBlock(Types.ExtINode Node, byte[] Buf, int CountOffset, int Count)
+        {
+            int BlockSize = Buf.Length;
+            int Tail = BlockSize - DX_TAIL_SIZE;
+
+            PutU32(Buf, Tail, 0xDE00000C);
+
+            if (!HasMetadataChecksum)
+                return;
+
+            var Crc = ExtChecksum.UpdateLe32(ChecksumSeed, Node.Index);
+            Crc = ExtChecksum.UpdateLe32(Crc, Node.Generation);
+            Crc = ExtChecksum.Update(Crc, Buf, 0, CountOffset + Count * 8);
+            Crc = ExtChecksum.Update(Crc, Buf, Tail, 4);         // dt_reserved
+            Crc = ExtChecksum.UpdateLe32(Crc, 0);                // dt_checksum
+
+            PutU32(Buf, BlockSize - 4, Crc);
+        }
+
+        /// <summary>
+        /// A leaf block: the packed dirents plus the ext4_dir_entry_tail (metadata_csum).
+        /// </summary>
+        private byte[] BuildLeafBlock(Types.ExtINode Node, List<HashedEntry> Entries, int BlockSize, int Capacity)
+        {
+            var Buf = new byte[BlockSize];
+            int Offset = 0;
+            int Previous = 0;
+
+            foreach (var E in Entries)
+            {
+                var Packet = E.Entry.getPacket();
+                Array.Copy(Packet, 0, Buf, Offset, Packet.Length);
+
+                Previous = Offset;
+                Offset += Packet.Length;
+            }
+
+            if (Entries.Count == 0)
+            {
+                PutU32(Buf, 0, 0);
+                PutU16(Buf, 4, Capacity);
+            }
+            else
+            {
+                var Last = new Types.ExtDirectoryEntry(Buf, Previous);
+                Last.RecordLength += Convert.ToUInt32(Capacity - Offset);
+            }
+
+            FinalizeDirectoryContent(Node, Buf);
+            return Buf;
         }
 
         private bool TryStoreInlineDirectory(BuilderDirectory D)

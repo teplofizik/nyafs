@@ -26,6 +26,43 @@ namespace NyaFs.Filesystem.Ext2
         /// </summary>
         protected uint GroupDescSize => (Superblock.GroupDescSize != 0) ? Superblock.GroupDescSize : 0x20;
 
+        /// <summary>
+        /// RO_COMPAT_METADATA_CSUM: metadata blocks (bitmaps, inodes, extent/dir/xattr blocks,
+        /// group descriptors and the superblock) carry crc32c checksums.
+        /// </summary>
+        internal bool HasMetadataChecksum => (Superblock.FeatureReadonly & 0x400) != 0;
+
+        /// <summary>
+        /// INCOMPAT_64BIT: 64-byte group descriptors and 64-bit block numbers.
+        /// </summary>
+        internal bool Has64Bit => (Superblock.FeatureIncompatible & 0x80) != 0;
+
+        /// <summary>
+        /// INCOMPAT_CSUM_SEED: the checksum seed is stored in s_checksum_seed instead of
+        /// being derived from the volume UUID.
+        /// </summary>
+        internal bool HasChecksumSeed => (Superblock.FeatureIncompatible & 0x2000) != 0;
+
+        /// <summary>
+        /// Seed for every metadata checksum: s_checksum_seed when the csum_seed feature is
+        /// set (and populated), crc32c(~0, s_uuid) otherwise.
+        /// </summary>
+        internal uint ChecksumSeed
+        {
+            get
+            {
+                if (HasChecksumSeed && (Superblock.ChecksumSeed != 0))
+                    return Superblock.ChecksumSeed;
+
+                return ExtChecksum.Seed(Superblock.UUID);
+            }
+        }
+
+        /// <summary>
+        /// Number of blocks occupied by the inode table of one group.
+        /// </summary>
+        protected ulong INodeTableBlocks => ((ulong)INodeSize * Superblock.InodesPerGroup + Superblock.BlockSize - 1) / Superblock.BlockSize;
+
         public Ext2FsBase(byte[] Data) : this(new MemoryStore(Data))
         {
         }
@@ -33,6 +70,38 @@ namespace NyaFs.Filesystem.Ext2
         public Ext2FsBase(IRandomAccessStore Store) : base(Store)
         {
             Superblock = new Types.ExtSuperBlock(Store, 0x400);
+        }
+
+        /// <summary>
+        /// Offset of an inode inside the store (the inode table location is 64-bit aware).
+        /// </summary>
+        internal long GetINodeOffset(uint Id)
+        {
+            var BGIndex = (Id - 1) / Superblock.InodesPerGroup;
+            var INIndex = (Id - 1) % Superblock.InodesPerGroup;
+
+            return (long)(GetINodeTableBlock(BGIndex) * Superblock.BlockSize) + (long)INodeSize * INIndex;
+        }
+
+        // The high halves of the group descriptor block numbers only exist (and are only
+        // meaningful) when the 64bit feature is set. ext2/ext3 descriptors are 32 bytes, so
+        // reading offsets 0x20+ would read the next descriptor / bitmap data.
+        internal ulong GetBlockBitmapBlock(uint Group)
+        {
+            var BG = GetBlockGroup(Group);
+            return Has64Bit ? BG.BlockBitmapBlock : BG.BlockBitmapLo;
+        }
+
+        internal ulong GetINodeBitmapBlock(uint Group)
+        {
+            var BG = GetBlockGroup(Group);
+            return Has64Bit ? BG.INodeBitmapBlock : BG.INodeBitmapLo;
+        }
+
+        internal ulong GetINodeTableBlock(uint Group)
+        {
+            var BG = GetBlockGroup(Group);
+            return Has64Bit ? BG.INodeTableBlock : BG.INodeTableLo;
         }
 
         /// <summary>
@@ -47,11 +116,7 @@ namespace NyaFs.Filesystem.Ext2
 
         internal Types.ExtINode GetINode(uint Id)
         {
-            var BGIndex = (Id - 1) / Superblock.InodesPerGroup;
-            var INIndex = (Id - 1) % Superblock.InodesPerGroup;
-
-            var BG = GetBlockGroup(BGIndex);
-            return new Types.ExtINode(Id, Store, (BG.INodeTableLo * Superblock.BlockSize + INodeSize * INIndex), INodeSize);
+            return new Types.ExtINode(Id, Store, GetINodeOffset(Id), INodeSize);
         }
 
         /// <summary>
@@ -75,7 +140,7 @@ namespace NyaFs.Filesystem.Ext2
             if (Blocks[12] != 0)
             {
                 // Indirect blocks 1 level
-                var IndirectTable = ReadUInt32Array(Blocks[12] * Superblock.BlockSize, Superblock.BlockSize / 4);
+                var IndirectTable = ReadUInt32Array((long)Blocks[12] * Superblock.BlockSize, Superblock.BlockSize / 4);
                 DataOffset = ReadToArrayFromBlockTable(Res, DataOffset, Node.SizeLo, IndirectTable, IndirectTable.Length);
 
                 if (DataOffset == Node.SizeLo)
@@ -85,7 +150,7 @@ namespace NyaFs.Filesystem.Ext2
             if (Blocks[13] != 0)
             {
                 // Indirect blocks 2 level
-                var IndirectTable2 = ReadUInt32Array(Blocks[13] * Superblock.BlockSize, Superblock.BlockSize / 4);
+                var IndirectTable2 = ReadUInt32Array((long)Blocks[13] * Superblock.BlockSize, Superblock.BlockSize / 4);
                 DataOffset = ReadIndirectDataTable(Res, DataOffset, Node.SizeLo, IndirectTable2, IndirectTable2.Length);
 
                 if (DataOffset == Node.SizeLo)
@@ -95,12 +160,15 @@ namespace NyaFs.Filesystem.Ext2
             if (Blocks[14] != 0)
             {
                 // Indirect blocks 3 level
-                var IndirectTable3Offset = Blocks[14] * Superblock.BlockSize;
-                var IndirectTable3 = ReadUInt32Array(Blocks[14] * Superblock.BlockSize, Superblock.BlockSize / 4);
+                var IndirectTable3Offset = (long)Blocks[14] * Superblock.BlockSize;
+                var IndirectTable3 = ReadUInt32Array(IndirectTable3Offset, Superblock.BlockSize / 4);
 
                 foreach (var IndirectOffset2 in IndirectTable3)
                 {
-                    var IndirectTable2 = ReadUInt32Array(IndirectOffset2, Superblock.BlockSize / 4);
+                    if (IndirectOffset2 == 0)
+                        continue;
+
+                    var IndirectTable2 = ReadUInt32Array((long)IndirectOffset2 * Superblock.BlockSize, Superblock.BlockSize / 4);
 
                     DataOffset = ReadIndirectDataTable(Res, DataOffset, Node.SizeLo, IndirectTable2, IndirectTable2.Length);
 
@@ -121,7 +189,7 @@ namespace NyaFs.Filesystem.Ext2
             {
                 if (IndirectOffset > 0)
                 {
-                    var IndirectTable = ReadUInt32Array(IndirectOffset * Superblock.BlockSize, Superblock.BlockSize / 4);
+                    var IndirectTable = ReadUInt32Array((long)IndirectOffset * Superblock.BlockSize, Superblock.BlockSize / 4);
 
                     Offset = ReadToArrayFromBlockTable(Data, Offset, Size, IndirectTable, IndirectTable.Length);
 
@@ -141,7 +209,7 @@ namespace NyaFs.Filesystem.Ext2
                 if (B != 0)
                 {
                     var ToRead = (Size - Offset);
-                    var BlockOffset = B * Superblock.BlockSize;
+                    var BlockOffset = (long)B * Superblock.BlockSize;
                     var TR = (ToRead > Superblock.BlockSize) ? Superblock.BlockSize : ToRead;
                     var ReadOutData = ReadArray(BlockOffset, TR);
 

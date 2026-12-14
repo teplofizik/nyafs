@@ -504,6 +504,76 @@ namespace NyaFs.Filesystem.Ext2.Types
         }
 
         /// <summary>
+        /// Upper 32-bits of the total block count (INCOMPAT_64BIT).
+        /// u32 s_blocks_count_hi (0x150)
+        /// </summary>
+        public uint BlocksCountHi
+        {
+            get { return ReadUInt32(0x150); }
+            set { WriteUInt32(0x150, value); }
+        }
+
+        /// <summary>
+        /// Upper 32-bits of the free block count (INCOMPAT_64BIT).
+        /// u32 s_free_blocks_count_hi (0x158)
+        /// </summary>
+        public uint FreeBlocksCountHi
+        {
+            get { return ReadUInt32(0x158); }
+            set { WriteUInt32(0x158, value); }
+        }
+
+        /// <summary>
+        /// Minimum size of the inode extra area required by the filesystem.
+        /// u16 s_min_extra_isize (0x15C)
+        /// </summary>
+        public uint MinExtraIsize
+        {
+            get { return ReadUInt16(0x15C); }
+            set { WriteUInt16(0x15C, value); }
+        }
+
+        /// <summary>
+        /// Desired size of the inode extra area.
+        /// u16 s_want_extra_isize (0x15E)
+        /// </summary>
+        public uint WantExtraIsize
+        {
+            get { return ReadUInt16(0x15E); }
+            set { WriteUInt16(0x15E, value); }
+        }
+
+        /// <summary>
+        /// Checksum algorithm used for metadata_csum: 1 = crc32c.
+        /// u8 s_checksum_type (0x175)
+        /// </summary>
+        public uint ChecksumType
+        {
+            get { return ReadByte(0x175); }
+            set { WriteByte(0x175, (byte)(value & 0xFF)); }
+        }
+
+        /// <summary>
+        /// Seed used for all metadata checksums when INCOMPAT_CSUM_SEED is set.
+        /// u32 s_checksum_seed (0x270)
+        /// </summary>
+        public uint ChecksumSeed
+        {
+            get { return ReadUInt32(0x270); }
+            set { WriteUInt32(0x270, value); }
+        }
+
+        /// <summary>
+        /// crc32c of the superblock (with this field zeroed), metadata_csum only.
+        /// u32 s_checksum (0x3FC)
+        /// </summary>
+        public uint Checksum
+        {
+            get { return ReadUInt32(0x3FC); }
+            set { WriteUInt32(0x3FC, value); }
+        }
+
+        /// <summary>
         /// Inode number of the journal file. If the filesystem has an external journal, this is 0.
         /// u32 s_journal_inum (0xE0)
         /// </summary>

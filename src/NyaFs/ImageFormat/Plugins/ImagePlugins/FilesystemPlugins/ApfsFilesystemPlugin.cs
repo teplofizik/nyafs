@@ -14,11 +14,11 @@ namespace NyaFs.ImageFormat.Plugins.ImagePlugins.FilesystemPlugins
     ///
     /// Volume content is written as well: files and their data extents,
     /// directories, symlinks, character/block devices, fifos, sockets,
-    /// ownership/mode bits and inline extended attributes.  With
+    /// ownership/mode bits, timestamps, inline extended attributes and hard
+    /// links (one inode, several names, sibling link/map records).  With
     /// <c>split-volumes</c> every direct child directory of the universal root
     /// becomes a separate APFS volume; otherwise the container has a single
-    /// volume.  Snapshots, clones, encryption and hard link identity are not
-    /// supported.
+    /// volume.  Snapshots, clones and encryption are not supported.
     /// </summary>
     class ApfsFilesystemPlugin : Base.FilesystemPlugin
     {

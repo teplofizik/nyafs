@@ -17,13 +17,22 @@ namespace NyaFs.Filesystem.Ext2.Types
 
         }
 
-        public ExtDirectoryEntry(uint INode, ExtINodeType Type, string Name) : base(new byte[8 + Name.Length.GetAligned(4)], 0, 8 + Name.Length.GetAligned(4))
+        public ExtDirectoryEntry(uint INode, ExtINodeType Type, string Name) : this(INode, Type, Encoding.UTF8.GetBytes(Name ?? ""))
         {
+        }
+
+        private ExtDirectoryEntry(uint INode, ExtINodeType Type, byte[] NameBytes) : base(new byte[8 + NameBytes.Length.GetAligned(4)], 0, 8 + NameBytes.Length.GetAligned(4))
+        {
+            if (NameBytes.Length > 255)
+                throw new ArgumentException("EXT: directory entry name is longer than 255 bytes");
+
             this.INode = INode;
             RecordLength = Convert.ToUInt32(getLength());
-            NameLength = Convert.ToUInt32(Name.Length);
+            NameLength = Convert.ToUInt32(NameBytes.Length);
             NodeType = Type;
-            WriteString(8, Name, Name.Length);
+
+            for (int i = 0; i < NameBytes.Length; i++)
+                WriteByte(8 + i, NameBytes[i]);
         }
 
         /// <summary>

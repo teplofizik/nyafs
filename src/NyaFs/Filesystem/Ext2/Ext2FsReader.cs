@@ -353,18 +353,30 @@ namespace NyaFs.Filesystem.Ext2
 
             var DirContent = GetINodeContent(Dir);
             List<Types.ExtDirectoryEntry> Entries = new List<Types.ExtDirectoryEntry>();
+            int BlockSize = Convert.ToInt32(Superblock.BlockSize);
 
-            long Offset = 0;
-            var Entry = new Types.ExtDirectoryEntry(DirContent, Offset);
-            while(Entry.INode != 0)
+            // Walk block by block: with metadata_csum every directory block ends with a 12-byte
+            // ext4_dir_entry_tail whose first dword is 0, so a linear scan would stop after the
+            // first block of a multi-block directory.
+            for (int BlockStart = 0; BlockStart < DirContent.Length; BlockStart += BlockSize)
             {
-                Entries.Add(Entry);
+                int BlockEnd = Math.Min(BlockStart + BlockSize, DirContent.Length);
+                int Offset = BlockStart;
 
-                Offset += Entry.RecordLength;
-                if (Offset == DirContent.Length)
-                    break;
+                while (Offset + 8 <= BlockEnd)
+                {
+                    var Entry = new Types.ExtDirectoryEntry(DirContent, Offset);
+                    if (Entry.INode == 0)
+                        break; // dirent tail / unused rest of this block
 
-                Entry = new Types.ExtDirectoryEntry(DirContent, Offset);
+                    Entries.Add(Entry);
+
+                    var Step = Entry.RecordLength;
+                    if ((Step < 8) || (Offset + Step > BlockEnd))
+                        break;
+
+                    Offset += Convert.ToInt32(Step);
+                }
             }
 
             return Entries.OrderBy(E => E.Name).ToArray();

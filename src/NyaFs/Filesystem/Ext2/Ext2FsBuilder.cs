@@ -12,8 +12,14 @@ namespace NyaFs.Filesystem.Ext2
     {
         uint DiskBlockSize;
         internal uint INodeIndex = 2;
-        uint MaxBlockGroupCount = 0;
+        protected uint MaxBlockGroupCount = 0;
         uint DataBlockIndex = 0x1;
+
+        /// <summary>
+        /// Number of blocks occupied by the primary group descriptor table (64-byte
+        /// descriptors with the 64bit feature take more than one block on large volumes).
+        /// </summary>
+        internal uint GdtBlocksCount = 1;
 
         private List<BuilderDirectory> Dirs = new List<BuilderDirectory>();
         private readonly Dictionary<string, Types.ExtINode> NodeByPath = new Dictionary<string, Types.ExtINode>(StringComparer.Ordinal);
@@ -87,14 +93,58 @@ namespace NyaFs.Filesystem.Ext2
             Superblock.MinorRevisionLevel = 0;
             Superblock.MountCount = 0;
             Superblock.MTime = 0;
-            Superblock.RevLevel = 0;
+            Superblock.RevLevel = InitialRevLevel;
             Superblock.RootBlocksCount = 0x666;
-            Superblock.State = 0;
+            Superblock.State = InitialState;
+
+            // Variant-specific layout/features. These values must be in place before the
+            // block groups are laid out (the descriptor size changes the group metadata
+            // layout and the inode size changes the inode table size).
+            Superblock.INodeSize = InitialINodeSize;
+            Superblock.FeatureCompatible = InitialFeatureCompatible;
+            Superblock.FeatureIncompatible = InitialFeatureIncompatible;
+            Superblock.FeatureReadonly = InitialFeatureReadonly;
+
+            if (InitialGroupDescSize != 0)
+                Superblock.GroupDescSize = InitialGroupDescSize;
+
+            if (InitialMetadataChecksum)
+            {
+                Superblock.ChecksumType = 1; // crc32c
+                Superblock.ChecksumSeed = ExtChecksum.Seed(Superblock.UUID);
+            }
         }
+
+        // ---- variant hooks (ext2 = plain 128-byte inodes, ext3 = journal, ext4 = modern) ----
+
+        protected virtual uint InitialRevLevel => 0;
+        protected virtual uint InitialINodeSize => 0;
+        protected virtual uint InitialGroupDescSize => 0;
+        protected virtual uint InitialFeatureCompatible => 0;
+        protected virtual uint InitialFeatureIncompatible => 0;
+        protected virtual uint InitialFeatureReadonly => 0;
+        protected virtual bool InitialMetadataChecksum => false;
+
+        /// <summary>s_state: 0 (original ext2/ext3 output) or 1 = cleanly unmounted (ext4).</summary>
+        protected virtual uint InitialState => 0;
+
+        /// <summary>
+        /// INCOMPAT_FILETYPE lets directory entries record the inode type. Only ext4 enables
+        /// it (ext2/ext3 keep a zero type byte for byte-identical output).
+        /// </summary>
+        protected virtual bool UseDirectoryFileTypes => false;
 
         private void InitBlockGroups()
         {
             MaxBlockGroupCount = Convert.ToUInt32(getLength() / Superblock.BlockSize / Superblock.BlocksPerGroup);
+
+            // The group descriptor table lives right after the (backup) superblock and can
+            // span several blocks when the 64-bit descriptors do not fit in one block.
+            GdtBlocksCount = Convert.ToUInt32(((ulong)Math.Max(MaxBlockGroupCount, 1) * GroupDescSize + Superblock.BlockSize - 1) / Superblock.BlockSize);
+            if (GdtBlocksCount == 0)
+                GdtBlocksCount = 1;
+
+            var GdtShift = GdtBlocksCount - 1;
 
             Superblock.BlocksCount = Convert.ToUInt32((Length - 0x400) / Superblock.BlockSize);
             Superblock.INodesCount = Superblock.InodesPerGroup * MaxBlockGroupCount;
@@ -108,9 +158,9 @@ namespace NyaFs.Filesystem.Ext2
                 var BGBlock = (Blocks > Superblock.BlocksPerGroup) ? Superblock.BlocksPerGroup : Blocks;
                 Blocks -= BGBlock;
 
-                BG.BlockBitmapLo = 0x03 + i * 0x2000;
-                BG.INodeBitmapLo = 0x04 + i * 0x2000;
-                BG.INodeTableLo = 0x05 + i * 0x2000;
+                BG.BlockBitmapLo = 0x03 + i * Superblock.BlocksPerGroup + GdtShift;
+                BG.INodeBitmapLo = 0x04 + i * Superblock.BlocksPerGroup + GdtShift;
+                BG.INodeTableLo = 0x05 + i * Superblock.BlocksPerGroup + GdtShift;
                 BG.UsedDirsCountLo = 0;
                 BG.FreeINodesCountLo = Superblock.InodesPerGroup;
                 BG.FreeBlocksCountLo = (i < MaxBlockGroupCount - 1) ? BGBlock : BGBlock - 1;
@@ -119,6 +169,8 @@ namespace NyaFs.Filesystem.Ext2
 
         private void InitBlockBitmapTables()
         {
+            var INodeTableBlockCount = Convert.ToUInt32(((ulong)Superblock.InodesPerGroup * INodeSize + Superblock.BlockSize - 1) / Superblock.BlockSize);
+
             for (uint i = 0; i < MaxBlockGroupCount; i++)
             {
                 var BG = GetBlockGroup(i);
@@ -139,11 +191,13 @@ namespace NyaFs.Filesystem.Ext2
                     WriteByte(ByteOffset, RawBitmapValue);
                 }
 
-                MarkBlockBusy(0x01 + i * 0x2000); // Copy of superblock
-                MarkBlockBusy(0x02 + i * 0x2000); // Copy of blockgroup
+                MarkBlockBusy(0x01 + i * Superblock.BlocksPerGroup); // Copy of superblock
+                for (uint GdtBlock = 0; GdtBlock < GdtBlocksCount; GdtBlock++)
+                    MarkBlockBusy(0x02 + GdtBlock + i * Superblock.BlocksPerGroup); // Copy of blockgroup
+
                 MarkBlockBusy(BG.BlockBitmapLo);
                 MarkBlockBusy(BG.INodeBitmapLo);
-                for (uint inb = 0; inb < Superblock.InodesPerGroup / (0x400 / 0x80); inb++)
+                for (uint inb = 0; inb < INodeTableBlockCount; inb++)
                     MarkBlockBusy(BG.INodeTableLo + inb);
             }
         }
@@ -178,18 +232,27 @@ namespace NyaFs.Filesystem.Ext2
         private void DuplicateSuperblocks()
         {
             byte[] SBRaw = ReadArray(0x400, 0x400);
-            byte[] BGRaw = ReadArray(0x800, 0x400);
+            int GdtBytes = Convert.ToInt32(GdtBlocksCount * Superblock.BlockSize);
+            byte[] BGRaw = ReadArray(0x800, GdtBytes);
             for (uint i = 1; i < MaxBlockGroupCount; i++)
             {
-                long Offset = i * 0x2000 * 0x400;
+                long Offset = (long)i * Superblock.BlocksPerGroup * Superblock.BlockSize;
 
                 WriteArray(Offset + 0x400, SBRaw, 0x400);
-                WriteArray(Offset + 0x800, BGRaw, 0x400);
+                WriteArray(Offset + 0x800, BGRaw, GdtBytes);
 
                 var SB = new Types.ExtSuperBlock(Store, Offset + 0x400);
                 SB.BlockGroup = i;
+
+                OnSuperblockCopied(SB);
             }
         }
+
+        /// <summary>
+        /// Hook for formats that protect the superblock (ext4 recomputes s_checksum for every
+        /// backup copy after s_block_group_nr changed).
+        /// </summary>
+        private protected virtual void OnSuperblockCopied(Types.ExtSuperBlock Superblock) { }
 
         /// <summary>
         /// Get builded filesystem image
@@ -210,17 +273,32 @@ namespace NyaFs.Filesystem.Ext2
 
             foreach (var D in Dirs)
             {
-                SetNodeBlockContent(D.Node, D.Content);
+                var Content = D.Content;
+                FinalizeDirectoryContent(D.Node, Content);
+                SetNodeBlockContent(D.Node, Content);
                 D.Node.LinksCount = Convert.ToUInt32(D.Entries.Count(E => GetINode(E.INode).FsNodeType == Universal.Types.FilesystemItemType.Directory));
             }
 
             WriteXattrs();
+            FinalizeFilesystem();
             DuplicateSuperblocks();
             if (Store is StreamStore)
                 Output.Flush();
             else
                 CopyTo(Output);
         }
+
+        /// <summary>
+        /// Hook called after the directory payload has been generated and before it is stored.
+        /// ext4 uses it to append the per-block checksum tail.
+        /// </summary>
+        private protected virtual void FinalizeDirectoryContent(Types.ExtINode Node, byte[] Content) { }
+
+        /// <summary>
+        /// Hook called once all data/inodes/xattrs are on disk, before the superblock copies are
+        /// written. ext4 computes the inode/bitmap/group-descriptor/superblock checksums here.
+        /// </summary>
+        protected virtual void FinalizeFilesystem() { }
 
         private BuilderDirectory GetParentDirectory(string Path)
         {
@@ -273,6 +351,11 @@ namespace NyaFs.Filesystem.Ext2
             INode.Block.Fill(0u);
             INode.LinksCount = 1;
 
+            // Large inodes (ext4) carry the extra area; ext4 requires a non-zero i_extra_isize
+            // so i_crtime/i_checksum_hi are addressable.
+            if (INodeSize >= 0xA0)
+                INode.WriteUInt16(0x80, 0x20);
+
             MarkINodeAsUsed(Index);
 
             return INode;
@@ -285,23 +368,37 @@ namespace NyaFs.Filesystem.Ext2
             {
                 var N = NodeGetter();
                 NodeByPath[NormPath(Path)] = N;
-                Parent.Entries.Add(new Types.ExtDirectoryEntry(Convert.ToUInt32(N.Index), Types.ExtINodeType.NONE, Universal.Helper.FsHelper.GetName(Path)));
+                Parent.Entries.Add(new Types.ExtDirectoryEntry(Convert.ToUInt32(N.Index), DirEntryType(N.NodeType), Universal.Helper.FsHelper.GetName(Path)));
 
                 var BG = GetBlockGroupByNodeId(N.Index);
                 if (N.NodeType == Types.ExtINodeType.DIR)
                 {
                     BG.UsedDirsCountLo++;
 
-                    var D = new BuilderDirectory(Path, N);
+                    var D = new BuilderDirectory(Path, N, Superblock.BlockSize, DirectoryTailReserve);
                     Dirs.Add(D);
 
-                    D.Entries.Add(new Types.ExtDirectoryEntry(Convert.ToUInt32(N.Index), Types.ExtINodeType.NONE, "."));
-                    D.Entries.Add(new Types.ExtDirectoryEntry(Convert.ToUInt32(Parent.Node.Index), Types.ExtINodeType.NONE, ".."));
+                    D.Entries.Add(new Types.ExtDirectoryEntry(Convert.ToUInt32(N.Index), DirEntryType(Types.ExtINodeType.DIR), "."));
+                    D.Entries.Add(new Types.ExtDirectoryEntry(Convert.ToUInt32(Parent.Node.Index), DirEntryType(Types.ExtINodeType.DIR), ".."));
                 }
             }
             else
                 throw new InvalidOperationException("No parent dir!..");
         }
+
+        /// <summary>
+        /// Type byte stored in directory entries. ext2/ext3 write 0 (the feature is off);
+        /// ext4 records the real type.
+        /// </summary>
+        private Types.ExtINodeType DirEntryType(Types.ExtINodeType Type) =>
+            UseDirectoryFileTypes ? Type : Types.ExtINodeType.NONE;
+
+        /// <summary>
+        /// Bytes reserved at the end of every directory block (12 for the ext4 metadata_csum
+        /// dirent tail).
+        /// </summary>
+        protected virtual uint DirectoryTailReserve => 0;
+
 
         /// <summary>
         /// Create block device
@@ -359,14 +456,14 @@ namespace NyaFs.Filesystem.Ext2
                     var N = CreateNewINode(Types.ExtINodeType.DIR, User, Group, Mode);
                     NodeByPath[""] = N;
                     //Log.Write(0, $"INode {N.Index}: {N.FsNodeType} offset {N.getOffset():x08} {Path}");
-                    var D = new BuilderDirectory(Path, N);
+                    var D = new BuilderDirectory(Path, N, Superblock.BlockSize, DirectoryTailReserve);
                     Dirs.Add(D);
 
                     var BG = GetBlockGroupByNodeId(N.Index);
                     BG.UsedDirsCountLo++;
 
-                    D.Entries.Add(new Types.ExtDirectoryEntry(Convert.ToUInt32(N.Index), Types.ExtINodeType.NONE, "."));
-                    D.Entries.Add(new Types.ExtDirectoryEntry(Convert.ToUInt32(N.Index), Types.ExtINodeType.NONE, ".."));
+                    D.Entries.Add(new Types.ExtDirectoryEntry(Convert.ToUInt32(N.Index), DirEntryType(Types.ExtINodeType.DIR), "."));
+                    D.Entries.Add(new Types.ExtDirectoryEntry(Convert.ToUInt32(N.Index), DirEntryType(Types.ExtINodeType.DIR), ".."));
 
                     INodeIndex += 12; // skip reserved items
                 }
@@ -495,7 +592,7 @@ namespace NyaFs.Filesystem.Ext2
             if (Parent.Entries.Exists(E => E.Name == Name))
                 throw new ArgumentException($"EXT: hard link name '{Path}' already exists");
 
-            Parent.Entries.Add(new Types.ExtDirectoryEntry(Convert.ToUInt32(Node.Index), Types.ExtINodeType.NONE, Name));
+            Parent.Entries.Add(new Types.ExtDirectoryEntry(Convert.ToUInt32(Node.Index), DirEntryType(Node.NodeType), Name));
             NodeByPath[NewPath] = Node;
             Node.LinksCount = Node.LinksCount + 1;
         }
@@ -748,12 +845,18 @@ namespace NyaFs.Filesystem.Ext2
 
                 var Block = GetNewBlock();
                 var Data = BuildXattrBlock(KV.Value);
+                FinalizeXattrBlock(Block, Data);
                 WriteArray(Block * Superblock.BlockSize, Data, Data.Length);
 
                 Node.FileAcl = Block;
                 Node.BlocksLo += Superblock.BlockSize / 512;
             }
         }
+
+        /// <summary>
+        /// Hook for formats that checksum the external xattr block (ext4 metadata_csum).
+        /// </summary>
+        protected virtual void FinalizeXattrBlock(uint Block, byte[] Data) { }
 
         private byte[] BuildXattrBlock(Dictionary<string, byte[]> Attrs)
         {
@@ -866,10 +969,15 @@ namespace NyaFs.Filesystem.Ext2
             public Types.ExtINode Node;
             public string Path;
 
-            public BuilderDirectory(string Path, Types.ExtINode Node)
+            private readonly int BlockSize;
+            private readonly int TailReserve;
+
+            public BuilderDirectory(string Path, Types.ExtINode Node, uint BlockSize = 0x400, uint TailReserve = 0)
             {
                 this.Path = Path;
                 this.Node = Node;
+                this.BlockSize = Convert.ToInt32(BlockSize);
+                this.TailReserve = Convert.ToInt32(TailReserve);
             }
 
             public List<Types.ExtDirectoryEntry> Entries = new List<Types.ExtDirectoryEntry>();
@@ -880,18 +988,22 @@ namespace NyaFs.Filesystem.Ext2
             {
                 get
                 {
+                    // Entries are packed into full blocks; the last entry of a block is padded up
+                    // to the usable area (the tail reserve stays untouched for the ext4 dirent tail).
+                    int Capacity = BlockSize - TailReserve;
+
                     var Res = new List<byte>();
                     var Temp = new List<byte>();
                     int PrevSize = 0;
-                    byte[] TempBlock = new byte[0x400];
+                    byte[] TempBlock = new byte[BlockSize];
                     for (int i = 0; i < Entries.Count; i++)
                     {
                         var E = Entries[i];
-                        if (Temp.Count + E.getLength() > TempBlock.Length)
+                        if (Temp.Count + E.getLength() > Capacity)
                         {
                             TempBlock.WriteArray(0, Temp.ToArray(), Temp.Count);
                             var Last = new Types.ExtDirectoryEntry(TempBlock, PrevSize);
-                            Last.RecordLength += Convert.ToUInt32(TempBlock.Length - Temp.Count);
+                            Last.RecordLength += Convert.ToUInt32(Capacity - Temp.Count);
 
                             Res.AddRange(TempBlock);
                             Temp.Clear();
@@ -904,7 +1016,7 @@ namespace NyaFs.Filesystem.Ext2
                     {
                         TempBlock.WriteArray(0, Temp.ToArray(), Temp.Count);
                         var Last = new Types.ExtDirectoryEntry(TempBlock, PrevSize);
-                        Last.RecordLength += Convert.ToUInt32(TempBlock.Length - Temp.Count);
+                        Last.RecordLength += Convert.ToUInt32(Capacity - Temp.Count);
 
                         Res.AddRange(TempBlock);
                     }

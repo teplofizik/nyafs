@@ -493,6 +493,17 @@ namespace NyaFs.Filesystem.Ext2.Types
         }
 
         /// <summary>
+        /// Number of reserved GDT blocks kept free after the group descriptor table (for online
+        /// growth). Only meaningful with COMPAT_RESIZE_INODE.
+        /// u16 s_reserved_gdt_blocks (0xCE)
+        /// </summary>
+        public uint ReservedGdtBlocks
+        {
+            get { return ReadUInt16(0xCE); }
+            set { WriteUInt16(0xCE, value); }
+        }
+
+        /// <summary>
         /// Size of each group descriptor, in bytes. Only present if INCOMPAT_64BIT is set; otherwise
         /// the descriptors are 32 bytes (0x20).
         /// u16 s_desc_size (0xFE)
@@ -511,6 +522,30 @@ namespace NyaFs.Filesystem.Ext2.Types
         {
             get { return ReadUInt32(0x150); }
             set { WriteUInt32(0x150, value); }
+        }
+
+        /// <summary>
+        /// Miscellaneous filesystem flags. Any of:
+        ///   0x1 EXT2_FLAGS_SIGNED_HASH   - the directory hash uses the signed char variant (r5/half_md4);
+        ///   0x2 EXT2_FLAGS_UNSIGNED_HASH - the unsigned char variant;
+        ///   0x4 EXT2_FLAGS_TEST_FILESYS.
+        /// u32 s_flags (0x160)
+        /// </summary>
+        public uint Flags
+        {
+            get { return ReadUInt32(0x160); }
+            set { WriteUInt32(0x160, value); }
+        }
+
+        /// <summary>
+        /// log2 of the number of block groups per flex group (INCOMPAT_FLEX_BG); mke2fs default is
+        /// 4, i.e. 16 groups per flex group.
+        /// u8 s_log_groups_per_flex (0x174)
+        /// </summary>
+        public uint LogGroupsPerFlex
+        {
+            get { return ReadByte(0x174); }
+            set { WriteByte(0x174, (byte)(value & 0xFF)); }
         }
 
         /// <summary>
@@ -581,6 +616,16 @@ namespace NyaFs.Filesystem.Ext2.Types
         {
             get { return ReadUInt32(0xE0); }
             set { WriteUInt32(0xE0, value); }
+        }
+
+        /// <summary>
+        /// Inode number of the orphan file (COMPAT_ORPHAN_FILE). 0 when the feature is absent.
+        /// u32 s_orphan_file_inum (0x280)
+        /// </summary>
+        public uint OrphanFileINode
+        {
+            get { return ReadUInt32(0x280); }
+            set { WriteUInt32(0x280, value); }
         }
 
         /// <summary>

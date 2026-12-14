@@ -18,7 +18,20 @@ namespace NyaFs.Filesystem.Ext2
     ///   * metadata_csum (RO_COMPAT_METADATA_CSUM): crc32c checksums in the superblock, group
     ///     descriptors, inodes, block/inode bitmaps, extent blocks, directory blocks and
     ///     external xattr blocks. The seed is stored in s_checksum_seed (INCOMPAT_CSUM_SEED);
-    ///   * INCOMPAT_FILETYPE: directory entries store the real inode type.
+    ///   * INCOMPAT_FILETYPE: directory entries store the real inode type;
+    ///   * INCOMPAT_FLEX_BG (16 groups per flex group) with the block bitmaps, inode bitmaps and
+    ///     inode tables of each flex group packed into its first group;
+    ///   * RO_COMPAT_SPARSE_SUPER: backup superblocks/GDTs only in groups 0, 1 and powers of
+    ///     3, 5, 7;
+    ///   * COMPAT_RESIZE_INODE: the reserved GDT blocks plus the unlinked resize inode 7 that
+    ///     maps them (double indirect), exactly as mke2fs lays it out;
+    ///   * COMPAT_ORPHAN_FILE: the unlinked, zeroed orphan file inode (32+ blocks) with the
+    ///     per-block magic/checksum tail;
+    ///   * COMPAT_EXT_ATTR, COMPAT_DIR_INDEX, RO_COMPAT_LARGE_FILE, RO_COMPAT_HUGE_FILE,
+    ///     RO_COMPAT_DIR_NLINK and EXT2_FLAGS_SIGNED_HASH (signed r5 directory hashes).
+    ///
+    /// Directories are still written linearly (no htree index blocks yet); dir_index is only
+    /// advertised, which is valid for ext4 and accepted by e2fsck.
     ///
     /// ext2/ext3 output is untouched (they inherit the original 128-byte/32-byte layout).
     /// </summary>
@@ -27,11 +40,23 @@ namespace NyaFs.Filesystem.Ext2
         const uint INCOMPAT_FILETYPE = 0x0002;
         const uint INCOMPAT_EXTENTS = 0x0040;
         const uint INCOMPAT_64BIT = 0x0080;
+        const uint INCOMPAT_FLEX_BG = 0x0200;
         const uint INCOMPAT_CSUM_SEED = 0x2000;
         const uint INCOMPAT_INLINE_DATA = 0x8000;
 
+        const uint COMPAT_EXT_ATTR = 0x0008;
+        const uint COMPAT_RESIZE_INODE = 0x0010;
+        const uint COMPAT_DIR_INDEX = 0x0020;
+        const uint COMPAT_ORPHAN_FILE = 0x1000;
+
+        const uint RO_COMPAT_SPARSE_SUPER = 0x0001;
+        const uint RO_COMPAT_LARGE_FILE = 0x0002;
+        const uint RO_COMPAT_HUGE_FILE = 0x0008;
+        const uint RO_COMPAT_DIR_NLINK = 0x0020;
         const uint RO_COMPAT_EXTRA_ISIZE = 0x0040;
         const uint RO_COMPAT_METADATA_CSUM = 0x0400;
+
+        const uint EXT2_FLAGS_SIGNED_HASH = 0x0001;
 
         const uint EXT4_EXTENTS_FL = 0x80000;
         const uint EXT4_INLINE_DATA_FL = 0x10000000;
@@ -39,6 +64,21 @@ namespace NyaFs.Filesystem.Ext2
         const uint EXT4_INODE_SIZE = 256;
         const uint EXT4_GROUP_DESC_SIZE = 64;
         const uint EXT4_MIN_EXTRA_ISIZE = 0x20;
+
+        /// <summary>mke2fs default: s_log_groups_per_flex = 4, i.e. 16 groups per flex group.</summary>
+        const int LOG_GROUPS_PER_FLEX = 4;
+
+        /// <summary>Unlinked reserved inode that maps the reserved GDT blocks (mke2fs/MKE2FS_RESIZE_INO).</summary>
+        const uint RESIZE_INODE = 7;
+
+        /// <summary>Unlinked inode holding the orphan file (first free inode after lost+found).</summary>
+        const uint ORPHAN_FILE_INODE = 12;
+
+        /// <summary>ext4_orphan_block_tail.ob_magic.</summary>
+        const uint ORPHAN_BLOCK_MAGIC = 0x0B10CA04;
+
+        /// <summary>mke2fs: filesystems below 512 MiB use inode_ratio 4096, larger ones 16384.</summary>
+        const ulong SMALL_FS_LIMIT = 512UL << 20;
 
         const ushort EXTENT_MAGIC = 0xF30A;
         const int EXTENT_HEADER_SIZE = 12;
@@ -51,6 +91,15 @@ namespace NyaFs.Filesystem.Ext2
         const int XATTR_IBODY_HEADER = 4;    // struct ext4_xattr_ibody_header
         const int XATTR_INDEX_SYSTEM = 7;    // EXT4_XATTR_INDEX_SYSTEM
         const uint XATTR_MAGIC = 0xEA020000; // EXT4_XATTR_MAGIC
+
+        /// <summary>s_reserved_gdt_blocks chosen by the layout (0 if the feature is off).</summary>
+        internal uint ReservedGdtBlocks { get; private set; }
+
+        /// <summary>Groups that carry a backup superblock/GDT (sparse_super order, group 0 excluded).</summary>
+        private readonly List<uint> BackupGroups = new List<uint>();
+
+        /// <summary>Blocks reserved by the layout (superblock/GDT/reserved GDT/metadata).</summary>
+        private bool[] BlockUsed;
 
         /// <summary>
         /// Store small files and directories inside the inode (INCOMPAT_INLINE_DATA).
@@ -77,6 +126,12 @@ namespace NyaFs.Filesystem.Ext2
             // that the block groups are laid out with the ext4 geometry from the first block.
             Superblock.MinExtraIsize = EXT4_MIN_EXTRA_ISIZE;
             Superblock.WantExtraIsize = EXT4_MIN_EXTRA_ISIZE;
+            Superblock.Flags |= EXT2_FLAGS_SIGNED_HASH;
+
+            // e2fsck requires s_r_blocks_count <= s_blocks_count / 2; the shared ext2 default
+            // (1638) only exceeds that for volumes below 3.2 MiB, which mke2fs does not create.
+            if (Superblock.RootBlocksCount > Superblock.BlocksCount / 2)
+                Superblock.RootBlocksCount = Superblock.BlocksCount / 2;
 
             // INCOMPAT_INLINE_DATA does not change the geometry, so it can be applied after the
             // groups have been laid out (the backup superblocks are copied from the primary one
@@ -84,6 +139,11 @@ namespace NyaFs.Filesystem.Ext2
             this.InlineData = InlineData;
             if (InlineData)
                 Superblock.FeatureIncompatible |= INCOMPAT_INLINE_DATA;
+
+            // The two unlinked metadata inodes mke2fs always creates with these features. They are
+            // pure data files (no directory entries), so they can be built after the layout.
+            BuildResizeINode();
+            BuildOrphanFile();
         }
 
         // ---- modern ext4 geometry/features ----
@@ -91,10 +151,14 @@ namespace NyaFs.Filesystem.Ext2
         protected override uint InitialINodeSize => EXT4_INODE_SIZE;
         protected override uint InitialGroupDescSize => EXT4_GROUP_DESC_SIZE;
 
+        protected override uint InitialFeatureCompatible =>
+            COMPAT_EXT_ATTR | COMPAT_RESIZE_INODE | COMPAT_DIR_INDEX | COMPAT_ORPHAN_FILE;
+
         protected override uint InitialFeatureIncompatible =>
-            INCOMPAT_FILETYPE | INCOMPAT_EXTENTS | INCOMPAT_64BIT | INCOMPAT_CSUM_SEED;
+            INCOMPAT_FILETYPE | INCOMPAT_EXTENTS | INCOMPAT_64BIT | INCOMPAT_CSUM_SEED | INCOMPAT_FLEX_BG;
 
         protected override uint InitialFeatureReadonly =>
+            RO_COMPAT_SPARSE_SUPER | RO_COMPAT_LARGE_FILE | RO_COMPAT_HUGE_FILE | RO_COMPAT_DIR_NLINK |
             RO_COMPAT_EXTRA_ISIZE | RO_COMPAT_METADATA_CSUM;
 
         protected override bool InitialMetadataChecksum => true;
@@ -104,6 +168,444 @@ namespace NyaFs.Filesystem.Ext2
         protected override bool UseDirectoryFileTypes => true;
 
         protected override uint DirectoryTailReserve => DIRENT_TAIL_SIZE;
+
+        /// <summary>
+        /// s_inodes_per_group computed like mke2fs: blocks*blocksize/inode_ratio inodes spread over
+        /// the groups, inflated to fill whole inode table blocks, rounded down to a multiple of 8
+        /// and capped to one inode bitmap. 8 MiB..2 GiB therefore gets 2048 inodes/group for the
+        /// "small" profile (inode_ratio 4096) and 512 for the "big" one (inode_ratio 16384).
+        /// </summary>
+        protected override uint ComputeInodesPerGroup()
+        {
+            ulong BlockSize = Superblock.BlockSize;
+            ulong Bpg = Superblock.BlocksPerGroup;
+            ulong BlocksCount = ComputeBlocksCount();
+            ulong First = 1;
+
+            ulong Groups = (BlocksCount > First)
+                ? (BlocksCount - First + Bpg - 1) / Bpg
+                : 1;
+            if (Groups == 0)
+                Groups = 1;
+
+            ulong Ratio = ((ulong)Length < SMALL_FS_LIMIT) ? 4096UL : 16384UL;
+            ulong INodes = (ulong)Length / Ratio;
+
+            ulong Ipg = (INodes + Groups - 1) / Groups;
+            if (Ipg < 16)
+                Ipg = 16;
+
+            // Inflate to whole inode table blocks, then round down to a multiple of 8.
+            ulong ItableBlocks = (Ipg * EXT4_INODE_SIZE + BlockSize - 1) / BlockSize;
+            Ipg = ItableBlocks * BlockSize / EXT4_INODE_SIZE;
+            Ipg &= ~7UL;
+
+            ulong Max = BlockSize * 8; // one inode bitmap
+            if (Ipg > Max)
+                Ipg = Max;
+
+            return (uint)Ipg;
+        }
+
+        /// <summary>
+        /// Block groups are rounded up so a partial last group is described (mke2fs behaviour).
+        /// </summary>
+        protected override uint ComputeGroupCount()
+        {
+            ulong Bpg = Superblock.BlocksPerGroup;
+            ulong First = Superblock.FirstDataBlock;
+            ulong BlocksCount = ComputeBlocksCount();
+
+            if (BlocksCount <= First)
+                return 1;
+
+            return Convert.ToUInt32((BlocksCount - First + Bpg - 1) / Bpg);
+        }
+
+        /// <summary>mke2fs writes the real block count (block 0 included), not the last index.</summary>
+        protected override ulong ComputeBlocksCount() => (ulong)Length / Superblock.BlockSize;
+
+        /// <summary>ext4 stores the block count, so the last allocatable block is BlocksCount - 1.</summary>
+        protected override uint LastAllocatableBlock =>
+            (Superblock.BlocksCount > 0) ? Superblock.BlocksCount - 1 : 0;
+
+        /// <summary>
+        /// sparse_super: group 0 (primary), group 1 and the powers of 3, 5 and 7 get a copy of the
+        /// superblock and the group descriptor table; every other group does not.
+        /// </summary>
+        protected override bool HasBackupSuperblock(uint Group)
+        {
+            if (Group <= 1)
+                return true;
+            if ((Group & 1) == 0)
+                return false;
+
+            return IsPowerOf(Group, 3) || IsPowerOf(Group, 5) || IsPowerOf(Group, 7);
+        }
+
+        private static bool IsPowerOf(uint Value, uint Base)
+        {
+            while (Value % Base == 0)
+                Value /= Base;
+
+            return Value == 1;
+        }
+
+        // ---- flex_bg / sparse_super / resize_inode layout ----
+
+        /// <summary>
+        /// mke2fs calc_reserved_gdt_blocks(): enough GDT blocks to grow the filesystem 1024x,
+        /// capped at one block pointer array (blocksize/4 = 256 for 1k blocks).
+        /// </summary>
+        private uint ComputeReservedGdtBlocks(uint Groups)
+        {
+            ulong Bpg = Superblock.BlocksPerGroup;
+            ulong BlockSize = Superblock.BlockSize;
+            ulong Gdpb = BlockSize / GroupDescSize;               // descriptors per GDT block
+            ulong DescBlocks = GdtBlocksCount;
+
+            ulong MaxBlocks = 0xFFFFFFFF;
+            ulong Blocks = (ulong)Length / BlockSize;
+            if (Blocks < MaxBlocks / 1024)
+                MaxBlocks = Blocks * 1024;
+
+            ulong RsvGroups = (MaxBlocks - Superblock.FirstDataBlock + Bpg - 1) / Bpg;
+            ulong RsvGdb = (RsvGroups + Gdpb - 1) / Gdpb;
+            if (RsvGdb <= DescBlocks)
+                return 0;
+            RsvGdb -= DescBlocks;
+
+            ulong Cap = BlockSize / 4; // EXT2_ADDR_PER_BLOCK
+            if (RsvGdb > Cap)
+                RsvGdb = Cap;
+
+            return Convert.ToUInt32(RsvGdb);
+        }
+
+        /// <summary>
+        /// ext4 layout: sparse superblocks, the resize inode's reserved GDT columns and, for every
+        /// flex group (16 groups), the block bitmaps, inode bitmaps and inode tables of all of its
+        /// groups packed into the first group (mke2fs' flex_bg allocation).
+        /// </summary>
+        protected override void LayoutBlockGroups()
+        {
+            uint Groups = MaxBlockGroupCount;
+
+            Superblock.LogGroupsPerFlex = LOG_GROUPS_PER_FLEX;
+
+            BackupGroups.Clear();
+            for (uint g = 1; g < Groups; g++)
+            {
+                if (HasBackupSuperblock(g))
+                    BackupGroups.Add(g);
+            }
+
+            ReservedGdtBlocks = ComputeReservedGdtBlocks(Groups);
+            Superblock.ReservedGdtBlocks = ReservedGdtBlocks;
+
+            // mke2fs clears resize_inode when it cannot reserve a GDT block (only possible for
+            // volumes far below the supported range); without the feature inode 7 must not exist.
+            if (ReservedGdtBlocks == 0)
+                Superblock.FeatureCompatible &= ~COMPAT_RESIZE_INODE;
+
+            BlockUsed = new bool[(ulong)Superblock.BlocksCount + 1];
+
+            // Superblock, GDT and the reserved GDT column of every group that has a backup.
+            for (uint g = 0; g < Groups; g++)
+            {
+                var BG = GetBlockGroup(g);
+                BG.UsedDirsCountLo = 0;
+                BG.FreeINodesCountLo = Superblock.InodesPerGroup;
+
+                if (!HasBackupSuperblock(g))
+                    continue;
+
+                ulong Start = GetGroupStartBlock(g);
+                ulong Count = 1 + GdtBlocksCount + ReservedGdtBlocks;
+                for (ulong k = 0; k < Count; k++)
+                    ReserveLayoutBlock(Start + k);
+            }
+
+            uint FlexSize = 1u << LOG_GROUPS_PER_FLEX;
+            uint ItableBlocks = Convert.ToUInt32(INodeTableBlocks);
+
+            for (uint Flex = 0; Flex < Groups; Flex += FlexSize)
+            {
+                uint FirstGroup = Flex;
+                uint LastGroup = Math.Min(Groups - 1, Flex + FlexSize - 1);
+                ulong Cursor = GetGroupStartBlock(FirstGroup);
+
+                // mke2fs' table_offset: the distance between the first block bitmap and the first
+                // inode bitmap (and between the first inode bitmap and the first inode table) of a
+                // flex group. For the last flex group it is the number of groups in it, except
+                // for the single-group case where mke2fs keeps a full flex stride (16).
+                ulong TableOffset = FlexSize;
+                if (LastGroup == Groups - 1)
+                {
+                    uint Offset = LastGroup & (FlexSize - 1);
+                    TableOffset = (Offset == 0) ? FlexSize : (ulong)Offset + 1;
+                }
+
+                for (uint g = FirstGroup; g <= LastGroup; g++)
+                    GetBlockGroup(g).BlockBitmapLo = Convert.ToUInt32(AllocateLayoutRun(1, ref Cursor));
+
+                Cursor = GetBlockGroup(FirstGroup).BlockBitmapLo + TableOffset;
+
+                for (uint g = FirstGroup; g <= LastGroup; g++)
+                    GetBlockGroup(g).INodeBitmapLo = Convert.ToUInt32(AllocateLayoutRun(1, ref Cursor));
+
+                Cursor = GetBlockGroup(FirstGroup).INodeBitmapLo + TableOffset;
+
+                for (uint g = FirstGroup; g <= LastGroup; g++)
+                    GetBlockGroup(g).INodeTableLo = Convert.ToUInt32(AllocateLayoutRun(ItableBlocks, ref Cursor));
+            }
+        }
+
+        private void ReserveLayoutBlock(ulong Block)
+        {
+            if (Block > Superblock.BlocksCount)
+                return;
+
+            BlockUsed[Block] = true;
+            ReserveBlockInMap(Convert.ToUInt32(Block));
+        }
+
+        /// <summary>
+        /// First free run of <paramref name="Count"/> blocks at or after <paramref name="Cursor"/>,
+        /// skipping metadata (backup superblocks/GDTs/reserved GDT columns) that the flex group
+        /// metadata may run into, exactly like ext2fs_get_free_blocks2().
+        /// </summary>
+        private ulong AllocateLayoutRun(uint Count, ref ulong Cursor)
+        {
+            ulong First = Superblock.FirstDataBlock;
+            ulong Last = Superblock.BlocksCount;
+            ulong b = Math.Max(Cursor, First);
+
+            while (true)
+            {
+                if (b + Count - 1 > Last)
+                    throw new InvalidOperationException("EXT4: no room left for the block group metadata");
+
+                ulong Skip = 0;
+                for (ulong k = 0; k < Count; k++)
+                {
+                    if (BlockUsed[b + k])
+                    {
+                        Skip = k + 1;
+                        break;
+                    }
+                }
+
+                if (Skip != 0)
+                {
+                    b += Skip;
+                    continue;
+                }
+
+                for (ulong k = 0; k < Count; k++)
+                    ReserveLayoutBlock(b + k);
+
+                Cursor = b + Count;
+                return b;
+            }
+        }
+
+        /// <summary>
+        /// Write the block bitmaps from the layout (blocks used by the superblock/GDT/reserved GDT
+        /// columns and by the flex group metadata are marked busy) and publish the free counters.
+        /// </summary>
+        protected override void InitBlockBitmapTables()
+        {
+            ulong TotalFree = 0;
+
+            for (uint g = 0; g < MaxBlockGroupCount; g++)
+            {
+                var BG = GetBlockGroup(g);
+                long Offset = (long)BG.BlockBitmapLo * Superblock.BlockSize;
+                ulong Start = GetGroupStartBlock(g);
+                uint Count = GetGroupBlockCount(g);
+
+                // Padding (blocks outside this group / outside the filesystem) stays busy.
+                for (uint Idx = 0; Idx < Superblock.BlockSize; Idx++)
+                    WriteByte(Offset + Idx, 0xFF);
+
+                uint Free = 0;
+                for (uint i = 0; i < Count; i++)
+                {
+                    if (BlockUsed[Start + i])
+                        continue;
+
+                    Free++;
+
+                    var ByteOffset = Offset + i / 8;
+                    var BitOffset = Convert.ToInt32(i % 8);
+                    var RawBitmapValue = ReadByte(ByteOffset);
+                    WriteByte(ByteOffset, Convert.ToByte(RawBitmapValue & ~(1 << BitOffset) & 0xFF));
+                }
+
+                BG.FreeBlocksCountLo = Free;
+                TotalFree += Free;
+            }
+
+            Superblock.FreeBlocksCount = Convert.ToUInt32(TotalFree);
+        }
+
+        // ---- resize_inode (COMPAT_RESIZE_INODE) ----
+
+        /// <summary>
+        /// Build inode 7 exactly like mke2fs/res_gdt.c: the double indirect block holds one pointer
+        /// per reserved GDT block (at index desc_blocks + i mod addr_per_block) and each of those
+        /// reserved GDT blocks lists the corresponding block of every group with a backup
+        /// superblock (pblk + j * blocks_per_group). i_size is the largest file size addressable
+        /// through a double indirect block; i_blocks counts the dindir, the primary reserved GDT
+        /// blocks and the backup copies in 512-byte sectors (huge_file is never set on it).
+        /// </summary>
+        private void BuildResizeINode()
+        {
+            if (ReservedGdtBlocks == 0)
+                return;
+
+            ulong BlockSize = Superblock.BlockSize;
+            ulong Apb = BlockSize / 4;                                        // address pointers per block
+            ulong First = Superblock.FirstDataBlock;
+            ulong PrimaryStart = First + 1 + GdtBlocksCount;
+
+            var Node = GetINode(RESIZE_INODE);
+            Node.Mode = (uint)Types.ExtINodeType.REG | 0x180;                 // 0600
+            Node.UID = 0;
+            Node.GID = 0;
+            Node.LinksCount = 1;
+            Node.DTime = 0;
+            Node.BlocksCount = 0;
+            Node.BlocksLo = 0;
+            Node.Flags = 0;                                                   // classic block map, no extents
+            Node.Block = new uint[15];
+
+            uint Now = Universal.Helper.FsHelper.ConvertToUnixTimestamp(DateTime.Now);
+            Node.ATime = Now;
+            Node.MTime = Now;
+            Node.CTime = Now;
+            if (INodeSize >= 0xA0)
+            {
+                Node.WriteUInt16(0x80, EXT4_MIN_EXTRA_ISIZE);
+                Node.WriteUInt32(0x90, Now);                                  // i_crtime
+            }
+
+            MarkINodeAsUsed(RESIZE_INODE);
+
+            ulong UsedBlocks = 1;                                             // the double indirect block
+            uint Dindir = GetNewBlock();
+            var DindirData = new byte[BlockSize];
+
+            for (ulong i = 0; i < ReservedGdtBlocks; i++)
+            {
+                ulong Primary = PrimaryStart + i;
+                int Index = Convert.ToInt32((GdtBlocksCount + i) % Apb);
+                PutU32(DindirData, Index * 4, Convert.ToUInt32(Primary));
+                UsedBlocks++;
+
+                var Ind = new byte[BlockSize];
+                for (int k = 0; k < BackupGroups.Count; k++)
+                {
+                    ulong Backup = Primary + (ulong)BackupGroups[k] * Superblock.BlocksPerGroup;
+                    PutU32(Ind, k * 4, Convert.ToUInt32(Backup));
+                    UsedBlocks++;
+                }
+
+                WriteArray(Convert.ToInt64(Primary * BlockSize), Ind, Ind.Length);
+            }
+
+            WriteArray((long)Dindir * Superblock.BlockSize, DindirData, DindirData.Length);
+
+            Node.UpdateBlockByIndex(13, Dindir);                              // i_block[EXT2_DIND_BLOCK]
+
+            ulong Size = (Apb * Apb + Apb + 12) * BlockSize;
+            Node.SizeLo = Convert.ToUInt32(Size & 0xFFFFFFFF);
+            Node.SizeHi = Convert.ToUInt32(Size >> 32);
+            Node.BlocksLo = Convert.ToUInt32(UsedBlocks * (BlockSize / 512));
+        }
+
+        // ---- orphan_file (COMPAT_ORPHAN_FILE) ----
+
+        /// <summary>
+        /// mke2fs ext2fs_default_orphan_file_blocks(): 32 blocks below 128K blocks, blocks/4096
+        /// below 2M blocks and 512 above.
+        /// </summary>
+        private uint ComputeOrphanFileBlocks()
+        {
+            ulong Blocks = (ulong)Length / Superblock.BlockSize;
+
+            if (Blocks < 128UL * 1024)
+                return 32;
+
+            if (Blocks < 2UL * 1024 * 1024)
+                return Convert.ToUInt32(Blocks / 4096);
+
+            return 512;
+        }
+
+        /// <summary>
+        /// Build the unlinked orphan file (inode 12, mode 0600, nlink 1): a zeroed regular file of
+        /// s_blocksize-sized blocks, each carrying the ext4_orphan_block_tail magic and its crc32c
+        /// checksum. Not linked into any directory; s_orphan_file_inum points at it.
+        /// </summary>
+        private void BuildOrphanFile()
+        {
+            uint BlocksCount = ComputeOrphanFileBlocks();
+            if (BlocksCount == 0)
+                return;
+
+            ulong BlockSize = Superblock.BlockSize;
+
+            var Node = GetINode(ORPHAN_FILE_INODE);
+            Node.UID = 0;
+            Node.GID = 0;
+            Node.LinksCount = 1;
+            Node.Mode = (uint)Types.ExtINodeType.REG | 0x180;   // 0600
+            Node.DTime = 0;
+            Node.Block = new uint[15];
+            Node.BlocksCount = 0;
+
+            uint Now = Universal.Helper.FsHelper.ConvertToUnixTimestamp(DateTime.Now);
+            Node.ATime = Now;
+            Node.MTime = Now;
+            Node.CTime = Now;
+            if (INodeSize >= 0xA0)
+            {
+                Node.WriteUInt16(0x80, EXT4_MIN_EXTRA_ISIZE);
+                Node.WriteUInt32(0x90, Now);                    // i_crtime
+            }
+
+            MarkINodeAsUsed(ORPHAN_FILE_INODE);
+
+            var Blocks = new List<uint>();
+            for (uint i = 0; i < BlocksCount; i++)
+            {
+                var Block = GetNewBlock();
+                var Data = new byte[BlockSize];
+
+                PutU32(Data, (int)BlockSize - 8, ORPHAN_BLOCK_MAGIC);
+                if (HasMetadataChecksum)
+                {
+                    var Crc = ExtChecksum.UpdateLe32(ChecksumSeed, ORPHAN_FILE_INODE);
+                    Crc = ExtChecksum.UpdateLe32(Crc, Node.Generation);
+                    Crc = ExtChecksum.UpdateLe64(Crc, Block);
+                    Crc = ExtChecksum.Update(Crc, Data, 0, Convert.ToInt32(BlockSize) - 8);
+                    PutU32(Data, (int)BlockSize - 4, Crc);
+                }
+
+                WriteArray((long)Block * Superblock.BlockSize, Data, Data.Length);
+                Blocks.Add(Block);
+            }
+
+            ulong Size = (ulong)BlocksCount * BlockSize;
+            Node.SizeLo = Convert.ToUInt32(Size & 0xFFFFFFFF);
+            Node.SizeHi = Convert.ToUInt32(Size >> 32);
+
+            StoreBlocks(Node, Blocks);
+
+            Superblock.OrphanFileINode = ORPHAN_FILE_INODE;
+        }
 
         // ---- extent tree ----
 

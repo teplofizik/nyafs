@@ -32,6 +32,10 @@ namespace NyaFs.ImageFormat.Elements.Fs.Writer
 
         public override void WriteFs(LinuxFilesystem Fs)
         {
+            if (Builder == null)
+                throw new InvalidOperationException(
+                    "This filesystem is too large to be built as a byte[]; use the streaming writer (WriteFsTo)");
+
             ProcessDirectory(Builder, Fs.Fs.Root);
 
             var Data = Builder.GetFilesystemImage();

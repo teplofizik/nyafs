@@ -1,4 +1,4 @@
-﻿using NyaFs.Filesystem.Universal;
+using NyaFs.Filesystem.Universal;
 using System;
 using System.Collections.Generic;
 using System.Linq;
@@ -444,6 +444,13 @@ namespace NyaFs.Filesystem.Ext2
 
         internal Types.ExtINode GetRootDir()
         {
+            // ext2/3/4 always have the root directory in inode 2. Check it first: scanning the
+            // inode table of a large volume (100k+ inodes with flex_bg) is needlessly slow and
+            // would walk lazily-initialized inode tables of unused groups.
+            var Root = GetINode(2);
+            if (Root.NodeType == Types.ExtINodeType.DIR)
+                return Root;
+
             for (uint i = 1; i < Superblock.INodesCount; i++)
             {
                 var N = GetINode(i);

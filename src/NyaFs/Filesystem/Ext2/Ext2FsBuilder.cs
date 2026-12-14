@@ -34,7 +34,10 @@ namespace NyaFs.Filesystem.Ext2
 
         public Ext2FsBuilder(uint DiskBlockSize, IRandomAccessStore Store) : base(Store)
         {
-            BlockMap = new uint[DiskBlockSize / 32];
+            // BlockMap addresses single blocks: only one bit per filesystem block is needed (the
+            // builder always uses 1 KiB blocks), so the map is Length/32768 dwords instead of one
+            // dword per 32 bytes of image.
+            BlockMap = new uint[DiskBlockSize / 32768 + 2];
             BlockMap.Fill(0u);
 
             this.DiskBlockSize = DiskBlockSize;
@@ -77,15 +80,15 @@ namespace NyaFs.Filesystem.Ext2
         {
             Superblock.LogBlockSize = 0; // BlockSize => 0x400
             Superblock.LogClusterSize = 0;
-            Superblock.BlocksPerGroup = 0x2000; // TODO: 8 * Superblock.BlockSize (bitmap bits count)
+            Superblock.BlocksPerGroup = InitialBlocksPerGroup; // bitmap bits count for a 1k block
             Superblock.CheckInterval = 0x9a7ec800;
-            Superblock.ClustersPerGroup = 0x2000;
+            Superblock.ClustersPerGroup = InitialBlocksPerGroup;
             Superblock.CreatorOS = 0x00;
             Superblock.DefaultReservedGid = 0x00;
             Superblock.DefaultReservedUid = 0x00;
             Superblock.Errors = 0x00;
             Superblock.FirstDataBlock = 0x01;
-            Superblock.InodesPerGroup = 0x9c8;
+            Superblock.InodesPerGroup = ComputeInodesPerGroup();
             Superblock.LastCheckTime = DateTime.Now;
             Superblock.WriteTime = DateTime.Now;
             Superblock.Magic = 0xef53;
@@ -125,6 +128,61 @@ namespace NyaFs.Filesystem.Ext2
         protected virtual uint InitialFeatureReadonly => 0;
         protected virtual bool InitialMetadataChecksum => false;
 
+        /// <summary>
+        /// s_blocks_per_group. ext2/ext3 keep the historical 8192; ext4 uses the same value
+        /// (mke2fs: 8 * block size), so both agree for 1k blocks.
+        /// </summary>
+        protected virtual uint InitialBlocksPerGroup => 0x2000;
+
+        /// <summary>
+        /// s_inodes_per_group. ext2/ext3 keep 2504; ext4 computes it from the volume size like
+        /// mke2fs does (inode_ratio 4096/16384, inode table rounded up to whole blocks).
+        /// </summary>
+        protected virtual uint ComputeInodesPerGroup() => 0x9c8;
+
+        /// <summary>
+        /// s_blocks_count: the number of blocks in the filesystem (block numbers are
+        /// 0..s_blocks_count-1). ext2/ext3 keep the historical "last block index" value so their
+        /// output stays byte-identical; ext4 writes the real block count like mke2fs.
+        /// </summary>
+        protected virtual ulong ComputeBlocksCount() => ((ulong)Length - 0x400) / Superblock.BlockSize;
+
+        /// <summary>
+        /// Number of block groups: floor(blocks / blocks_per_group) (legacy ext2/ext3 layout).
+        /// ext4 uses the rounded-up value so partial last groups are described too.
+        /// </summary>
+        protected virtual uint ComputeGroupCount() =>
+            Convert.ToUInt32(Length / Superblock.BlockSize / Superblock.BlocksPerGroup);
+
+        /// <summary>
+        /// Does this group carry a copy of the superblock and the group descriptor table?
+        /// ext2/ext3 write one in every group; ext4 honours sparse_super (groups 0, 1 and the
+        /// powers of 3, 5 and 7).
+        /// </summary>
+        protected virtual bool HasBackupSuperblock(uint Group) => Group > 0;
+
+        /// <summary>
+        /// First block of a block group.
+        /// </summary>
+        internal ulong GetGroupStartBlock(uint Group) =>
+            Superblock.FirstDataBlock + (ulong)Group * Superblock.BlocksPerGroup;
+
+        /// <summary>
+        /// Number of blocks in a block group (the last group may be shorter). Uses the
+        /// "s_blocks_count is a block count" convention, i.e. valid blocks are
+        /// first_data_block..s_blocks_count-1.
+        /// </summary>
+        internal uint GetGroupBlockCount(uint Group)
+        {
+            ulong Start = GetGroupStartBlock(Group);
+            ulong Count = (ulong)Superblock.BlocksCount;
+
+            if (Start >= Count)
+                return 0;
+
+            return Convert.ToUInt32(Math.Min(Count - Start, Superblock.BlocksPerGroup));
+        }
+
         /// <summary>s_state: 0 (original ext2/ext3 output) or 1 = cleanly unmounted (ext4).</summary>
         protected virtual uint InitialState => 0;
 
@@ -136,20 +194,30 @@ namespace NyaFs.Filesystem.Ext2
 
         private void InitBlockGroups()
         {
-            MaxBlockGroupCount = Convert.ToUInt32(getLength() / Superblock.BlockSize / Superblock.BlocksPerGroup);
-
             // The group descriptor table lives right after the (backup) superblock and can
             // span several blocks when the 64-bit descriptors do not fit in one block.
+            Superblock.BlocksCount = Convert.ToUInt32(ComputeBlocksCount());
+            MaxBlockGroupCount = ComputeGroupCount();
+
             GdtBlocksCount = Convert.ToUInt32(((ulong)Math.Max(MaxBlockGroupCount, 1) * GroupDescSize + Superblock.BlockSize - 1) / Superblock.BlockSize);
             if (GdtBlocksCount == 0)
                 GdtBlocksCount = 1;
 
-            var GdtShift = GdtBlocksCount - 1;
-
-            Superblock.BlocksCount = Convert.ToUInt32((Length - 0x400) / Superblock.BlockSize);
             Superblock.INodesCount = Superblock.InodesPerGroup * MaxBlockGroupCount;
             Superblock.FreeINodeCount = Superblock.INodesCount;
             Superblock.FreeBlocksCount = Superblock.BlocksCount - 1;
+
+            LayoutBlockGroups();
+        }
+
+        /// <summary>
+        /// Fill the group descriptors (metadata block locations and initial counters). The default
+        /// is the classic layout: superblock, GDT copy, bitmaps and inode table in every group.
+        /// ext4 overrides it to pack the metadata of a whole flex group into its first group.
+        /// </summary>
+        protected virtual void LayoutBlockGroups()
+        {
+            var GdtShift = GdtBlocksCount - 1;
 
             UInt32 Blocks = Superblock.BlocksCount;
             for (uint i = 0; i < MaxBlockGroupCount; i++)
@@ -167,7 +235,7 @@ namespace NyaFs.Filesystem.Ext2
             }
         }
 
-        private void InitBlockBitmapTables()
+        protected virtual void InitBlockBitmapTables()
         {
             var INodeTableBlockCount = Convert.ToUInt32(((ulong)Superblock.InodesPerGroup * INodeSize + Superblock.BlockSize - 1) / Superblock.BlockSize);
 
@@ -202,7 +270,7 @@ namespace NyaFs.Filesystem.Ext2
             }
         }
 
-        private void InitINodeBitmapTables()
+        protected virtual void InitINodeBitmapTables()
         {
             for (uint i = 0; i < MaxBlockGroupCount; i++)
             {
@@ -236,6 +304,9 @@ namespace NyaFs.Filesystem.Ext2
             byte[] BGRaw = ReadArray(0x800, GdtBytes);
             for (uint i = 1; i < MaxBlockGroupCount; i++)
             {
+                if (!HasBackupSuperblock(i))
+                    continue;
+
                 long Offset = (long)i * Superblock.BlocksPerGroup * Superblock.BlockSize;
 
                 WriteArray(Offset + 0x400, SBRaw, 0x400);
@@ -634,10 +705,36 @@ namespace NyaFs.Filesystem.Ext2
             }
         }
 
+        /// <summary>
+        /// Mark a block as used in the in-memory allocation map only. ext4 uses it after writing
+        /// the block bitmaps itself (the group descriptor/bitmap bookkeeping is done separately).
+        /// </summary>
+        internal void ReserveBlockInMap(uint Block)
+        {
+            Block = Block - 1;
+            BlockMap[Block / 32] |= 1u << Convert.ToInt32(Block % 32);
+        }
+
+        /// <summary>
+        /// Last block number that may be allocated. ext2/ext3 store the last block index in
+        /// s_blocks_count (legacy), ext4 stores the block count like mke2fs.
+        /// </summary>
+        protected virtual uint LastAllocatableBlock => Superblock.BlocksCount;
+
         internal uint GetNewBlock()
         {
             var Index = DataBlockIndex++;
-            while (!IsBlockFree(Index)) { Index = DataBlockIndex++; }
+            while (true)
+            {
+                if (Index > LastAllocatableBlock)
+                    throw new InvalidOperationException(
+                        "EXT: no room left for the filesystem data (the image size is too small)");
+
+                if (IsBlockFree(Index))
+                    break;
+
+                Index = DataBlockIndex++;
+            }
 
             var BG = GetBlockGroupByBlockId(Index);
             MarkBlockBusy(Index);

@@ -42,9 +42,15 @@ namespace NyaFs.ImageFormat.Plugins.ImagePlugins.FilesystemPlugins
             bool InlineData = UseInlineData(Fs);
             uint Size = DetectFixDiskSize(Fs);
 
-            return new Elements.Fs.Writer.BaseFsWriter(
-                new Filesystem.Ext2.Ext4FsBuilder(Size, InlineData),
-                S => new Filesystem.Ext2.Ext4FsBuilder(Size, new Filesystem.Universal.StreamStore(S, Size), InlineData));
+            Func<System.IO.Stream, Filesystem.Universal.IFilesystemBuilder> Factory =
+                S => new Filesystem.Ext2.Ext4FsBuilder(Size, new Filesystem.Universal.StreamStore(S, Size), InlineData);
+
+            // A 2 GiB volume does not fit into a byte[] (MemoryStore): such images are produced
+            // through the streaming writer only.
+            if (Size > Int32.MaxValue)
+                return new Elements.Fs.Writer.BaseFsWriter(null, Factory);
+
+            return new Elements.Fs.Writer.BaseFsWriter(new Filesystem.Ext2.Ext4FsBuilder(Size, InlineData), Factory);
         }
 
         private static bool UseInlineData(Elements.Fs.LinuxFilesystem Fs) =>

@@ -55,6 +55,7 @@ namespace NyaFs.Filesystem.Ntfs
             public List<Run> Runs;
             public ulong RealSize;
             public ulong InitSize;
+            public ushort CompressionUnit;
         }
 
         private sealed class NameInfo
@@ -802,6 +803,8 @@ namespace NyaFs.Filesystem.Ntfs
                             int RunOffset = ReadLe16(Record, Pos + 0x20);
                             A.RealSize = ReadLe64(Record, Pos + 0x30);
                             A.InitSize = ReadLe64(Record, Pos + 0x38);
+                            if (Length >= 0x24)
+                                A.CompressionUnit = ReadLe16(Record, Pos + 0x22);
                             if (RunOffset > 0 && Pos + RunOffset < Pos + Length)
                                 A.Runs = ParseRuns(Record, Pos + RunOffset, Pos + Length);
                         }
@@ -857,9 +860,16 @@ namespace NyaFs.Filesystem.Ntfs
             if (!A.NonResident)
                 return A.Value ?? Array.Empty<byte>();
 
-            if ((A.Flags & 0x0001) != 0)
-                return Array.Empty<byte>();
+            // Bit 0 of the attribute flags marks a compressed non-resident attribute.
+            // Compression unit 0 means there are no compression units (plain data).
+            if (((A.Flags & 0x0001) != 0) && (A.CompressionUnit > 0) && (A.CompressionUnit <= 16))
+                return ReadCompressedAttr(A);
 
+            return ReadNonResidentAttr(A);
+        }
+
+        private byte[] ReadNonResidentAttr(Attr A)
+        {
             int Size = (int)Math.Min(A.RealSize, (ulong)Int32.MaxValue);
             if (Size == 0)
                 return Array.Empty<byte>();
@@ -894,6 +904,131 @@ namespace NyaFs.Filesystem.Ntfs
                 }
 
                 Vcn += R.Length;
+            }
+
+            return Result;
+        }
+
+        private const ulong MaxCompressedUnitBytes = 64UL << 20;
+
+        /// <summary>
+        /// Reads a compressed non-resident attribute. The runlist is grouped into compression
+        /// units of (1 &lt;&lt; compression_unit) clusters:
+        ///  * a unit with every cluster allocated is stored raw and copied verbatim;
+        ///  * a unit with a sparse tail holds LZNT1 chunks in its allocated prefix; the
+        ///    decompressed data is zero-filled up to the unit end (and throughout sparse units);
+        ///  * a unit with no allocated clusters is all zeros.
+        /// Allocated clusters are a prefix of the unit even when adjacent runs merge across
+        /// unit boundaries, so runs are tracked per cluster rather than per run.
+        /// </summary>
+        private byte[] ReadCompressedAttr(Attr A)
+        {
+            int Size = (int)Math.Min(A.RealSize, (ulong)Int32.MaxValue);
+            if (Size == 0)
+                return Array.Empty<byte>();
+
+            var Result = new byte[Size];
+            ulong Max = Math.Min((ulong)Size, A.InitSize);
+            if (Max == 0)
+                return Result;
+
+            int UnitExp = A.CompressionUnit;
+            ulong UnitClusters = 1UL << UnitExp;
+            ulong ClusterBytes = (ulong)ClusterSize;
+            ulong UnitBytes = UnitClusters * ClusterBytes;
+            if (UnitBytes == 0)
+                return ReadNonResidentAttr(A);
+
+            ulong Units = ((ulong)Size + UnitBytes - 1) / UnitBytes;
+            var ClusterLcns = new long[(int)UnitClusters];
+
+            int RunIndex = 0;
+            ulong RunOffset = 0;
+
+            ulong UnitStart = 0;
+            for (ulong Unit = 0; Unit < Units; Unit++, UnitStart += UnitBytes)
+            {
+                if (UnitStart >= Max)
+                    break;
+
+                bool AllAllocated = true;
+                bool SparseSeen = false;
+                int AllocatedPrefix = 0;
+                for (ulong C = 0; C < UnitClusters; C++)
+                {
+                    while ((RunIndex < A.Runs.Count) && (RunOffset >= A.Runs[RunIndex].Length))
+                    {
+                        RunIndex++;
+                        RunOffset = 0;
+                    }
+
+                    bool Allocated = false;
+                    long Lcn = 0;
+                    if (RunIndex < A.Runs.Count)
+                    {
+                        var Run = A.Runs[RunIndex];
+                        if (!Run.Sparse)
+                        {
+                            Allocated = true;
+                            Lcn = (long)(Run.Lcn + RunOffset);
+                        }
+                        RunOffset++;
+                    }
+
+                    if (Allocated)
+                    {
+                        ClusterLcns[C] = Lcn;
+                        if (!SparseSeen)
+                            AllocatedPrefix++;
+                    }
+                    else
+                    {
+                        ClusterLcns[C] = -1;
+                        AllAllocated = false;
+                        SparseSeen = true;
+                    }
+                }
+
+                if (AllAllocated)
+                {
+                    for (ulong C = 0; C < UnitClusters; C++)
+                    {
+                        ulong Logical = UnitStart + C * ClusterBytes;
+                        if (Logical >= Max)
+                            break;
+
+                        long Src = ClusterLcns[C] * (long)ClusterBytes;
+                        if ((Src < 0) || (Src >= Data.Length))
+                            continue;
+
+                        int Copy = (int)Math.Min(ClusterBytes, Math.Min(Max - Logical, (ulong)Size - Logical));
+                        Copy = (int)Math.Min(Copy, Data.Length - Src);
+                        if (Copy > 0)
+                            Array.Copy(Data, Src, Result, (int)Logical, Copy);
+                    }
+                }
+                else if (AllocatedPrefix > 0)
+                {
+                    ulong InputBytes = (ulong)AllocatedPrefix * ClusterBytes;
+                    if (InputBytes > MaxCompressedUnitBytes)
+                        continue;
+
+                    var Input = new byte[(int)InputBytes];
+                    for (int C = 0; C < AllocatedPrefix; C++)
+                    {
+                        long Src = ClusterLcns[C] * (long)ClusterBytes;
+                        if ((Src < 0) || (Src >= Data.Length))
+                            continue;
+                        int Copy = (int)Math.Min(ClusterBytes, (ulong)(Data.Length - Src));
+                        if (Copy > 0)
+                            Array.Copy(Data, Src, Input, C * ClusterSize, Copy);
+                    }
+
+                    int UnitLimit = (int)Math.Min(UnitBytes, (ulong)Size - UnitStart);
+                    int WriteLimit = (int)Math.Min((ulong)UnitLimit, Max - UnitStart);
+                    NtfsLznt1.DecompressUnit(Input, Input.Length, Result,
+                        (int)UnitStart, UnitLimit, WriteLimit);
+                }
             }
 
             return Result;

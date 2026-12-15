@@ -7,9 +7,9 @@ using System.Collections.Generic;
 namespace NyaFs.ImageFormat.Composite
 {
     /// <summary>
-    /// Writes a raw MBR/GPT disk image by preserving the source disk layout and
-    /// replacing only dirty partitions. Partitions keep their original size; a
-    /// replacement larger than the source partition is rejected.
+    /// Writes a raw disk image by preserving the source disk layout and replacing
+    /// only dirty partitions. Partitions keep their original size; a replacement
+    /// larger than the source partition is rejected.
     /// </summary>
     public static class DiskImageWriter
     {
@@ -27,7 +27,7 @@ namespace NyaFs.ImageFormat.Composite
 
                 if (!DiskImage.TryParse(Source, out var Disk))
                 {
-                    Error = "Source is not a valid MBR/GPT disk image";
+                    Error = "Source is not a valid disk image with a supported partition table";
                     return null;
                 }
 

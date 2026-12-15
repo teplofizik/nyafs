@@ -15,6 +15,24 @@ namespace NyaFs.ImageFormat.Plugins.ImagePlugins.CompositeImagePlugins
         {
         }
 
+        private static string TableDescription(string TableType)
+        {
+            switch (TableType)
+            {
+                case "gpt": return "GPT";
+                case "mbr": return "MBR";
+                case "mac": return "Apple Partition Map";
+                case "bsd": return "BSD disklabel";
+                case "sun": return "Sun disklabel";
+                case "dvh": return "SGI DVH";
+                case "amiga": return "Amiga RDB";
+                case "atari": return "Atari partition table";
+                case "pc98": return "PC-98 partition table";
+                case "aix": return "AIX LVM";
+                default: return "disk";
+            }
+        }
+
         public override bool SupportWrite => true;
         public override bool PreserveUnknownChildren => true;
 
@@ -44,7 +62,7 @@ namespace NyaFs.ImageFormat.Plugins.ImagePlugins.CompositeImagePlugins
                 // Keep the slot visible but do not feed partial filesystem data.
                 var Truncated = (Partition.Offset + Partition.Size) > Image.Length;
                 var Alt = ((Partition.ChsStartLba > 0) && (Partition.ChsStartLba != Partition.StartLba))
-                    ? Partition.ChsStartLba * DiskImage.SectorSize
+                    ? Partition.ChsStartLba * Partition.BlockSize
                     : -1;
 
                 if (Raw != null)
@@ -75,7 +93,7 @@ namespace NyaFs.ImageFormat.Plugins.ImagePlugins.CompositeImagePlugins
 
         public override string ReadDescription(ImageData Image) =>
             DiskImage.TryParse(Image, out var Disk)
-                ? (Disk.IsGpt ? "GPT disk image" : "MBR disk image")
+                ? TableDescription(Disk.TableType) + " disk image"
                 : null;
 
         public override bool SupportLayout => true;

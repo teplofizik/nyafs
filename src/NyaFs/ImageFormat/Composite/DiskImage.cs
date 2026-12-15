@@ -4,7 +4,7 @@ using System.Text;
 
 namespace NyaFs.ImageFormat.Composite
 {
-    /// <summary>One MBR or GPT partition inside a raw disk image.</summary>
+    /// <summary>One partition inside a raw disk image.</summary>
     public sealed class DiskPartition
     {
         public int Index;
@@ -16,6 +16,10 @@ namespace NyaFs.ImageFormat.Composite
         public long StartLba;
         public long SectorCount;
 
+        /// <summary>Size of one LBA unit in bytes (512 for MBR/GPT/BSD/Sun/SGI/Amiga,
+        /// the DDM block size for Apple Partition Map).</summary>
+        public int BlockSize = DiskImage.SectorSize;
+
         /// <summary>LBA decoded from the MBR start-CHS field (255 heads/63 sectors), -1 if unknown.
         /// Some images have a stale/corrupt LBA field while this one still points at the data.</summary>
         public long ChsStartLba = -1;
@@ -23,8 +27,8 @@ namespace NyaFs.ImageFormat.Composite
         /// <summary>Sector count declared by the MBR entry.</summary>
         public long DeclaredSectorCount;
 
-        public long Offset => StartLba * DiskImage.SectorSize;
-        public long Size => SectorCount * DiskImage.SectorSize;
+        public long Offset => StartLba * BlockSize;
+        public long Size => SectorCount * BlockSize;
 
         public byte[] Read(byte[] Disk)
         {
@@ -56,16 +60,21 @@ namespace NyaFs.ImageFormat.Composite
     }
 
     /// <summary>
-    /// Reads MBR and GPT partition tables from a raw disk image without unpacking
-    /// or interpreting the filesystems inside the partitions.
+    /// Reads disk partition tables (MBR, GPT, Apple Partition Map, BSD disklabel,
+    /// Sun VTOC, SGI DVH, Amiga RDB) from a raw disk image without unpacking or
+    /// interpreting the filesystems inside the partitions.
     /// </summary>
-    public sealed class DiskImage
+    public sealed partial class DiskImage
     {
         public const int SectorSize = 512;
 
         public byte[] Raw;
         public bool Correct;
         public bool IsGpt;
+
+        /// <summary>Detected partition table type: mbr, gpt, mac, bsd, sun, dvh or amiga.</summary>
+        public string TableType = "mbr";
+
         public readonly List<DiskPartition> Partitions = new List<DiskPartition>();
 
         private delegate byte[] ReadRange(long Offset, int Count);
@@ -111,24 +120,90 @@ namespace NyaFs.ImageFormat.Composite
 
         private bool Parse()
         {
-            var Boot = Reader(0, SectorSize);
-            if ((Boot == null) || (Boot[510] != 0x55) || (Boot[511] != 0xAA))
-                return false;
-
-            var Type0 = Boot[446 + 4];
-            if (Type0 == 0xEE)
+            if (TryParsePc98())
             {
-                if (TryParseGpt(Boot))
+                IsGpt = false;
+                TableType = "pc98";
+                Correct = true;
+                return true;
+            }
+
+            var Boot = Reader(0, SectorSize);
+            if (Boot != null && Boot[510] == 0x55 && Boot[511] == 0xAA)
+            {
+                var Type0 = Boot[446 + 4];
+                if (Type0 == 0xEE)
                 {
-                    IsGpt = true;
+                    if (TryParseGpt(Boot))
+                    {
+                        IsGpt = true;
+                        TableType = "gpt";
+                        Correct = true;
+                        return true;
+                    }
+                }
+
+                if (TryParseMbr())
+                {
+                    IsGpt = false;
+                    TableType = "mbr";
                     Correct = true;
                     return true;
                 }
             }
 
-            if (TryParseMbr())
+            if (TryParseApm())
             {
                 IsGpt = false;
+                TableType = "mac";
+                Correct = true;
+                return true;
+            }
+
+            if (TryParseBsdDisklabel())
+            {
+                IsGpt = false;
+                TableType = "bsd";
+                Correct = true;
+                return true;
+            }
+
+            if (TryParseSunVtoc())
+            {
+                IsGpt = false;
+                TableType = "sun";
+                Correct = true;
+                return true;
+            }
+
+            if (TryParseSgiDvh())
+            {
+                IsGpt = false;
+                TableType = "dvh";
+                Correct = true;
+                return true;
+            }
+
+            if (TryParseAmigaRdb())
+            {
+                IsGpt = false;
+                TableType = "amiga";
+                Correct = true;
+                return true;
+            }
+
+            if (TryParseAtari())
+            {
+                IsGpt = false;
+                TableType = "atari";
+                Correct = true;
+                return true;
+            }
+
+            if (TryParseAixLvm())
+            {
+                IsGpt = false;
+                TableType = "aix";
                 Correct = true;
                 return true;
             }

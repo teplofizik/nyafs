@@ -7,16 +7,42 @@ using NyaFs.ImageFormat.Plugins;
 namespace NyaFs.ImageFormat.Composite
 {
     /// <summary>
-    /// Builds an MBR/GPT disk image from a declarative layout. Payloads are placed at
-    /// their offsets; the rest of the disk stays zero-filled (disk images, not flash).
+    /// Builds a disk image with a partition table from a declarative layout.
+    /// Payloads are placed at their offsets; the rest of the disk stays zero-filled
+    /// (disk images, not flash).
     /// </summary>
-    public static class DiskImageBuilder
+    public static partial class DiskImageBuilder
     {
         private const int Sector = DiskImage.SectorSize;
         private const int GptEntryCount = 128;
         private const int GptEntrySize = 128;
         private const int GptEntriesSectors = (GptEntryCount * GptEntrySize) / Sector;
         public const string LinuxDataGuid = "0FC63DAF-8483-4772-8E79-3D69D8477DE4";
+
+        internal static string NormalizeTable(string Table)
+        {
+            switch ((Table ?? "").Trim().ToLowerInvariant())
+            {
+                case "mbr":
+                case "msdos": return "mbr";
+                case "gpt": return "gpt";
+                case "mac":
+                case "apm": return "mac";
+                case "bsd": return "bsd";
+                case "sun": return "sun";
+                case "dvh":
+                case "sgi":
+                case "sgi-dvh": return "dvh";
+                case "amiga":
+                case "rdb": return "amiga";
+                case "atari": return "atari";
+                case "pc98":
+                case "pc-98": return "pc98";
+                case "aix":
+                case "aix-lvm": return "aix";
+                default: return null;
+            }
+        }
 
         private class Part
         {
@@ -30,6 +56,12 @@ namespace NyaFs.ImageFormat.Composite
             public byte MbrType;
             public Guid TypeGuid;
             public Guid UniqueGuid;
+            public string MacType;
+            public byte BsdType;
+            public byte SunType;
+            public uint DvhType;
+            public string AtariId;
+            public ushort Pc98Type;
         }
 
         public static byte[] Build(ImageBuildNode Root, PluginRegistry Plugins, out string Error)
@@ -58,10 +90,10 @@ namespace NyaFs.ImageFormat.Composite
                 return false;
             }
 
-            var Table = Get(Root, "table", "gpt").ToLowerInvariant();
-            if ((Table != "mbr") && (Table != "gpt"))
+            var Table = NormalizeTable(Get(Root, "table", "gpt"));
+            if (Table == null)
             {
-                Error = "disk table must be 'mbr' or 'gpt'";
+                Error = "disk table must be 'mbr', 'gpt', 'mac', 'bsd', 'sun', 'dvh', 'amiga', 'atari', 'pc98' or 'aix'";
                 return false;
             }
 
@@ -171,6 +203,37 @@ namespace NyaFs.ImageFormat.Composite
                     ? Explicit
                     : GuidFromName(Seed, Child.Name);
 
+                long BsdType = Option(Child, "bsd-type", 7) ?? 7;
+                if ((BsdType < 1) || (BsdType > 255))
+                {
+                    Error = $"Partition '{Child.Name}' has an invalid bsd-type";
+                    return false;
+                }
+
+                long SunType = Option(Child, "sun-type", 0x83) ?? 0x83;
+                if ((SunType < 1) || (SunType > 255))
+                {
+                    Error = $"Partition '{Child.Name}' has an invalid sun-type";
+                    return false;
+                }
+
+                long DvhType = Option(Child, "dvh-type", 3) ?? 3;
+                if ((DvhType < 1) || (DvhType > 0xFFFFFFFFL) || (DvhType == 6))
+                {
+                    Error = $"Partition '{Child.Name}' has an invalid dvh-type";
+                    return false;
+                }
+
+                long Pc98Type = Option(Child, "pc98-type", 0x20E2) ?? 0x20E2;
+                if ((Pc98Type < 0) || (Pc98Type > 0xFFFF))
+                {
+                    Error = $"Partition '{Child.Name}' has an invalid pc98-type";
+                    return false;
+                }
+
+                var AtariId = Get(Child, "atari-id", "LNX");
+                AtariId = (AtariId ?? "LNX").Trim().ToUpperInvariant();
+
                 Parts.Add(new Part
                 {
                     Name = Child.Name,
@@ -182,7 +245,13 @@ namespace NyaFs.ImageFormat.Composite
                     WriteData = WriteData,
                     MbrType = (byte)(Option(Child, "mbr-type", 0x83) & 0xFF),
                     TypeGuid = TypeGuid,
-                    UniqueGuid = UniqueGuid
+                    UniqueGuid = UniqueGuid,
+                    MacType = Get(Child, "mac-type", "Apple_UNIX_SVR2"),
+                    BsdType = (byte)BsdType,
+                    SunType = (byte)SunType,
+                    DvhType = (uint)DvhType,
+                    AtariId = AtariId,
+                    Pc98Type = (ushort)Pc98Type
                 });
 
                 Cursor = Math.Max(Cursor, Offset + Size);
@@ -191,26 +260,17 @@ namespace NyaFs.ImageFormat.Composite
             long Total = TotalOption ?? RoundUp(Cursor + Align, Align);
             Total = RoundUp(Total, Sector);
 
-            if (Total < Cursor)
-            {
-                Error = $"Disk size 0x{Total:x} is smaller than the last partition end 0x{Cursor:x}";
-                return false;
-            }
-
             var Sorted = new List<Part>(Parts);
             Sorted.Sort((A, B) => A.Offset.CompareTo(B.Offset));
 
-            long Pos = 0;
+            if (Table == "gpt")
+            {
+                if (Total < Cursor)
+                {
+                    Error = $"Disk size 0x{Total:x} is smaller than the last partition end 0x{Cursor:x}";
+                    return false;
+                }
 
-            if (Table == "mbr")
-            {
-                var Mbr = new byte[Sector];
-                WriteMbr(Mbr, Parts);
-                Output.Write(Mbr, 0, Mbr.Length);
-                Pos = Mbr.Length;
-            }
-            else
-            {
                 long TotalSectors = Total / Sector;
                 if (TotalSectors < 2 + GptEntriesSectors + GptEntriesSectors + 2)
                 {
@@ -251,7 +311,7 @@ namespace NyaFs.ImageFormat.Composite
                 Protective[510] = 0x55;
                 Protective[511] = 0xAA;
                 Output.Write(Protective, 0, Protective.Length);
-                Pos = Protective.Length;
+                long Pos = Protective.Length;
 
                 var PrimaryHeader = new byte[Sector];
                 WriteGptHeader(PrimaryHeader, 0, 1, TotalSectors - 1, FirstUsable, LastUsable,
@@ -293,32 +353,52 @@ namespace NyaFs.ImageFormat.Composite
                     DiskGuid, BackupEntriesLba, EntriesCrc);
                 WriteZeros(Output, (TotalSectors - 1) * Sector - Pos);
                 Output.Write(BackupHeader, 0, BackupHeader.Length);
-                Pos = Total;
+                return true;
             }
 
-            if (Table == "mbr")
+            byte[] Header;
+            long FinalTotal;
+            string HeaderError;
+            if (!BuildTableHeader(Table, Parts, Total, Root, out Header, out FinalTotal, out HeaderError))
             {
-                foreach (var Part in Sorted)
+                Error = HeaderError;
+                return false;
+            }
+
+            Total = FinalTotal;
+            if (Total < Cursor)
+            {
+                Error = $"Disk size 0x{Total:x} is smaller than the last partition end 0x{Cursor:x}";
+                return false;
+            }
+
+            Output.Write(Header, 0, Header.Length);
+            long WritePos = Header.Length;
+
+            foreach (var Part in Sorted)
+            {
+                if (Part.Offset < WritePos)
                 {
-                    if (Part.Offset < Pos)
-                    {
-                        Error = $"Partition '{Part.Name}' overlaps the previous data";
-                        return false;
-                    }
-
-                    WriteZeros(Output, Part.Offset - Pos);
-                    if (!WritePart(Output, Part, out Error))
-                        return false;
-
-                    Pos = Part.Offset + Part.DataLength;
-
-                    WriteZeros(Output, Part.Offset + Part.Size - Pos);
-                    Pos = Part.Offset + Part.Size;
+                    Error = $"Partition '{Part.Name}' overlaps the partition table metadata or previous data";
+                    return false;
+                }
+                if ((Part.Offset + Part.Size) > Total)
+                {
+                    Error = $"Partition '{Part.Name}' extends beyond the end of the disk";
+                    return false;
                 }
 
-                WriteZeros(Output, Total - Pos);
+                WriteZeros(Output, Part.Offset - WritePos);
+                if (!WritePart(Output, Part, out Error))
+                    return false;
+
+                WritePos = Part.Offset + Part.DataLength;
+
+                WriteZeros(Output, Part.Offset + Part.Size - WritePos);
+                WritePos = Part.Offset + Part.Size;
             }
 
+            WriteZeros(Output, Total - WritePos);
             return true;
         }
 

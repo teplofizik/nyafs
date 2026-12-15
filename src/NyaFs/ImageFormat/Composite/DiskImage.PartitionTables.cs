@@ -308,8 +308,9 @@ namespace NyaFs.ImageFormat.Composite
                 long Type = ReadU32BE(Data, Base + 8);
                 if (NBlocks == 0)
                     continue;
-                // Type 6 is the whole-volume pseudo-partition (overlaps all).
-                if (Type == 6)
+                // Type 0 is the volume header and type 6 is the whole-volume
+                // pseudo-partition; both are metadata, not user partitions.
+                if ((Type == 0) || (Type == 6))
                     continue;
                 if (First >= DiskSectors)
                     continue;
@@ -693,30 +694,15 @@ namespace NyaFs.ImageFormat.Composite
 
             int BestHeads = 0;
             int BestSectors = 0;
-            int FallbackHeads = 0;
-            int FallbackSectors = 0;
             foreach (var Cand in Candidates)
             {
                 int H = Cand[0];
                 int S = Cand[1];
                 if (!Pc98GeometryFits(Table, H, S, DiskSectors, out long MaxEnd))
                     continue;
-                if ((DiskSectors % ((long)H * S)) == 0)
-                {
-                    BestHeads = H;
-                    BestSectors = S;
-                    break;
-                }
-                if (FallbackHeads == 0)
-                {
-                    FallbackHeads = H;
-                    FallbackSectors = S;
-                }
-            }
-            if ((BestHeads == 0) && (FallbackHeads != 0))
-            {
-                BestHeads = FallbackHeads;
-                BestSectors = FallbackSectors;
+                BestHeads = H;
+                BestSectors = S;
+                break;
             }
             if (BestHeads == 0)
                 return false;

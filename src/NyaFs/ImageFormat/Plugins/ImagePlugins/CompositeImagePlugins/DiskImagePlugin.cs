@@ -102,13 +102,14 @@ namespace NyaFs.ImageFormat.Plugins.ImagePlugins.CompositeImagePlugins
         {
             Error = null;
 
-            var Table = Document.Options.TryGetValue("table", out var TableValue) && !string.IsNullOrWhiteSpace(TableValue)
-                ? TableValue.Trim().ToLowerInvariant()
+            var TableText = Document.Options.TryGetValue("table", out var TableValue) && !string.IsNullOrWhiteSpace(TableValue)
+                ? TableValue.Trim()
                 : "gpt";
+            var Table = DiskImageBuilder.NormalizeTable(TableText);
 
-            if ((Table != "mbr") && (Table != "gpt"))
+            if (Table == null)
             {
-                Error = "Disk layout 'table' must be 'mbr' or 'gpt'";
+                Error = "Disk layout 'table' must be 'mbr', 'gpt', 'mac', 'bsd', 'sun', 'dvh', 'amiga', 'atari', 'pc98' or 'aix'";
                 return null;
             }
 
@@ -126,10 +127,10 @@ namespace NyaFs.ImageFormat.Plugins.ImagePlugins.CompositeImagePlugins
                 Format = Format
             };
 
+            foreach (var Option in Document.Options)
+                if (!string.IsNullOrWhiteSpace(Option.Value))
+                    Root.Options[Option.Key] = Option.Value.Trim();
             Root.Options["table"] = Table;
-            foreach (var Key in new[] { "total", "align", "seed" })
-                if (Document.Options.TryGetValue(Key, out var Value) && !string.IsNullOrWhiteSpace(Value))
-                    Root.Options[Key] = Value.Trim();
 
             foreach (var Child in Document.Children)
                 Root.Children.Add(PlanNodes.FromElement(Child, ""));

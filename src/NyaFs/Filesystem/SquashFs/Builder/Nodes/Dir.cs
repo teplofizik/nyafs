@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
@@ -15,7 +15,7 @@ namespace NyaFs.Filesystem.SquashFs.Builder.Nodes
         public uint Parent = 0;
         private uint Size = 0;
 
-        public Dir(string Path, uint User, uint Group, uint Mode) : base(Types.SqInodeType.BasicDirectory, Path, User, Group, Mode)
+        public Dir(string Path, uint User, uint Group, uint Mode, bool BigEndian = false) : base(Types.SqInodeType.BasicDirectory, Path, User, Group, Mode, BigEndian)
         {
 
         }
@@ -57,7 +57,7 @@ namespace NyaFs.Filesystem.SquashFs.Builder.Nodes
                 {
                     //Debug.WriteLine($"Directory HEADER: index:{Index} offset:{LastMetadata} count:{Temp.Count:X08} block offset {Res.Count:X08}");
 
-                    var Header = new Types.SqDirectoryHeader(Convert.ToUInt32(Temp.Count), Convert.ToUInt32(LastMetadata), LastIndex);
+                    var Header = new Types.SqDirectoryHeader(Convert.ToUInt32(Temp.Count), Convert.ToUInt32(LastMetadata), LastIndex, BigEndian);
                     Res.AddRange(Header.getPacket());
 
                     foreach (var T in Temp)
@@ -74,7 +74,8 @@ namespace NyaFs.Filesystem.SquashFs.Builder.Nodes
                                                     E.Type,
                                                     Convert.ToUInt32(E.NodeRef.UnpackedOffset),
                                                     Diff,
-                                                    E.Filename);
+                                                    E.Filename,
+                                                    BigEndian);
 
                 //Debug.WriteLine($"Directory entry: {Index} {E.Filename} ref: {E.NodeRef.MetadataOffset:X08} {E.NodeRef.UnpackedOffset:X08} block offset {Res.Count:X08}");
                 Temp.Add(DE.getPacket());
@@ -84,7 +85,7 @@ namespace NyaFs.Filesystem.SquashFs.Builder.Nodes
             {
                 //Debug.WriteLine($"Directory HEADER: index:{Index} offset:{LastMetadata} count:{Temp.Count:X08} block offset {Res.Count:X08}");
 
-                var Header = new Types.SqDirectoryHeader(Convert.ToUInt32(Temp.Count), Convert.ToUInt32(LastMetadata), LastIndex);
+                var Header = new Types.SqDirectoryHeader(Convert.ToUInt32(Temp.Count), Convert.ToUInt32(LastMetadata), LastIndex, BigEndian);
                 Res.AddRange(Header.getPacket());
 
                 foreach (var T in Temp)
@@ -103,6 +104,7 @@ namespace NyaFs.Filesystem.SquashFs.Builder.Nodes
             Convert.ToUInt32(Entries.Count + 2),
             Convert.ToUInt32(0),
             Parent,
-            XAttrIndex);
+            XAttrIndex,
+            BigEndian);
     }
 }

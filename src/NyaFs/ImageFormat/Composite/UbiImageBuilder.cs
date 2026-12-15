@@ -72,6 +72,9 @@ namespace NyaFs.ImageFormat.Composite
 
             foreach (var Child in Root.Children)
             {
+                if (Child.Removed)
+                    continue;
+
                 var Name = Child.Name;
                 if (String.IsNullOrEmpty(Name))
                 {

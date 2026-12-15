@@ -17,7 +17,7 @@ namespace NyaFs.Processor.Scripting.Commands
                 new string[] { "raw", "gz", "gzip", "lzma", "lz4", "bz2", "lzo", "zstd", "bzip2", "legacy", "fit", "android", "zimage", "image", "cimg" }));
 
             AddConfig(new Configs.ImageScriptArgsConfig(1, "ramfs",
-                new string[] { "cpio", "gz", "gzip", "lzma", "lz4", "bz2", "lzo", "zstd", "bzip2", "fit", "android", "legacy", "ext2", "squashfs", "cramfs", "romfs", "iso9660", "iso", "exfat", "erofs", "cimg" }));
+                new string[] { "cpio", "gz", "gzip", "lzma", "lz4", "bz2", "lzo", "zstd", "bzip2", "fit", "android", "legacy", "ext2", "squashfs", "cramfs", "romfs", "iso9660", "iso", "exfat", "minix", "hfs", "erofs", "cimg", "ufs", "ufs1", "ffs" }));
 
             AddConfig(new Configs.ImageScriptArgsConfig(2, "devtree",
                 new string[] { "dtb", "gz", "gzip", "lzma", "lz4", "bz2", "lzo", "zstd", "bzip2", "fit" }));
@@ -64,7 +64,7 @@ namespace NyaFs.Processor.Scripting.Commands
                 if (!System.IO.File.Exists(Path))
                     return new ScriptStepResult(ScriptStepStatus.Error, $"{Path} not found!");
 
-                var Data = System.IO.File.ReadAllBytes(Path);
+                var Data = ImageData.OpenFile(Path);
                 if (Type == "detect")
                     Processor.Reset();
 
@@ -86,9 +86,11 @@ namespace NyaFs.Processor.Scripting.Commands
                 // only act as a hint when content detection cannot decide.
                 var Pipeline = new ImagePipeline(Processor.Plugins, Processor.GetBlob());
 
-                var Loaded = (Type == "detect") ? Pipeline.Load(Data, Path) :
-                    (Type == "all") ? Pipeline.Load(Data, Kind, Hint, Path, true) :
-                    Pipeline.Load(Data, Kind, Hint, Path);
+                var Loaded = (Type == "detect") ? Pipeline.Load(Data) :
+                    (Type == "all") ? Pipeline.Load(Data, Kind, Hint, true) :
+                    Pipeline.Load(Data, Kind, Hint);
+
+                Data.Dispose();
 
                 if (Loaded)
                     return new ScriptStepResult(ScriptStepStatus.Ok, "Images are loaded (auto-detected).");

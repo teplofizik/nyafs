@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Text;
 
@@ -25,7 +26,12 @@ namespace NyaFs.ImageFormat.Elements.Fs.Reader
         /// <param name="Dst"></param>
         public override void ReadToFs(LinuxFilesystem Dst)
         {
-            ImportDir(Dst.Fs.Root, "/");
+            var Visited = new HashSet<string>(StringComparer.Ordinal);
+            var RootIdentity = (FsReader as Filesystem.Universal.IDirectoryIdentity)?.GetDirectoryIdentity("/");
+            if (RootIdentity != null)
+                Visited.Add(RootIdentity);
+
+            ImportDir(Dst.Fs.Root, "/", 0, Visited);
 
             // Preserve the root directory's own owner/permissions when the reader can report them.
             if ((FsReader is Filesystem.Universal.IRootFsInfo RootInfo) &&
@@ -52,6 +58,7 @@ namespace NyaFs.ImageFormat.Elements.Fs.Reader
             Dst.FilesystemType = FsType;
             Dst.FsSize = FsSize;
             Dst.UbiFsRaw = SourceRaw;
+            Dst.ReadComplete = !(FsReader is Filesystem.Universal.IReadCompleteness Completeness) || Completeness.IsComplete;
 
             if (FsReader is Filesystem.CramFs.ICramFsEndian Endian)
             {
@@ -60,8 +67,13 @@ namespace NyaFs.ImageFormat.Elements.Fs.Reader
             }
         }
 
-        private void ImportDir(Filesystem.Universal.Items.Dir Dir, string Path)
+        private void ImportDir(Filesystem.Universal.Items.Dir Dir, string Path, int Depth, HashSet<string> Visited)
         {
+            // Corrupt or deliberately back-linked directory entries can make the
+            // recursive walk unbounded. Real filesystem trees are far shallower.
+            if (Depth > 64)
+                return;
+
             var Elements = FsReader.ReadDir(Path);
             if (Elements == null)
                 return;
@@ -77,7 +89,10 @@ namespace NyaFs.ImageFormat.Elements.Fs.Reader
                             var SubDir = new Filesystem.Universal.Items.Dir(E.Path, E.User, E.Group, E.HexMode);
                             Dir.Items.Add(SubDir);
                             Created = SubDir;
-                            ImportDir(SubDir, E.Path);
+
+                            var Identity = (FsReader as Filesystem.Universal.IDirectoryIdentity)?.GetDirectoryIdentity(E.Path);
+                            if ((Identity == null) || Visited.Add(Identity))
+                                ImportDir(SubDir, E.Path, Depth + 1, Visited);
                         }
                         break;
                     case Filesystem.Universal.Types.FilesystemItemType.File:
@@ -96,6 +111,12 @@ namespace NyaFs.ImageFormat.Elements.Fs.Reader
                     case Filesystem.Universal.Types.FilesystemItemType.Fifo:
                         {
                             Created = new Filesystem.Universal.Items.Fifo(E.Path, E.User, E.Group, E.HexMode);
+                            Dir.Items.Add(Created);
+                        }
+                        break;
+                    case Filesystem.Universal.Types.FilesystemItemType.Socket:
+                        {
+                            Created = new Filesystem.Universal.Items.Socket(E.Path, E.User, E.Group, E.HexMode);
                             Dir.Items.Add(Created);
                         }
                         break;
@@ -121,10 +142,26 @@ namespace NyaFs.ImageFormat.Elements.Fs.Reader
                         break;
                 }
 
+                if ((Created != null) && (E.Created != DateTime.MinValue))
+                    Created.Created = E.Created;
+
+                if ((Created != null) && (E.Modified != DateTime.MinValue))
+                    Created.Modified = E.Modified;
+
                 if ((Created != null) && (E.Xattrs != null))
                 {
                     foreach (var X in E.Xattrs)
                         Created.Xattrs[X.Key] = X.Value;
+                }
+
+                // Two names that share an inode (nlink > 1) are hard links of one file. The writer
+                // re-creates the second name as a link instead of duplicating the content.
+                // Directories always have nlink >= 2 (own "." plus ".." in each child), so they are
+                // never grouped here.
+                if ((Created != null) && (E.InodeId.HasValue) &&
+                    (E.LinkCount > 1) && (E.NodeType != Filesystem.Universal.Types.FilesystemItemType.Directory))
+                {
+                    Created.HardlinkId = E.InodeId;
                 }
             }
         }

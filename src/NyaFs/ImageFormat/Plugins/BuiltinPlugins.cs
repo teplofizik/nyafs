@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Text;
+using NyaFs.Archives;
 using NyaFs.ImageFormat.Plugins.CompressorPlugins;
 using NyaFs.ImageFormat.Plugins.ImagePlugins.FilesystemPlugins;
 using NyaFs.ImageFormat.Plugins.ImagePlugins.KernelPlugins;
@@ -42,7 +43,22 @@ namespace NyaFs.ImageFormat.Plugins
             new EroFsFilesystemPlugin(),
             new UdfFilesystemPlugin(),
             new Yaffs2FilesystemPlugin(),
-            new Jffs2FilesystemPlugin()
+            new Jffs2FilesystemPlugin(),
+            new YaffsFilesystemPlugin(),
+            new JffsFilesystemPlugin(),
+            new XfsFilesystemPlugin(),
+            new JfsFilesystemPlugin(),
+            new Jfs2FilesystemPlugin(),
+            new MinixFilesystemPlugin(),
+            new NtfsFilesystemPlugin(),
+            new HfsFilesystemPlugin(),
+            new HfsPlusFilesystemPlugin(),
+            new Ocfs2FilesystemPlugin(),
+            new Gfs2FilesystemPlugin(),
+            new UfsFilesystemPlugin(),
+            new Ufs2FilesystemPlugin(),
+            new ReiserfsFilesystemPlugin(),
+            new ApfsFilesystemPlugin()
         };
 
         public static readonly Base.KernelPlugin[] Kernels = new Base.KernelPlugin[]
@@ -67,6 +83,12 @@ namespace NyaFs.ImageFormat.Plugins
             new LzoCompressorPlugin(),
             new XzCompressorPlugin(),
             new ZStdCompressorPlugin()
+        };
+
+        public static readonly ArchivePlugin[] Archives = new ArchivePlugin[]
+        {
+            new ZipArchivePlugin(),
+            new TarArchivePlugin()
         };
     }
 }

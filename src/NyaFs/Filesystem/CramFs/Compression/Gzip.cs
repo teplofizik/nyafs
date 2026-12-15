@@ -1,5 +1,6 @@
 ﻿using System;
 using System.IO;
+using ICSharpCode.SharpZipLib.Zip.Compression.Streams;
 
 namespace NyaFs.Filesystem.CramFs.Compression
 {
@@ -7,20 +8,20 @@ namespace NyaFs.Filesystem.CramFs.Compression
     {
         internal static byte[] Compress(byte[] data)
         {
-            using (var uncompressedStream = new MemoryStream(data))
-            using (var zipStream = new SharpCompress.Compressors.Deflate.ZlibStream(uncompressedStream, SharpCompress.Compressors.CompressionMode.Compress))
             using (var resultStream = new MemoryStream())
             {
-                zipStream.CopyTo(resultStream);
+                using (var zipStream = new DeflaterOutputStream(resultStream) { IsStreamOwner = false })
+                {
+                    zipStream.Write(data, 0, data.Length);
+                }
                 return resultStream.ToArray();
             }
         }
 
         internal static byte[] Decompress(byte[] data)
         {
-            
             using (var compressedStream = new MemoryStream(data))
-            using (var zipStream = new SharpCompress.Compressors.Deflate.ZlibStream(compressedStream, SharpCompress.Compressors.CompressionMode.Decompress))
+            using (var zipStream = new InflaterInputStream(compressedStream) { IsStreamOwner = false })
             using (var resultStream = new MemoryStream())
             {
                 zipStream.CopyTo(resultStream);

@@ -13,11 +13,6 @@ namespace NyaFs.Processor.Scripting
     /// </summary>
     public class ScriptPlugins : PluginRegistry
     {
-        public ScriptPlugins()
-        {
-            PluginHost.SetCurrent(this);
-        }
-
         public NyaPlugin[] LoadFromFile(string Filename)
         {
 #if NETSTANDARD2_0

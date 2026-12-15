@@ -23,6 +23,8 @@ namespace NyaFs.ImageFormat.Plugins.ImagePlugins.CompositeImagePlugins
 
         public override bool SupportWrite => true;
 
+        public override bool SupportChildDrop => true;
+
         public override bool DetectImage(ImageData Image)
         {
             if (Image.Length < VendorBootImage.HeaderV3Size)
@@ -143,10 +145,10 @@ namespace NyaFs.ImageFormat.Plugins.ImagePlugins.CompositeImagePlugins
             var RamdiskChild = FindChild(Root, "vendor_ramdisk");
             var DtbChild = FindChild(Root, "dtb");
 
-            var Ramdisk = ((RamdiskChild != null) && IsDirty(RamdiskChild))
-                ? GetNodeData(RamdiskChild) : Source.VendorRamdisk;
-            var Dtb = ((DtbChild != null) && IsDirty(DtbChild))
-                ? GetNodeData(DtbChild) : Source.Dtb;
+            var Ramdisk = ((RamdiskChild != null) && !RamdiskChild.Removed && IsDirty(RamdiskChild))
+                ? GetNodeData(RamdiskChild) : (RamdiskChild?.Removed == true ? new byte[0] : Source.VendorRamdisk);
+            var Dtb = ((DtbChild != null) && !DtbChild.Removed && IsDirty(DtbChild))
+                ? GetNodeData(DtbChild) : (DtbChild?.Removed == true ? new byte[0] : Source.Dtb);
             if (Ramdisk == null)
                 Ramdisk = new byte[0];
             if (Dtb == null)
@@ -176,6 +178,9 @@ namespace NyaFs.ImageFormat.Plugins.ImagePlugins.CompositeImagePlugins
             {
                 var Entry = Source.Entries[I];
                 var Child = FindChild(Root, $"vendor_ramdisk_{I}");
+                if ((Child != null) && Child.Removed)
+                    continue;
+
                 var Data = ((Child != null) && IsDirty(Child)) ? GetNodeData(Child) : Source.GetEntryData(Entry);
                 if (Data == null)
                     Data = new byte[0];
@@ -193,13 +198,14 @@ namespace NyaFs.ImageFormat.Plugins.ImagePlugins.CompositeImagePlugins
             }
 
             var DtbChild = FindChild(Root, "dtb");
-            var Dtb = ((DtbChild != null) && IsDirty(DtbChild)) ? GetNodeData(DtbChild) : Source.Dtb;
+            var Dtb = ((DtbChild != null) && !DtbChild.Removed && IsDirty(DtbChild))
+                ? GetNodeData(DtbChild) : (DtbChild?.Removed == true ? new byte[0] : Source.Dtb);
             if (Dtb == null)
                 Dtb = new byte[0];
 
             var BootconfigChild = FindChild(Root, "bootconfig");
-            var Bootconfig = ((BootconfigChild != null) && IsDirty(BootconfigChild))
-                ? GetNodeData(BootconfigChild) : Source.Bootconfig;
+            var Bootconfig = ((BootconfigChild != null) && !BootconfigChild.Removed && IsDirty(BootconfigChild))
+                ? GetNodeData(BootconfigChild) : (BootconfigChild?.Removed == true ? new byte[0] : Source.Bootconfig);
             if (Bootconfig == null)
                 Bootconfig = new byte[0];
 

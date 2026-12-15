@@ -8,11 +8,11 @@ namespace NyaFs.Filesystem.SquashFs.Builder.Nodes
     {
         public string Target;
 
-        public SymLink(string Path, uint User, uint Group, uint Mode, string Target) : base(Types.SqInodeType.BasicSymlink, Path, User, Group, Mode)
+        public SymLink(string Path, uint User, uint Group, uint Mode, string Target, bool BigEndian = false) : base(Types.SqInodeType.BasicSymlink, Path, User, Group, Mode, BigEndian)
         {
             this.Target = Target;
         }
 
-        public override Types.SqInode GetINode() => new Types.Nodes.BasicSymLink(Mode, UId, GId, 1, Target, XAttrIndex);
+        public override Types.SqInode GetINode() => new Types.Nodes.BasicSymLink(Mode, UId, GId, 1, Target, XAttrIndex, BigEndian);
     }
 }

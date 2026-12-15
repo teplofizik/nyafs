@@ -23,6 +23,9 @@ namespace NyaFs.Filesystem.Ext2
         /// </summary>
         protected virtual uint JournalBlocks => 1024;
 
+        protected override uint InitialRevLevel => 1;
+        protected override uint InitialINodeSize => 128;
+
         public Ext3FsBuilder(uint DiskBlockSize) : this(DiskBlockSize, new MemoryStore(DiskBlockSize))
         {
         }
@@ -34,8 +37,6 @@ namespace NyaFs.Filesystem.Ext2
 
         private void InitExt3()
         {
-            Superblock.RevLevel = 1;
-            Superblock.INodeSize = 128;
             Superblock.FirstNonreservedINode = 11;
             Superblock.FeatureCompatible |= COMPAT_HAS_JOURNAL;
             Superblock.JournalINode = JOURNAL_INODE;

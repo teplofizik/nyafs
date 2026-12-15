@@ -70,29 +70,54 @@ namespace NyaFs.ImageFormat.Elements.Fs.Reader
         {
             if (!Loaded) return;
 
-            var Data = GetDecompressedData(Image.ImageData, Image.Compression);
-
-            if (DetectAndRead(Dst, Data))
-                UpdateImageInfo(Dst);
-            else
+            byte[] Data = null;
+            try
             {
-                if(Image.Compression == Types.CompressionType.IH_COMP_NONE)
-                {
-                    var Comp = Helper.FitHelper.DetectCompression(Image.ImageData);
-                    if (Comp != Types.CompressionType.IH_COMP_NONE)
-                    {
-                        byte[] Decompressed = Helper.FitHelper.GetDecompressedData(Image.ImageData, Comp);
-
-                        Log.Warning(0, $"Invalid compression type NONE in legacy header but detected {Comp}");
-                        if (DetectAndRead(Dst, Decompressed))
-                            UpdateImageInfo(Dst);
-                        else
-                            Log.Error(0, "Invalid BMU archive: unknown ramfs format");
-                    }
-                }
-                else
-                    Log.Error(0, "Unsupported filesystem...");
+                Data = GetDecompressedData(Image.ImageData, Image.Compression);
             }
+            catch
+            {
+                // A wrong compression type is common in vendor headers; the stored
+                // bytes are tried below before reporting failure.
+                Data = null;
+            }
+
+            if ((Data != null) && DetectAndRead(Dst, Data))
+            {
+                UpdateImageInfo(Dst);
+                return;
+            }
+
+            // Some images declare a compression in the legacy header but store the
+            // payload uncompressed (e.g. an OpenIPC autoupdate image: type FILESYSTEM,
+            // IH_COMP_GZIP in the header, raw SquashFS payload). Try the stored bytes
+            // before giving up.
+            if ((Image.Compression != Types.CompressionType.IH_COMP_NONE) &&
+                !ReferenceEquals(Data, Image.ImageData) &&
+                DetectAndRead(Dst, Image.ImageData))
+            {
+                Log.Warning(0, $"Invalid compression type {Image.Compression} in legacy header but payload is not compressed");
+                UpdateImageInfo(Dst);
+                Dst.Info.Compression = Types.CompressionType.IH_COMP_NONE;
+                return;
+            }
+
+            if(Image.Compression == Types.CompressionType.IH_COMP_NONE)
+            {
+                var Comp = Helper.FitHelper.DetectCompression(Image.ImageData);
+                if (Comp != Types.CompressionType.IH_COMP_NONE)
+                {
+                    byte[] Decompressed = Helper.FitHelper.GetDecompressedData(Image.ImageData, Comp);
+
+                    Log.Warning(0, $"Invalid compression type NONE in legacy header but detected {Comp}");
+                    if (DetectAndRead(Dst, Decompressed))
+                        UpdateImageInfo(Dst);
+                    else
+                        Log.Error(0, "Invalid BMU archive: unknown ramfs format");
+                }
+            }
+            else
+                Log.Error(0, "Unsupported filesystem...");
         }
 
         byte[] GetDecompressedData(byte[] Source, Types.CompressionType Compression)

@@ -100,6 +100,9 @@ namespace NyaFs.Processor.Scripting
                 return true;
         }
 
+        /// <summary>Command changes the loaded filesystem (see <see cref="ScriptStepGenerator.MutatesFilesystem"/>).</summary>
+        public bool MutatesFilesystem => Generator?.MutatesFilesystem ?? false;
+
         public string ScriptPath => System.IO.Path.GetDirectoryName(ScriptFilename);
 
         public virtual ScriptStepResult Exec(ImageProcessor Processor)

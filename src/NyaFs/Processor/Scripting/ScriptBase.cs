@@ -38,9 +38,11 @@ namespace NyaFs.Processor.Scripting
             Add(new Commands.Echo());
 
             Add(new Commands.Load());
+            Add(new Commands.Archive());
             Add(new Commands.LoadP());
             Add(new Commands.LoadSub());
             Add(new Commands.Use());
+            Add(new Commands.Drop());
             Add(new Commands.Import());
             Add(new Commands.Extract());
             Add(new Commands.Store());
@@ -48,8 +50,12 @@ namespace NyaFs.Processor.Scripting
             Add(new Commands.Set());
             Add(new Commands.Pkg());
             Add(new Commands.Export());
+            Add(new Commands.Hash());
+            Add(new Commands.Remove());
             Add(new Commands.Info());
+            Add(new Commands.KernelCmd());
             Add(new Commands.Inspect());
+            Add(new Commands.Fdt());
         Add(new Commands.MkImage());
         Add(new Commands.Layout());
         Add(new Commands.Build());

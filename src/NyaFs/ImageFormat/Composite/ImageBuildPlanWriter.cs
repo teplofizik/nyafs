@@ -35,7 +35,8 @@ namespace NyaFs.ImageFormat.Composite
 
         public bool CanWrite => (Plan != null) && (Plan.Root != null) &&
             ((Plan.Root.Format == "cimg") || (Plan.Root.Format == "fit") ||
-             ((Plan.Root.Children.Count == 0) && (Plan.Root.Kind != ImageKind.Unknown)));
+             ((Plan.Root.Children.Count == 0) && (Plan.Root.Kind != ImageKind.Unknown)) ||
+             ((Plan.Root.Kind == ImageKind.Unknown) && (Plan.Root.Raw != null) && HasRemoved(Plan.Root)));
 
         public byte[] Build(out string Error)
         {
@@ -53,6 +54,9 @@ namespace NyaFs.ImageFormat.Composite
                 if (Plan.Root.Format == "cimg")
                     return BuildCImg(Plan.Root, out Error);
 
+                if ((Plan.Root.Kind == ImageKind.Unknown) && (Plan.Root.Raw != null) && HasRemoved(Plan.Root))
+                    return BuildPluginContainer(Plan.Root, out Error);
+
                 return SerializeLeaf(Plan.Root, out Error);
             }
             catch (Exception E)
@@ -62,16 +66,62 @@ namespace NyaFs.ImageFormat.Composite
             }
         }
 
+        /// <summary>
+        /// Rebuild a nested container through its plugin when one of its children was
+        /// dropped. Without this, outer writers would silently keep the stale raw bytes.
+        /// </summary>
+        private byte[] BuildPluginContainer(ImageBuildNode Node, out string Error)
+        {
+            Error = null;
+            var PluginRegistry = Registry ?? NyaFs.ImageFormat.Plugins.PluginHost.Current;
+            var Plugin = PluginRegistry?.ResolveImage(Node.Format);
+            if ((Plugin == null) || !Plugin.SupportWrite)
+            {
+                Error = "Cannot rebuild container '" + (Node.Format ?? "?") + "' at " + Node.Path;
+                return null;
+            }
+
+            var Temp = new BaseImageBlob { BuildPlan = new ImageBuildPlan(Node) };
+            return Plugin.Build(Temp, PluginRegistry, out Error);
+        }
+
+        private static bool HasRemoved(ImageBuildNode Node)
+        {
+            if (Node == null)
+                return false;
+            if (Node.Removed)
+                return true;
+
+            foreach (var Child in Node.Children)
+                if (HasRemoved(Child))
+                    return true;
+
+            return false;
+        }
+
         private byte[] BuildCImg(ImageBuildNode Node, out string Error)
         {
             Error = null;
-            if (Node.Children.Count != 1)
+            ImageBuildNode PayloadNode = null;
+            foreach (var Child in Node.Children)
+            {
+                if (Child.Removed)
+                    continue;
+                if (PayloadNode != null)
+                {
+                    Error = "CIMG plan must contain exactly one payload node";
+                    return null;
+                }
+                PayloadNode = Child;
+            }
+
+            if (PayloadNode == null)
             {
                 Error = "CIMG plan must contain exactly one payload node";
                 return null;
             }
 
-            var Payload = BuildNode(Node.Children[0], out Error);
+            var Payload = BuildNode(PayloadNode, out Error);
             if (Payload == null)
                 return null;
 
@@ -99,7 +149,12 @@ namespace NyaFs.ImageFormat.Composite
                 return BuildCImg(Node, out Error);
 
             if ((Node.Kind == ImageKind.Unknown) && (Node.Raw != null))
+            {
+                if (HasRemoved(Node))
+                    return BuildPluginContainer(Node, out Error);
+
                 return Node.Raw;
+            }
 
             return SerializeLeaf(Node, out Error);
         }
@@ -115,6 +170,8 @@ namespace NyaFs.ImageFormat.Composite
 
             foreach (var Child in Node.Children)
             {
+                if (Child.Removed)
+                    continue;
                 if ((Child.Kind == ImageKind.Unknown) && (Child.Raw == null))
                     continue;
                 if ((Child.Kind != ImageKind.Kernel) && (Child.Kind != ImageKind.Filesystem) && (Child.Kind != ImageKind.Devtree) && (Child.Kind != ImageKind.Unknown))

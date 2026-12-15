@@ -8,7 +8,7 @@ namespace NyaFs.Filesystem.SquashFs.Types.Nodes
     {
         private long IndexesSize = 0;
 
-        public ExtendedDirectory(byte[] Data) : base(Data, 0x28)
+        public ExtendedDirectory(byte[] Data, bool BigEndian = false) : base(Data, 0x28, BigEndian)
         {
             /*var Idx = new List<SqDirectoryIndex>();
             long Offset = 0x28;
@@ -34,8 +34,8 @@ namespace NyaFs.Filesystem.SquashFs.Types.Nodes
         /// </summary>
         public uint HardLinkCount
         {
-            get { return ReadUInt32(0x10); }
-            set { WriteUInt32(0x10, value); }
+            get { return U32(0x10); }
+            set { W32(0x10, value); }
         }
 
         /// <summary>
@@ -45,8 +45,8 @@ namespace NyaFs.Filesystem.SquashFs.Types.Nodes
         /// </summary>
         public uint FileSize
         {
-            get { return ReadUInt32(0x14); }
-            set { WriteUInt32(0x14, value); }
+            get { return U32(0x14); }
+            set { W32(0x14, value); }
         }
 
         /// <summary>
@@ -55,8 +55,8 @@ namespace NyaFs.Filesystem.SquashFs.Types.Nodes
         /// </summary>
         public uint DirBlockStart
         {
-            get { return ReadUInt32(0x18); }
-            set { WriteUInt32(0x18, value); }
+            get { return U32(0x18); }
+            set { W32(0x18, value); }
         }
 
         /// <summary>
@@ -65,8 +65,8 @@ namespace NyaFs.Filesystem.SquashFs.Types.Nodes
         /// </summary>
         public uint ParentINodeNumber
         {
-            get { return ReadUInt32(0x1C); }
-            set { WriteUInt32(0x1C, value); }
+            get { return U32(0x1C); }
+            set { W32(0x1C, value); }
         }
 
         /// <summary>
@@ -75,8 +75,8 @@ namespace NyaFs.Filesystem.SquashFs.Types.Nodes
         /// </summary>
         public uint IndexCount
         {
-            get { return ReadUInt16(0x20); }
-            set { WriteUInt16(0x20, value); }
+            get { return U16(0x20); }
+            set { W16(0x20, value); }
         }
 
         /// <summary>
@@ -85,8 +85,8 @@ namespace NyaFs.Filesystem.SquashFs.Types.Nodes
         /// </summary>
         public uint BlockOffset
         {
-            get { return ReadUInt16(0x22); }
-            set { WriteUInt16(0x22, value); }
+            get { return U16(0x22); }
+            set { W16(0x22, value); }
         }
 
         /// <summary>
@@ -95,8 +95,8 @@ namespace NyaFs.Filesystem.SquashFs.Types.Nodes
         /// </summary>
         internal override uint XAttrIndex
         {
-            get { return ReadUInt32(0x24); }
-            set { WriteUInt32(0x24, value); }
+            get { return U32(0x24); }
+            set { W32(0x24, value); }
         }
 
         public SqMetadataRef NodeReference => new SqMetadataRef(DirBlockStart, BlockOffset);

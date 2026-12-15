@@ -9,11 +9,11 @@ namespace NyaFs.Processor.Scripting.Commands
         public Store() : base("store")
         {
             AddConfig(new Configs.ImageScriptArgsConfig(0, "kernel",
-                new string[] { "raw", "gz", "gzip", "lzma", "lz4", "bz2", "bzip2", "legacy", "image" }));
+                new string[] { "raw", "gz", "gzip", "lzma", "lz4", "bz2", "bzip2", "legacy", "image", "config", "config.gz", "initramfs" }));
 
             AddConfig(new Configs.ImageScriptArgsConfig(1, "ramfs",
                 new string[] { "cpio", "tar", "gz", "gzip", "lzma", "lz4", "bz2", "bzip2", "xz", "zstd", "legacy", "ext2", "squashfs", "cramfs", "romfs",
-                    "iso9660", "iso", "exfat", "littlefs", "spiffs", "tar.gz", "tar.xz", "tar.bz2", "tar.zstd", "tar.lz4", "tar.lzma" }));
+                    "iso9660", "iso", "exfat", "minix", "hfs", "littlefs", "spiffs", "jeefs", "tar.gz", "tar.xz", "tar.bz2", "tar.zstd", "tar.lz4", "tar.lzma", "ufs", "ufs1", "ffs" }));
 
             AddConfig(new Configs.ImageScriptArgsConfig(2, "devtree",
                 new string[] { "dtb", "dts" }));
@@ -332,6 +332,32 @@ namespace NyaFs.Processor.Scripting.Commands
 
                 ImageFormat.Helper.LogHelper.KernelInfo(Kernel);
 
+                if ((Format == "config") || (Format == "config.gz"))
+                {
+                    var Details = Kernel.Details;
+                    if ((Details == null) || !Details.HasConfig)
+                        return new ScriptStepResult(ScriptStepStatus.Error,
+                            "Kernel has no embedded config (CONFIG_IKCONFIG is disabled).");
+
+                    if (Format == "config")
+                        System.IO.File.WriteAllText(Path, Details.Config, new System.Text.UTF8Encoding(false));
+                    else
+                        System.IO.File.WriteAllBytes(Path, Details.ConfigGz);
+
+                    return new ScriptStepResult(ScriptStepStatus.Ok, $"Kernel config is stored to file {Path} as {Format}.");
+                }
+
+                if (Format == "initramfs")
+                {
+                    var Details = Kernel.Details;
+                    if ((Details == null) || !Details.HasInitramfs)
+                        return new ScriptStepResult(ScriptStepStatus.Error, "Kernel has no embedded initramfs.");
+
+                    System.IO.File.WriteAllBytes(Path, Details.Initramfs);
+                    return new ScriptStepResult(ScriptStepStatus.Ok,
+                        $"Kernel initramfs is stored to file {Path} as cpio.");
+                }
+
                 if (Format == "cimg")
                 {
                     var RawPlugin = Processor.Plugins.GetKernelByFormat("raw");
@@ -514,7 +540,14 @@ namespace NyaFs.Processor.Scripting.Commands
                     case "legacy": return new ImageFormat.Elements.Fs.Writer.LegacyWriter(Path);
                     case "cpio": return new ImageFormat.Elements.Fs.Writer.CpioFsWriter(Path);
                     case "ext2": return new ImageFormat.Elements.Fs.Writer.Ext2FsWriter(ImageFormat.Elements.Fs.Writer.Writer.DetectFixDiskSize(Fs, 0x800000), Path);
-                    case "squashfs": return new ImageFormat.Elements.Fs.Writer.SquashFsWriter(Fs.SquashFsCompression, Path);
+                    case "squashfs":
+                        {
+                            var SqPlugin = Processor.Plugins.ResolveFilesystem("squashfs");
+                            if ((SqPlugin != null) && SqPlugin.SupportWrite)
+                                return SqPlugin.GetFilesystemWriter(Fs);
+
+                            return new ImageFormat.Elements.Fs.Writer.SquashFsWriter(Fs.SquashFsCompression, Fs.SquashFsBlockSize, Fs.SquashFsBigEndian, Path);
+                        }
                     case "cramfs": return new ImageFormat.Elements.Fs.Writer.CramFsWriter(Fs.CramFsBigEndian, Path);
                     case "romfs": return new ImageFormat.Elements.Fs.Writer.RomFsWriter(Path);
                     case "iso9660":
@@ -543,11 +576,10 @@ namespace NyaFs.Processor.Scripting.Commands
                         return new ImageFormat.Elements.Fs.Writer.ArchiveCpioWriter(Path, CompressionType);
                     default:
                         // Formats provided by filesystem plugins (e.g. littlefs, spiffs).
-                        foreach (var Plugin in Processor.Plugins.GetFilesystems())
-                        {
-                            if ((Plugin.Format == Format) && Plugin.SupportWrite)
-                                return Plugin.GetFilesystemWriter(Fs);
-                        }
+                        // Resolve by format/name/alias, the same way the "all" path does.
+                        var Plugin = Processor.Plugins.ResolveFilesystem(Format);
+                        if ((Plugin != null) && Plugin.SupportWrite)
+                            return Plugin.GetFilesystemWriter(Fs);
                         return null;
                 }
             }

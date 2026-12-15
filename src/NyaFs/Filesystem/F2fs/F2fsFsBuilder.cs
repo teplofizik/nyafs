@@ -11,7 +11,7 @@ namespace NyaFs.Filesystem.F2fs
     /// F2FS image builder: empty filesystem (mkfs-like) and writing a directory tree
     /// (inodes, dentry blocks, data blocks, direct-node blocks) with NAT/SIT/SSA/checkpoint.
     /// </summary>
-    public class F2fsFsBuilder : Universal.IFilesystemBuilder, Universal.IFilesystemStreamBuilder, Universal.IXattrBuilder
+    public class F2fsFsBuilder : Universal.IFilesystemBuilder, Universal.IFilesystemStreamBuilder, Universal.IXattrBuilder, Universal.IFilesystemTimeBuilder
     {
         public const int BlockSize = 4096;
         public const int BlocksPerSeg = 512;
@@ -105,6 +105,8 @@ namespace NyaFs.Filesystem.F2fs
             public int DirLevel;
             public int[] ChildBlock;
             public int[] ChildSlot;
+            public DateTime Created;
+            public DateTime Modified;
         }
 
         private Node Root;
@@ -148,6 +150,17 @@ namespace NyaFs.Filesystem.F2fs
             var N = ResolveNode(Path);
             if (N != null)
                 N.Xattrs[Name] = Value ?? Array.Empty<byte>();
+        }
+
+        public void SetItemTimes(string Path, DateTime Created, DateTime Modified)
+        {
+            EnsureRoot();
+            var N = ResolveNode(Path);
+            if (N != null)
+            {
+                N.Created = Created;
+                N.Modified = Modified;
+            }
         }
 
         private Node ResolveNode(string Path)
@@ -1042,6 +1055,14 @@ namespace NyaFs.Filesystem.F2fs
             PutU32(Inode, 0x08, N.Gid);
             PutU32(Inode, 0x0C, (uint)(N.IsDir ? 2 + CountSubdirs(N) : 1));
             PutU32(Inode, 0x54, N.Parent?.Ino ?? 0);
+
+            if (Universal.Helper.FsHelper.HasTimestamp(N.Modified))
+            {
+                ulong M = (ulong)Universal.Helper.FsHelper.ToUnixSeconds(N.Modified);
+                PutU64(Inode, 0x20, M);   // i_atime
+                PutU64(Inode, 0x28, M);   // i_ctime
+                PutU64(Inode, 0x30, M);   // i_mtime
+            }
 
             var Nb = NameBytes(N.Name);
             PutU32(Inode, 0x58, (uint)Nb.Length);

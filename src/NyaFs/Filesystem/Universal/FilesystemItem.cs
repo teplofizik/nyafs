@@ -63,6 +63,14 @@ namespace NyaFs.Filesystem.Universal
         public DateTime Created = UnixEpoch;
         public DateTime Modified = UnixEpoch;
 
+        /// <summary>
+        /// Identity of the on-disk inode when this item shares it with other names (a hard
+        /// link), or <c>null</c> when the name owns its inode. Builders that implement
+        /// <see cref="IFilesystemHardlinkBuilder"/> create one extra directory entry for every
+        /// item that repeats a value already written; other builders keep writing a duplicate.
+        /// </summary>
+        public ulong? HardlinkId;
+
         public uint FullMode
         {
             get

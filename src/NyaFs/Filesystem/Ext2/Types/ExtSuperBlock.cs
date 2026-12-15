@@ -493,6 +493,17 @@ namespace NyaFs.Filesystem.Ext2.Types
         }
 
         /// <summary>
+        /// Number of reserved GDT blocks kept free after the group descriptor table (for online
+        /// growth). Only meaningful with COMPAT_RESIZE_INODE.
+        /// u16 s_reserved_gdt_blocks (0xCE)
+        /// </summary>
+        public uint ReservedGdtBlocks
+        {
+            get { return ReadUInt16(0xCE); }
+            set { WriteUInt16(0xCE, value); }
+        }
+
+        /// <summary>
         /// Size of each group descriptor, in bytes. Only present if INCOMPAT_64BIT is set; otherwise
         /// the descriptors are 32 bytes (0x20).
         /// u16 s_desc_size (0xFE)
@@ -504,6 +515,135 @@ namespace NyaFs.Filesystem.Ext2.Types
         }
 
         /// <summary>
+        /// Upper 32-bits of the total block count (INCOMPAT_64BIT).
+        /// u32 s_blocks_count_hi (0x150)
+        /// </summary>
+        public uint BlocksCountHi
+        {
+            get { return ReadUInt32(0x150); }
+            set { WriteUInt32(0x150, value); }
+        }
+
+        /// <summary>
+        /// Miscellaneous filesystem flags. Any of:
+        ///   0x1 EXT2_FLAGS_SIGNED_HASH   - the directory hash uses the signed char variant (r5/half_md4);
+        ///   0x2 EXT2_FLAGS_UNSIGNED_HASH - the unsigned char variant;
+        ///   0x4 EXT2_FLAGS_TEST_FILESYS.
+        /// u32 s_flags (0x160)
+        /// </summary>
+        public uint Flags
+        {
+            get { return ReadUInt32(0x160); }
+            set { WriteUInt32(0x160, value); }
+        }
+
+        /// <summary>
+        /// log2 of the number of block groups per flex group (INCOMPAT_FLEX_BG); mke2fs default is
+        /// 4, i.e. 16 groups per flex group.
+        /// u8 s_log_groups_per_flex (0x174)
+        /// </summary>
+        public uint LogGroupsPerFlex
+        {
+            get { return ReadByte(0x174); }
+            set { WriteByte(0x174, (byte)(value & 0xFF)); }
+        }
+
+        /// <summary>
+        /// Upper 32-bits of the free block count (INCOMPAT_64BIT).
+        /// u32 s_free_blocks_count_hi (0x158)
+        /// </summary>
+        public uint FreeBlocksCountHi
+        {
+            get { return ReadUInt32(0x158); }
+            set { WriteUInt32(0x158, value); }
+        }
+
+        /// <summary>
+        /// Minimum size of the inode extra area required by the filesystem.
+        /// u16 s_min_extra_isize (0x15C)
+        /// </summary>
+        public uint MinExtraIsize
+        {
+            get { return ReadUInt16(0x15C); }
+            set { WriteUInt16(0x15C, value); }
+        }
+
+        /// <summary>
+        /// Desired size of the inode extra area.
+        /// u16 s_want_extra_isize (0x15E)
+        /// </summary>
+        public uint WantExtraIsize
+        {
+            get { return ReadUInt16(0x15E); }
+            set { WriteUInt16(0x15E, value); }
+        }
+
+        /// <summary>
+        /// Checksum algorithm used for metadata_csum: 1 = crc32c.
+        /// u8 s_checksum_type (0x175)
+        /// </summary>
+        public uint ChecksumType
+        {
+            get { return ReadByte(0x175); }
+            set { WriteByte(0x175, (byte)(value & 0xFF)); }
+        }
+
+        /// <summary>
+        /// Seed used for all metadata checksums when INCOMPAT_CSUM_SEED is set.
+        /// u32 s_checksum_seed (0x270)
+        /// </summary>
+        public uint ChecksumSeed
+        {
+            get { return ReadUInt32(0x270); }
+            set { WriteUInt32(0x270, value); }
+        }
+
+        /// <summary>
+        /// crc32c of the superblock (with this field zeroed), metadata_csum only.
+        /// u32 s_checksum (0x3FC)
+        /// </summary>
+        public uint Checksum
+        {
+            get { return ReadUInt32(0x3FC); }
+            set { WriteUInt32(0x3FC, value); }
+        }
+
+        /// <summary>
+        /// Default directory hash version (COMPAT_DIR_INDEX): 0 = legacy, 1 = HALF_MD4, 2 = TEA,
+        /// 3 = SipHash. mke2fs writes 1 (half_md4).
+        /// u8 s_def_hash_version (0xFC)
+        /// </summary>
+        public uint DefHashVersion
+        {
+            get { return ReadByte(0xFC); }
+            set { WriteByte(0xFC, (byte)(value & 0xFF)); }
+        }
+
+        /// <summary>
+        /// Directory hash seed: four 32-bit words. All zero means "use the MD4 default state",
+        /// which is what both the kernel and e2fsprogs do.
+        /// u32 s_hash_seed[4] (0xEC)
+        /// </summary>
+        public uint[] HashSeed
+        {
+            get
+            {
+                var Res = new uint[4];
+                for (int i = 0; i < 4; i++)
+                    Res[i] = ReadUInt32(0xEC + i * 4);
+                return Res;
+            }
+            set
+            {
+                if (value == null) throw new ArgumentNullException("Hash seed must be not null value");
+                if (value.Length != 4) throw new ArgumentException("Hash seed length must be 4 dwords");
+
+                for (int i = 0; i < 4; i++)
+                    WriteUInt32(0xEC + i * 4, value[i]);
+            }
+        }
+
+        /// <summary>
         /// Inode number of the journal file. If the filesystem has an external journal, this is 0.
         /// u32 s_journal_inum (0xE0)
         /// </summary>
@@ -511,6 +651,16 @@ namespace NyaFs.Filesystem.Ext2.Types
         {
             get { return ReadUInt32(0xE0); }
             set { WriteUInt32(0xE0, value); }
+        }
+
+        /// <summary>
+        /// Inode number of the orphan file (COMPAT_ORPHAN_FILE). 0 when the feature is absent.
+        /// u32 s_orphan_file_inum (0x280)
+        /// </summary>
+        public uint OrphanFileINode
+        {
+            get { return ReadUInt32(0x280); }
+            set { WriteUInt32(0x280, value); }
         }
 
         /// <summary>

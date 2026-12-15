@@ -48,6 +48,15 @@ namespace NyaFs.ImageFormat.Elements.Fs
         /// </summary>
         public Filesystem.SquashFs.Types.SqCompressionType SquashFsCompression = Filesystem.SquashFs.Types.SqCompressionType.Gzip;
 
+        /// <summary>Data block size used when writing SquashFS (power of two, 4 KiB..1 MiB).</summary>
+        public uint SquashFsBlockSize = 0x20000;
+
+        /// <summary>Write SquashFS with big-endian field encoding (4.0).</summary>
+        public bool SquashFsBigEndian = false;
+
+        /// <summary>SquashFS on-disk major version to preserve when writing (0/4 = 4.0, 2 or 3 = legacy).</summary>
+        public int SquashFsVersion = 0;
+
         /// <summary>Write CramFS with big-endian field encoding.</summary>
         public bool CramFsBigEndian = false;
 
@@ -83,6 +92,12 @@ namespace NyaFs.ImageFormat.Elements.Fs
         /// <summary>JFFS2 erase-block size used for image padding.</summary>
         public int Jffs2EraseBlockSize = 0x10000;
 
+        /// <summary>JFFS (v1) max data node size.</summary>
+        public int JffsPageSize = 4096;
+
+        /// <summary>JFFS (v1) erase-block size used for image padding.</summary>
+        public int JffsEraseBlockSize = 0x10000;
+
         /// <summary>Write UDF with a sparable partition map.</summary>
         public bool UdfSparable = false;
 
@@ -117,6 +132,12 @@ namespace NyaFs.ImageFormat.Elements.Fs
         /// or 0 if unknown. Used as the target size when writing back.
         /// </summary>
         public long FsSize = 0;
+
+        /// <summary>
+        /// False when the reader had to skip data it could not decode (for example an
+        /// unknown JFFS2 compression id). Writers should not silently rebuild such an image.
+        /// </summary>
+        public bool ReadComplete = true;
 
         /// <summary>
         /// Image information, arch or supported os

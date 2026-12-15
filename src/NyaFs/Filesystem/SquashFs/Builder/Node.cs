@@ -31,13 +31,17 @@ namespace NyaFs.Filesystem.SquashFs.Builder
         /// </summary>
         public uint GId;
 
-        public Node(Types.SqInodeType Type, string Path, uint User, uint Group, uint Mode)
+        /// <summary>Write inode/dir structures in big-endian byte order.</summary>
+        public bool BigEndian;
+
+        public Node(Types.SqInodeType Type, string Path, uint User, uint Group, uint Mode, bool BigEndian = false)
         {
             this.Type = Type;
             this.Path = Path;
             this.User = User;
             this.Group = Group;
             this.Mode = Mode;
+            this.BigEndian = BigEndian;
         }
 
         public virtual Types.SqInode GetINode() => null;

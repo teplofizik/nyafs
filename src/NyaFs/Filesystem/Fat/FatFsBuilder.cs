@@ -11,7 +11,7 @@ namespace NyaFs.Filesystem.Fat
     /// VFAT long names). The directory tree is filled via IFilesystemBuilder; the image
     /// is produced by GetFilesystemImage().
     /// </summary>
-    public class FatFsBuilder : IFilesystemBuilder, IFilesystemStreamBuilder
+    public class FatFsBuilder : IFilesystemBuilder, IFilesystemStreamBuilder, IFilesystemTimeBuilder
     {
         private class Node
         {
@@ -19,6 +19,8 @@ namespace NyaFs.Filesystem.Fat
             public bool IsDir;
             public byte[] Content;
             public readonly List<Node> Children = new List<Node>();
+            public DateTime Created;
+            public DateTime Modified;
         }
 
         private Node Root;
@@ -86,11 +88,62 @@ namespace NyaFs.Filesystem.Fat
             Parent.Children.Add(new Node { Name = Name(Path), IsDir = false, Content = Content ?? new byte[0] });
         }
 
-        public void SymLink(string Path, string Target, uint User, uint Group, uint Mode) => throw new NotSupportedException("FAT does not support symlinks");
-        public void Char(string Path, uint Major, uint Minor, uint User, uint Group, uint Mode) => throw new NotSupportedException("FAT does not support device nodes");
+        public void SymLink(string Path, string Target, uint User, uint Group, uint Mode) => throw new NotSupportedException("FAT does not support symlinks");        public void Char(string Path, uint Major, uint Minor, uint User, uint Group, uint Mode) => throw new NotSupportedException("FAT does not support device nodes");
         public void Block(string Path, uint Major, uint Minor, uint User, uint Group, uint Mode) => throw new NotSupportedException("FAT does not support device nodes");
         public void Fifo(string Path, uint User, uint Group, uint Mode) => throw new NotSupportedException("FAT does not support fifo");
         public void Socket(string Path, uint User, uint Group, uint Mode) => throw new NotSupportedException("FAT does not support sockets");
+
+        public void SetItemTimes(string Path, DateTime Created, DateTime Modified)
+        {
+            var N = FindLeaf(Path);
+            if (N == null)
+                return;
+
+            N.Created = Created;
+            N.Modified = Modified;
+        }
+
+        /// <summary>Locate any node (file or directory) by path; <see cref="Find"/> only descends directories.</summary>
+        private Node FindLeaf(string Path)
+        {
+            if (Root == null)
+                return null;
+            if (IsRoot(Path))
+                return Root;
+
+            var Cur = Root;
+            foreach (var Part in Path.Trim('/').Split('/'))
+            {
+                if (Part.Length == 0)
+                    continue;
+
+                Node Next = null;
+                foreach (var C in Cur.Children)
+                    if (string.Equals(C.Name, Part, StringComparison.OrdinalIgnoreCase)) { Next = C; break; }
+
+                if (Next == null)
+                    return null;
+                Cur = Next;
+            }
+            return Cur;
+        }
+
+        /// <summary>
+        /// FAT stores local wall-clock time with 2-second resolution. The date/time pair
+        /// is used as-is (no time zone conversion) so that a load/store round-trip is stable.
+        /// </summary>
+        private static void PackDos(DateTime Value, out ushort Time, out ushort Date, out byte Tenths)
+        {
+            int Year = Value.Year;
+            if (Year < 1980) Year = 1980;
+            if (Year > 2107) Year = 2107;
+
+            Time = (ushort)((Value.Hour << 11) | (Value.Minute << 5) | (Value.Second / 2));
+            Date = (ushort)(((Year - 1980) << 9) | (Value.Month << 5) | Value.Day);
+            // FAT only stores 2-second resolution; the tenths field is left at zero so the
+            // reader rounds the odd second down instead of restoring it.
+            Tenths = 0;
+        }
 
         // ---- path helpers ----
 
@@ -419,7 +472,7 @@ namespace NyaFs.Filesystem.Fat
                 }
             }
 
-            return PackEntry(Short, LfnName, N.IsDir, Cluster, Size);
+            return PackEntry(N, Short, LfnName, N.IsDir, Cluster, Size);
         }
 
         private byte[] LayoutDirectory(List<byte[]> Entries, uint Self, uint Parent, bool WithDots = true)
@@ -483,22 +536,30 @@ namespace NyaFs.Filesystem.Fat
             return (Trunc + "~1").PadRight(8).Substring(0, 8) + SExt.PadRight(3).Substring(0, 3);
         }
 
-        private byte[] PackEntry(string Short11, string LfnName, bool IsDir, uint Cluster, uint Size)
+        private byte[] PackEntry(Node N, string Short11, string LfnName, bool IsDir, uint Cluster, uint Size)
         {
             var Res = new List<byte>();
             if (!string.IsNullOrEmpty(LfnName))
                 foreach (var L in LfnEntries(LfnName, Short11))
                     Res.AddRange(L);
 
+            ushort CreateTime = DosTime, CreateDate = DosDate, WriteTime = DosTime, WriteDate = DosDate;
+            byte Tenths = 0;
+            if (NyaFs.Filesystem.Universal.Helper.FsHelper.HasTimestamp(N.Modified))
+                PackDos(N.Modified, out WriteTime, out WriteDate, out Tenths);
+            if (NyaFs.Filesystem.Universal.Helper.FsHelper.HasTimestamp(N.Created))
+                PackDos(N.Created, out CreateTime, out CreateDate, out _);
+
             var E = new byte[32];
             Encoding.ASCII.GetBytes(Short11).CopyTo(E, 0);
             E[11] = IsDir ? (byte)0x10 : (byte)0x20;
-            PutU16(E, 14, DosTime);
-            PutU16(E, 16, DosDate);
-            PutU16(E, 18, DosDate);
+            E[13] = Tenths;
+            PutU16(E, 14, CreateTime);
+            PutU16(E, 16, CreateDate);
+            PutU16(E, 18, WriteDate);
             PutU16(E, 20, (ushort)(Cluster >> 16));
-            PutU16(E, 22, DosTime);
-            PutU16(E, 24, DosDate);
+            PutU16(E, 22, WriteTime);
+            PutU16(E, 24, WriteDate);
             PutU16(E, 26, (ushort)(Cluster & 0xFFFF));
             PutU32(E, 28, Size);
             Res.AddRange(E);

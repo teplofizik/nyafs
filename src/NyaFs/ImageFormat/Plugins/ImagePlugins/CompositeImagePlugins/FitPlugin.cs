@@ -33,11 +33,21 @@ namespace NyaFs.ImageFormat.Plugins.ImagePlugins.CompositeImagePlugins
             if (!Reader.Correct)
                 return false;
 
-            var Fit = Reader.Read();
-            return Fit.HasNode("configurations") && Fit.HasNode("images");
+            try
+            {
+                var Fit = Reader.Read();
+                return Fit.HasNode("configurations") && Fit.HasNode("images");
+            }
+            catch
+            {
+                // A malformed/unsupported FDT must not break auto-detection.
+                return false;
+            }
         }
 
         public override bool PreserveUnknownChildren => true;
+
+        public override bool SupportChildDrop => true;
 
         public override ContainedImage[] GetImages(ImageData Image)
         {

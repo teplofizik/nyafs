@@ -19,6 +19,8 @@ namespace NyaFs.Filesystem.Ext2
 
         public Ext4FsReader(byte[] Data) : base(Data) { }
 
+        public Ext4FsReader(Filesystem.Universal.IRandomAccessStore Store) : base(Store) { }
+
         public Ext4FsReader(string Filename) : this(System.IO.File.ReadAllBytes(Filename)) { }
 
         internal override byte[] GetINodeBlockContent(Types.ExtINode Node)

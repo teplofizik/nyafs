@@ -19,6 +19,33 @@ namespace NyaFs.ImageFormat.Elements.Kernel
         /// <summary>Canonical format reported by the loaded kernel plugin.</summary>
         public string KernelFormat;
 
+        private KernelDetails DetailsValue;
+        private byte[] DetailsImage;
+        private string DetailsName;
+
+        /// <summary>
+        /// Facts recovered from the raw kernel payload (version, vermagic, embedded config).
+        /// Scanned lazily once per payload; null when the kernel is not loaded.
+        /// </summary>
+        public KernelDetails Details
+        {
+            get
+            {
+                if (Image == null)
+                    return null;
+
+                var Name = Info?.Name;
+                if ((DetailsValue == null) || !ReferenceEquals(DetailsImage, Image) || !String.Equals(DetailsName, Name, StringComparison.Ordinal))
+                {
+                    DetailsValue = KernelDetails.Scan(Image, Name);
+                    DetailsImage = Image;
+                    DetailsName = Name;
+                }
+
+                return DetailsValue;
+            }
+        }
+
         private readonly Dictionary<string, string> PluginOptions = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
         public void SetKernelOption(string Format, string Name, string Value) =>

@@ -16,6 +16,13 @@ namespace NyaFs.ImageFormat.Composite
         public long StartLba;
         public long SectorCount;
 
+        /// <summary>LBA decoded from the MBR start-CHS field (255 heads/63 sectors), -1 if unknown.
+        /// Some images have a stale/corrupt LBA field while this one still points at the data.</summary>
+        public long ChsStartLba = -1;
+
+        /// <summary>Sector count declared by the MBR entry.</summary>
+        public long DeclaredSectorCount;
+
         public long Offset => StartLba * DiskImage.SectorSize;
         public long Size => SectorCount * DiskImage.SectorSize;
 
@@ -33,6 +40,19 @@ namespace NyaFs.ImageFormat.Composite
             Buffer.BlockCopy(Disk, (int)Offset, Result, 0, (int)Available);
             return Result;
         }
+
+        /// <summary>Range view of the partition inside the disk image (clipped to the available bytes).</summary>
+        public ImageData Open(ImageData Disk)
+        {
+            if ((Disk == null) || (Offset < 0) || (Size <= 0) || (Offset >= Disk.Length))
+                return null;
+
+            var Available = Math.Min(Size, Disk.Length - Offset);
+            if (Available <= 0)
+                return null;
+
+            return Disk.Window(Offset, Available, Name);
+        }
     }
 
     /// <summary>
@@ -48,46 +68,88 @@ namespace NyaFs.ImageFormat.Composite
         public bool IsGpt;
         public readonly List<DiskPartition> Partitions = new List<DiskPartition>();
 
+        private delegate byte[] ReadRange(long Offset, int Count);
+        private ReadRange Reader;
+        private long DiskLength;
+
         public static bool TryParse(byte[] Raw, out DiskImage Image)
         {
             Image = new DiskImage { Raw = Raw };
             if ((Raw == null) || (Raw.Length < SectorSize))
                 return false;
 
-            if ((Raw[510] != 0x55) || (Raw[511] != 0xAA))
+            Image.Reader = (Offset, Count) =>
+            {
+                if ((Offset < 0) || (Offset + Count > Raw.Length))
+                    return null;
+                var Result = new byte[Count];
+                Buffer.BlockCopy(Raw, (int)Offset, Result, 0, Count);
+                return Result;
+            };
+            Image.DiskLength = Raw.Length;
+
+            return Image.Parse();
+        }
+
+        /// <summary>Parse a disk image from a (possibly very large) range view.</summary>
+        public static bool TryParse(ImageData Data, out DiskImage Image)
+        {
+            Image = new DiskImage();
+            if ((Data == null) || (Data.Length < SectorSize))
                 return false;
 
-            var Type0 = Raw[446 + 4];
+            Image.Reader = (Offset, Count) =>
+            {
+                if ((Offset < 0) || (Offset + Count > Data.Length))
+                    return null;
+                return Data.ReadArray(Offset, Count);
+            };
+            Image.DiskLength = Data.Length;
+
+            return Image.Parse();
+        }
+
+        private bool Parse()
+        {
+            var Boot = Reader(0, SectorSize);
+            if ((Boot == null) || (Boot[510] != 0x55) || (Boot[511] != 0xAA))
+                return false;
+
+            var Type0 = Boot[446 + 4];
             if (Type0 == 0xEE)
             {
-                if (TryParseGpt(Raw, Image))
+                if (TryParseGpt(Boot))
                 {
-                    Image.IsGpt = true;
-                    Image.Correct = true;
+                    IsGpt = true;
+                    Correct = true;
                     return true;
                 }
             }
 
-            if (TryParseMbr(Raw, Image))
+            if (TryParseMbr())
             {
-                Image.IsGpt = false;
-                Image.Correct = true;
+                IsGpt = false;
+                Correct = true;
                 return true;
             }
 
             return false;
         }
 
-        private static bool TryParseMbr(byte[] Raw, DiskImage Image)
+        private bool TryParseMbr()
         {
-            var DiskSectors = Raw.Length / SectorSize;
+            var Boot = Reader(0, SectorSize);
+            if (Boot == null)
+                return false;
+
+            var DiskSectors = DiskLength / SectorSize;
             var LogicalIndex = 0;
             for (var I = 0; I < 4; I++)
             {
                 var Offset = 446 + I * 16;
-                var Type = Raw[Offset + 4];
-                var Start = ReadU32(Raw, Offset + 8);
-                var Count = ReadU32(Raw, Offset + 12);
+                var Type = Boot[Offset + 4];
+                var Start = ReadU32(Boot, Offset + 8);
+                var Count = ReadU32(Boot, Offset + 12);
                 if ((Type == 0) || (Start == 0) || (Count == 0))
                     continue;
                 if (Start >= DiskSectors)
@@ -95,29 +157,45 @@ namespace NyaFs.ImageFormat.Composite
 
                 if (IsExtendedType(Type))
                 {
-                    ParseExtended(Raw, Image, Start, Count, ref LogicalIndex);
+                    ParseExtended(Start, Count, ref LogicalIndex);
                     continue;
                 }
 
-                Image.Partitions.Add(new DiskPartition
+                Image_Add(new DiskPartition
                 {
                     Index = I,
                     Name = "partition" + (I + 1),
                     MbrType = Type,
                     StartLba = Start,
-                    SectorCount = Count
+                    SectorCount = Count,
+                    DeclaredSectorCount = Count,
+                    ChsStartLba = ReadChsLba(Boot, Offset)
                 });
             }
-            return Image.Partitions.Count > 0;
+            return Partitions.Count > 0;
         }
+
+        private void Image_Add(DiskPartition Partition) => Partitions.Add(Partition);
 
         private static bool IsExtendedType(byte Type) =>
             (Type == 0x05) || (Type == 0x0F) || (Type == 0x85);
 
-        private static void ParseExtended(byte[] Raw, DiskImage Image, long ExtendedStart,
-            long ExtendedCount, ref int LogicalIndex)
+        /// <summary>Decode the MBR start-CHS field with the conventional 255 heads / 63 sectors geometry.</summary>
+        private static long ReadChsLba(byte[] Sector, int EntryOffset)
         {
-            var DiskSectors = Raw.Length / SectorSize;
+            var Head = Sector[EntryOffset + 1];
+            var SectorBits = Sector[EntryOffset + 2];
+            var Cyl = Sector[EntryOffset + 3] | ((SectorBits & 0xC0) << 2);
+            var Sect = SectorBits & 0x3F;
+            if (Sect == 0)
+                return -1;
+
+            return (Cyl * 255L + Head) * 63L + (Sect - 1);
+        }
+
+        private void ParseExtended(long ExtendedStart, long ExtendedCount, ref int LogicalIndex)
+        {
+            var DiskSectors = DiskLength / SectorSize;
             var ExtendedEnd = ExtendedStart + ExtendedCount;
             var Visited = new HashSet<long>();
             var EbrLba = ExtendedStart;
@@ -125,34 +203,36 @@ namespace NyaFs.ImageFormat.Composite
             while ((EbrLba >= ExtendedStart) && (EbrLba < ExtendedEnd) &&
                 (EbrLba + 1 < DiskSectors) && Visited.Add(EbrLba) && (LogicalIndex < 128))
             {
-                var Base = (int)(EbrLba * SectorSize);
-                if ((Raw[Base + 510] != 0x55) || (Raw[Base + 511] != 0xAA))
+                var Sector = Reader(EbrLba * SectorSize, SectorSize);
+                if ((Sector == null) || (Sector[510] != 0x55) || (Sector[511] != 0xAA))
                     break;
 
-                var Entry = Base + 446;
-                var Type = Raw[Entry + 4];
-                var Start = ReadU32(Raw, Entry + 8);
-                var Count = ReadU32(Raw, Entry + 12);
+                var Entry = 446;
+                var Type = Sector[Entry + 4];
+                var Start = ReadU32(Sector, Entry + 8);
+                var Count = ReadU32(Sector, Entry + 12);
                 var LogicalStart = EbrLba + Start;
                 if ((Type != 0) && (Start != 0) && (Count != 0) &&
                     (LogicalStart >= ExtendedStart) &&
                     (LogicalStart + (long)Count <= ExtendedEnd) &&
                     (LogicalStart + (long)Count <= DiskSectors))
                 {
-                    Image.Partitions.Add(new DiskPartition
+                    Partitions.Add(new DiskPartition
                     {
                         Index = 4 + LogicalIndex,
                         Name = "partition" + (5 + LogicalIndex),
                         MbrType = Type,
                         StartLba = LogicalStart,
-                        SectorCount = Count
+                        SectorCount = Count,
+                        DeclaredSectorCount = Count,
+                        ChsStartLba = ReadChsLba(Sector, Entry)
                     });
                     LogicalIndex++;
                 }
 
-                var Next = Base + 446 + 16;
-                var NextType = Raw[Next + 4];
-                var NextStart = ReadU32(Raw, Next + 8);
+                var Next = 446 + 16;
+                var NextType = Sector[Next + 4];
+                var NextStart = ReadU32(Sector, Next + 8);
                 if (!IsExtendedType(NextType) || (NextStart == 0))
                     break;
 
@@ -160,58 +240,65 @@ namespace NyaFs.ImageFormat.Composite
             }
         }
 
-        private static bool TryParseGpt(byte[] Raw, DiskImage Image)
+        private bool TryParseGpt(byte[] Boot)
         {
-            if (Raw.Length < 1024)
+            var Header = Reader(512, 512);
+            if (Header == null)
                 return false;
-            if (Raw[512] != (byte)'E' || Raw[513] != (byte)'F' ||
-                Raw[514] != (byte)'I' || Raw[515] != (byte)' ')
+            if (Header[0] != (byte)'E' || Header[1] != (byte)'F' ||
+                Header[2] != (byte)'I' || Header[3] != (byte)' ')
                 return false;
 
-            var HeaderSize = ReadU32(Raw, 512 + 12);
+            var HeaderSize = ReadU32(Header, 12);
             if ((HeaderSize < 92) || (HeaderSize > 512))
                 return false;
 
-            var EntriesLba = ReadU64(Raw, 512 + 72);
-            var Count = ReadU32(Raw, 512 + 80);
-            var EntrySize = ReadU32(Raw, 512 + 84);
+            var EntriesLba = ReadU64(Header, 72);
+            var Count = ReadU32(Header, 80);
+            var EntrySize = ReadU32(Header, 84);
             if ((Count == 0) || (Count > 4096) || (EntrySize < 128) || (EntrySize > 4096))
                 return false;
 
             var EntriesOffset = (long)EntriesLba * SectorSize;
-            if ((EntriesOffset < 0) || (EntriesOffset + (long)Count * EntrySize > Raw.Length))
+            var EntriesLength = (long)Count * EntrySize;
+            if ((EntriesOffset < 0) || (EntriesOffset + EntriesLength > DiskLength))
                 return false;
 
-            var DiskSectors = Raw.Length / SectorSize;
+            var Entries = Reader(EntriesOffset, (int)EntriesLength);
+            if (Entries == null)
+                return false;
+
+            var DiskSectors = DiskLength / SectorSize;
             for (var I = 0; I < Count; I++)
             {
-                var Base = (int)(EntriesOffset + (long)I * EntrySize);
-                var TypeGuid = ReadGuid(Raw, Base);
+                var Base = (int)((long)I * EntrySize);
+                var TypeGuid = ReadGuid(Entries, Base);
                 if (TypeGuid == Guid.Empty)
                     continue;
 
-                var First = ReadU64(Raw, Base + 32);
-                var Last = ReadU64(Raw, Base + 40);
+                var First = ReadU64(Entries, Base + 32);
+                var Last = ReadU64(Entries, Base + 40);
                 if ((Last < First) || (First == 0) || (First >= (ulong)DiskSectors))
                     continue;
 
-                var Name = ReadUtf16(Raw, Base + 56, 72).TrimEnd('\0', ' ');
+                var Name = ReadUtf16(Entries, Base + 56, 72).TrimEnd('\0', ' ');
                 if (Name.Length == 0)
                     Name = "partition" + (I + 1);
 
-                Image.Partitions.Add(new DiskPartition
+                Partitions.Add(new DiskPartition
                 {
                     Index = I,
                     Name = Name,
                     IsGpt = true,
                     TypeGuid = TypeGuid.ToString(),
-                    PartitionGuid = ReadGuid(Raw, Base + 16).ToString(),
+                    PartitionGuid = ReadGuid(Entries, Base + 16).ToString(),
                     StartLba = (long)First,
-                    SectorCount = (long)(Last - First + 1)
+                    SectorCount = (long)(Last - First + 1),
+                    DeclaredSectorCount = (long)(Last - First + 1)
                 });
             }
 
-            return Image.Partitions.Count > 0;
+            return Partitions.Count > 0;
         }
 
         private static Guid ReadGuid(byte[] Raw, int Offset)

@@ -8,6 +8,12 @@ namespace NyaFs.Filesystem.Ext2.Types
 {
     internal class ExtINode : StoreArrayWrapper
     {
+        /// <summary>
+        /// EXT4_INLINE_DATA_FL: the file/directory payload is stored inside the inode
+        /// (i_block + the `system.data` inode-body xattr) instead of data blocks.
+        /// </summary>
+        public const uint INLINE_DATA_FL = 0x10000000;
+
         public uint BlocksCount = 0;
         public readonly uint Index;
 
@@ -234,6 +240,12 @@ namespace NyaFs.Filesystem.Ext2.Types
             get { return ReadUInt32(0x20); }
             set { WriteUInt32(0x20, value); }
         }
+
+        /// <summary>
+        /// EXT4_INLINE_DATA_FL is set: the payload lives in i_block (60 bytes) plus the
+        /// `system.data` inode-body xattr value, and no data blocks are allocated.
+        /// </summary>
+        public bool HasInlineData => (Flags & INLINE_DATA_FL) != 0;
 
         /// <summary>
         /// Inode version. However, if the EA_INODE inode flag is set, this inode stores an extended attribute value and this field contains the upper 32 bits of the attribute value's reference count.

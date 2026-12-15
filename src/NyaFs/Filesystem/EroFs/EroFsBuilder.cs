@@ -8,7 +8,7 @@ using System.Text;
 
 namespace NyaFs.Filesystem.EroFs
 {
-    public class EroFsBuilder : IFilesystemBuilder, IFilesystemStreamBuilder, IXattrBuilder
+    public class EroFsBuilder : IFilesystemBuilder, IFilesystemStreamBuilder, IXattrBuilder, IFilesystemTimeBuilder
     {
         private const int BlockSize = 4096;
         private const int InodeUnit = 32;
@@ -54,6 +54,8 @@ namespace NyaFs.Filesystem.EroFs
             public readonly List<string> SharedXattrKeys = new List<string>();
             public int TotalLclusters;
             public readonly List<CompressedGroup> Groups = new List<CompressedGroup>();
+            public DateTime Created;
+            public DateTime Modified;
         }
 
         private sealed class DirEntry
@@ -155,6 +157,16 @@ namespace NyaFs.Filesystem.EroFs
                     Name = Name,
                     Value = Value ?? Array.Empty<byte>()
                 });
+        }
+
+        public void SetItemTimes(string Path, DateTime Created, DateTime Modified)
+        {
+            var Node = Find(Path);
+            if (Node == null)
+                return;
+
+            Node.Created = Created;
+            Node.Modified = Modified;
         }
         private void Add(string Path, FilesystemItemType Type, uint User, uint Group, uint Mode,
             byte[] Content, string Target, uint Major, uint Minor)
@@ -956,7 +968,7 @@ namespace NyaFs.Filesystem.EroFs
                 WriteU32(Image, Offset + 20, Node.Ino);
                 WriteU32(Image, Offset + 24, Node.User);
                 WriteU32(Image, Offset + 28, Node.Group);
-                WriteU64(Image, Offset + 32, 0);
+                WriteU64(Image, Offset + 32, (ulong)TimeSeconds(Node.Modified, 0));
                 WriteU32(Image, Offset + 40, 0);
                 WriteU32(Image, Offset + 44, Node.Nlink);
                 WriteXattrs(Image, Node, Offset);
@@ -973,7 +985,7 @@ namespace NyaFs.Filesystem.EroFs
             WriteU32(Image, Offset + 20, Node.Ino);
             WriteU32(Image, Offset + 24, Node.User);
             WriteU32(Image, Offset + 28, Node.Group);
-            WriteU64(Image, Offset + 32, 0);
+            WriteU64(Image, Offset + 32, (ulong)TimeSeconds(Node.Modified, 0));
             WriteU32(Image, Offset + 40, 0);
             WriteU32(Image, Offset + 44, Node.Nlink);
             WriteXattrs(Image, Node, Offset);
@@ -1280,6 +1292,12 @@ namespace NyaFs.Filesystem.EroFs
         private static void WriteU32(ImageStore Data, long Offset, uint Value) => Data.U32(Offset, Value);
 
         private static void WriteU64(ImageStore Data, long Offset, ulong Value) => Data.U64(Offset, Value);
+
+        /// <summary>Unix seconds for a universal timestamp, or <paramref name="Default"/> when absent.</summary>
+        private static long TimeSeconds(DateTime Value, long Default) =>
+            NyaFs.Filesystem.Universal.Helper.FsHelper.HasTimestamp(Value)
+                ? NyaFs.Filesystem.Universal.Helper.FsHelper.ToUnixSeconds(Value)
+                : Default;
 
         private static void WriteBits(ImageStore Data, int Offset, ref int Bit, int Value, int Count)
         {

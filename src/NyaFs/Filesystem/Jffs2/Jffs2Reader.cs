@@ -2,8 +2,6 @@ using NyaFs.Filesystem.Universal;
 using NyaFs.Filesystem.Universal.Types;
 using System;
 using System.Collections.Generic;
-using System.IO;
-using System.IO.Compression;
 using System.Text;
 
 namespace NyaFs.Filesystem.Jffs2
@@ -13,7 +11,7 @@ namespace NyaFs.Filesystem.Jffs2
     /// dirents, inode versions, uncompressed/zlib/zero/rtime data and the
     /// common special-file inode payloads.
     /// </summary>
-    public sealed class Jffs2Reader : IFilesystemReader, IRootXattrs
+    public sealed class Jffs2Reader : IFilesystemReader, IRootXattrs, IReadCompleteness
     {
         private const ushort JFFS2_MAGIC = 0x1985;
         private const ushort JFFS2_MAGIC_SWAPPED = 0x8519;
@@ -87,7 +85,17 @@ namespace NyaFs.Filesystem.Jffs2
         private readonly Dictionary<ulong, Xref> Xrefs = new Dictionary<ulong, Xref>();
         private readonly Dictionary<string, Node> Nodes = new Dictionary<string, Node>(StringComparer.Ordinal);
         private readonly Dictionary<uint, Node> NodesById = new Dictionary<uint, Node>();
+        private readonly HashSet<byte> UnsupportedCompression = new HashSet<byte>();
         private readonly Node Root;
+
+        /// <summary>True when at least one data node used a compression id with no registered codec.</summary>
+        public bool HasUnsupportedCompression => UnsupportedCompression.Count > 0;
+
+        /// <summary>Compression ids that were encountered but could not be decoded.</summary>
+        public IReadOnlyCollection<byte> UnsupportedCompressionTypes => UnsupportedCompression;
+
+        /// <summary>False when parts of the filesystem could not be decoded.</summary>
+        public bool IsComplete => !HasUnsupportedCompression;
 
         public long VolumeBytes => Data.Length;
 
@@ -444,75 +452,13 @@ namespace NyaFs.Filesystem.Jffs2
             var Raw = new byte[I.Csize];
             Array.Copy(Data, I.DataOffset, Raw, 0, Raw.Length);
 
-            switch (I.Compr)
-            {
-                case 0: // NONE
-                case 4: // COPY
-                    return Raw;
-                case 1: // ZERO
-                    return new byte[I.Dsize];
-                case 2: // RTIME
-                    return RtimeDecompress(Raw, I.Dsize);
-                case 6: // ZLIB
-                    return ZlibDecompress(Raw);
-                case 7: // LZO
-                    try { return NyaLZO.LZO1xDecompressor.Decompress(Raw); }
-                    catch { return Array.Empty<byte>(); }
-                default:
-                    return Raw.Length == I.Dsize ? Raw : Array.Empty<byte>();
-            }
-        }
+            if (Jffs2Codecs.TryDecompress(I.Compr, Raw, I.Dsize, out var Decoded))
+                return Decoded ?? Array.Empty<byte>();
 
-        private byte[] ZlibDecompress(byte[] Raw)
-        {
-            try
-            {
-                using (var Input = new MemoryStream(Raw, 2, Raw.Length - 2))
-                using (var Deflate = new DeflateStream(Input, CompressionMode.Decompress))
-                using (var Output = new MemoryStream())
-                {
-                    Deflate.CopyTo(Output);
-                    return Output.ToArray();
-                }
-            }
-            catch
-            {
-                return Array.Empty<byte>();
-            }
-        }
+            if (UnsupportedCompression.Add(I.Compr))
+                NyaFs.Log.Warning(0, $"JFFS2: unsupported compression 0x{I.Compr:X2}");
 
-        private byte[] RtimeDecompress(byte[] Raw, uint DestLength)
-        {
-            var Result = new byte[DestLength];
-            var Positions = new ushort[256];
-            int OutPos = 0;
-            int Pos = 0;
-
-            try
-            {
-                while (OutPos < Result.Length)
-                {
-                    byte Value = Raw[Pos++];
-                    Result[OutPos++] = Value;
-                    int Repeat = Raw[Pos++];
-                    int Back = Positions[Value];
-                    Positions[Value] = (ushort)OutPos;
-
-                    while (Repeat-- > 0)
-                    {
-                        Result[OutPos] = Result[Back++];
-                        OutPos++;
-                        if (OutPos >= Result.Length)
-                            break;
-                    }
-                }
-            }
-            catch
-            {
-                // Truncated/corrupt rtime data: return what was decoded.
-            }
-
-            return Result;
+            return Array.Empty<byte>();
         }
 
         private static FilesystemItemType TypeOf(Inode I, byte DirentType)

@@ -8,7 +8,7 @@
 		<RepositoryUrl>https://github.com/teplofizik/NyaFS.git</RepositoryUrl>
 		<PackageLicenseExpression>MIT</PackageLicenseExpression>
 		<LangVersion>latest</LangVersion>
-    <Version>1.3.0</Version>
+    <Version>1.27.0</Version>
 		<PackageReadmeFile>README.md</PackageReadmeFile>
 	</PropertyGroup>
 
@@ -44,13 +44,20 @@
 	</ItemGroup>
 
 	<ItemGroup>
+		<EmbeddedResource Include="Filesystem/Ntfs/Resources/attrdef.bin.gz" LogicalName="NyaFs.Filesystem.Ntfs.attrdef.bin.gz" WithCulture="false" />
+		<EmbeddedResource Include="Filesystem/Ntfs/Resources/upcase.bin.gz" LogicalName="NyaFs.Filesystem.Ntfs.upcase.bin.gz" WithCulture="false" />
+		<EmbeddedResource Include="Filesystem/Ntfs/Resources/secure_sds.bin.gz" LogicalName="NyaFs.Filesystem.Ntfs.secure_sds.bin.gz" WithCulture="false" />
+		<EmbeddedResource Include="Filesystem/Ntfs/Resources/secure_sii_indexroot.bin.gz" LogicalName="NyaFs.Filesystem.Ntfs.secure_sii_indexroot.bin.gz" WithCulture="false" />
+		<EmbeddedResource Include="Filesystem/Ntfs/Resources/secure_sdh_indexroot.bin.gz" LogicalName="NyaFs.Filesystem.Ntfs.secure_sdh_indexroot.bin.gz" WithCulture="false" />
+	</ItemGroup>
+
+	<ItemGroup>
 		<PackageReference Include="CrcSharp" Version="1.2.0" />
 		<PackageReference Include="FT.LZ4" Version="1.0.0" />
 		<PackageReference Include="LZMA-SDK" Version="19.0.0" />
 		<PackageReference Include="NyaIO" Version="1.0.1" />
 		<PackageReference Include="NyaLZO" Version="1.0.4" />
-		<PackageReference Include="NyaXZ" Version="1.0.3" />
-		<PackageReference Include="SharpCompress" Version="0.50.5" />
+		<PackageReference Include="NyaXZ" Version="1.0.4" />
 		<PackageReference Include="SharpZipLib" Version="1.3.3" />
 		<PackageReference Include="ZstdSharp.Port" Version="0.6.3" />
 		<PackageReference Include="YamlDotNet" Version="16.2.0" />

@@ -102,6 +102,22 @@ namespace NyaFs.ImageFormat.Plugins.Base
         /// <summary>Can this composite format be built from the loaded blob.</summary>
         public virtual bool SupportWrite => false;
 
+        /// <summary>
+        /// Try this composite plugin before generic compressor detection. Used by
+        /// containers whose first member is itself a compressed stream (for example
+        /// DWR-956: LZMA kernel followed by a raw SquashFS rootfs).
+        /// </summary>
+        public virtual bool DetectBeforeCompression => false;
+
+        /// <summary>Can a child element be dropped and the container rebuilt without it.</summary>
+        public virtual bool SupportChildDrop => false;
+
+        /// <summary>
+        /// Runtime drop check for containers whose shape varies (for example a merged BMU
+        /// can lose an inner BMU, while a single BMU cannot lose anything).
+        /// </summary>
+        public virtual bool CanDropChildren(ImageData Image) => SupportChildDrop;
+
         /// <summary>Can an empty plan (layout) be created for this format.</summary>
         public virtual bool SupportLayout => false;
 

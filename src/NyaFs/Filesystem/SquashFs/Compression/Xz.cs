@@ -1,6 +1,4 @@
 ﻿using System;
-using System.IO;
-using SharpCompress.Compressors.Xz;
 
 namespace NyaFs.Filesystem.SquashFs.Compression
 {
@@ -42,18 +40,20 @@ namespace NyaFs.Filesystem.SquashFs.Compression
             set { WriteUInt32(4, Convert.ToUInt32(value)); }
         }
 
-        internal override byte[] Compress(byte[] data) => NyaXZ.XzCompressor.Compress(data);
-
-        internal override byte[] Decompress(byte[] data)
+        internal override byte[] Compress(byte[] data)
         {
-            using (MemoryStream input = new MemoryStream(data))
-            using (XZStream xz = new XZStream(input))
-            using (var output = new MemoryStream())
-            {
-                xz.CopyTo(output);
-                return output.ToArray();
-            }
+            // One xz stream per SquashFS block. Keep the LZMA2 dictionary at the
+            // block size (rounded up to a power of two) instead of NyaXZ's 1 MiB
+            // default, so memory-constrained kernels never allocate more than the
+            // block they are decoding.
+            int DictionarySize = 4096;
+            while (DictionarySize < data.Length)
+                DictionarySize <<= 1;
+
+            return NyaXZ.XzCompressor.Compress(data, DictionarySize);
         }
+
+        internal override byte[] Decompress(byte[] data) => NyaXZ.XzDecompressor.Decompress(data);
 
         [Flags]
         internal enum ExecutableFilters

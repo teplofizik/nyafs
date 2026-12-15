@@ -16,7 +16,7 @@ namespace NyaFs.Filesystem.SquashFs.Builder.Nodes
         public uint FragmentIndex = 0;
         public MetadataRef FragmentRef = null;
 
-        public File(string Path, uint User, uint Group, uint Mode, uint BlockSize, byte[] Content) : base(Types.SqInodeType.BasicFile, Path, User, Group, Mode)
+        public File(string Path, uint User, uint Group, uint Mode, uint BlockSize, byte[] Content, bool BigEndian = false) : base(Types.SqInodeType.BasicFile, Path, User, Group, Mode, BigEndian)
         {
             this.BlockSize = BlockSize;
             this.Content = Content;
@@ -54,6 +54,7 @@ namespace NyaFs.Filesystem.SquashFs.Builder.Nodes
             Convert.ToUInt32((FragmentRef != null) ? FragmentIndex : 0xFFFFFFFFu),
             Convert.ToUInt32(FragmentRef?.UnpackedOffset ?? 0), 
             DataBlocksSizes,
-            XAttrIndex);
+            XAttrIndex,
+            BigEndian);
     }
 }

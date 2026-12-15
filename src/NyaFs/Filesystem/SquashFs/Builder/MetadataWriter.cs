@@ -15,14 +15,16 @@ namespace NyaFs.Filesystem.SquashFs.Builder
 
         FragmentBlock TempMetablock;
         Compression.BaseCompressor Compressor;
+        bool BigEndian;
 
-        public MetadataWriter(IByteSink Dst, ulong Offset, uint BlockSize, Compression.BaseCompressor Compressor, bool AddHeader = true)
+        public MetadataWriter(IByteSink Dst, ulong Offset, uint BlockSize, Compression.BaseCompressor Compressor, bool AddHeader = true, bool BigEndian = false)
         {
             this.AddHeader = AddHeader;
             this.Dst = Dst;
             this.Offset = Offset;
             this.BlockSize = BlockSize;
             this.Compressor = Compressor;
+            this.BigEndian = BigEndian;
 
             TempMetablock = new FragmentBlock(0, BlockSize);
         }
@@ -41,7 +43,10 @@ namespace NyaFs.Filesystem.SquashFs.Builder
                         Log.Error(0, "Block size is greater than allowed!");
 
                     var Res = new byte[Data.Length + 2];
-                    Res.WriteUInt16(0, Convert.ToUInt32(Data.Length) | 0x8000);
+                    if (BigEndian)
+                        Res.WriteUInt16BE(0, Convert.ToUInt32(Data.Length) | 0x8000);
+                    else
+                        Res.WriteUInt16(0, Convert.ToUInt32(Data.Length) | 0x8000);
                     Res.WriteArray(2, Data, Data.Length);
 
                     return Res;
@@ -52,7 +57,10 @@ namespace NyaFs.Filesystem.SquashFs.Builder
                         Log.Error(0, "Block size is greater than allowed!");
 
                     var Res = new byte[Compressed.Length + 2];
-                    Res.WriteUInt16(0, Convert.ToUInt32(Compressed.Length));
+                    if (BigEndian)
+                        Res.WriteUInt16BE(0, Convert.ToUInt32(Compressed.Length));
+                    else
+                        Res.WriteUInt16(0, Convert.ToUInt32(Compressed.Length));
                     Res.WriteArray(2, Compressed, Compressed.Length);
 
                     return Res;

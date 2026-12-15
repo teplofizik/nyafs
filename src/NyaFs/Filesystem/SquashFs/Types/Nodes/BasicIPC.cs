@@ -12,7 +12,7 @@ namespace NyaFs.Filesystem.SquashFs.Types.Nodes
         /// </summary>
         internal readonly bool IsExtended;
 
-        public BasicIPC(SqInodeType Type, uint Mode, uint User, uint Group, uint LinkCount, uint XAttrId = InvalidXAttr) : base(XAttrId != InvalidXAttr ? 0x18 : 0x14)
+        public BasicIPC(SqInodeType Type, uint Mode, uint User, uint Group, uint LinkCount, uint XAttrId = InvalidXAttr, bool BigEndian = false) : base(XAttrId != InvalidXAttr ? 0x18 : 0x14, BigEndian)
         {
             IsExtended = XAttrId != InvalidXAttr;
 
@@ -35,7 +35,7 @@ namespace NyaFs.Filesystem.SquashFs.Types.Nodes
                 XAttrIndex = XAttrId;
         }
 
-        public BasicIPC(byte[] Data, bool IsExtended = false) : base(Data, IsExtended ? 0x18 : 0x14)
+        public BasicIPC(byte[] Data, bool IsExtended = false, bool BigEndian = false) : base(Data, IsExtended ? 0x18 : 0x14, BigEndian)
         {
             this.IsExtended = IsExtended;
         }
@@ -51,8 +51,8 @@ namespace NyaFs.Filesystem.SquashFs.Types.Nodes
         /// </summary>
         internal override uint XAttrIndex
         {
-            get { return IsExtended ? ReadUInt32(0x14) : InvalidXAttr; }
-            set { if (IsExtended) WriteUInt32(0x14, value); }
+            get { return IsExtended ? U32(0x14) : InvalidXAttr; }
+            set { if (IsExtended) W32(0x14, value); }
         }
 
         /// <summary>
@@ -61,8 +61,8 @@ namespace NyaFs.Filesystem.SquashFs.Types.Nodes
         /// </summary>
         public uint HardLinkCount
         {
-            get { return ReadUInt32(0x10); }
-            set { WriteUInt32(0x10, value); }
+            get { return U32(0x10); }
+            set { W32(0x10, value); }
         }
     }
 }

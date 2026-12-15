@@ -79,6 +79,15 @@ namespace NyaFs.ImageFormat.Composite
                 case "squashfs.compression":
                     return SetSquashFs(Fs, Value, out Error);
 
+                case "squashfs.block-size":
+                    return SetSquashFsBlockSize(Fs, Value, out Error);
+
+                case "squashfs.endian":
+                    return SetSquashFsEndian(Fs, Value, out Error);
+
+                case "squashfs.version":
+                    return SetSquashFsVersion(Fs, Value, out Error);
+
                 case "ubifs.compression":
                     return SetUbifs(Fs, Value, out Error);
 
@@ -99,6 +108,14 @@ namespace NyaFs.ImageFormat.Composite
                 case "jffs2.eraseblock":
                 case "jffs2.erase-block":
                     return SetJffs2Geometry(Fs, Value, false, out Error);
+
+                case "jffs.pagesize":
+                case "jffs.page-size":
+                    return SetJffsGeometry(Fs, Value, true, out Error);
+
+                case "jffs.eraseblock":
+                case "jffs.erase-block":
+                    return SetJffsGeometry(Fs, Value, false, out Error);
 
                 case "fat.type":
                     return SetFatType(Fs, Value, out Error);
@@ -149,6 +166,9 @@ namespace NyaFs.ImageFormat.Composite
                     return true;
                 case "cramfs.endian":
                     return SetCramFsEndian(Fs, Value, out Error);
+
+                case "ext4.inline-data":
+                    return SetBool(Fs, Value, out var InlineData, out Error) && SetExt4InlineData(Fs, InlineData, out Error);
             }
 
             // Unprefixed aliases for a filesystem root (or a node with a known format).
@@ -167,6 +187,11 @@ namespace NyaFs.ImageFormat.Composite
                 case "type":
                     if (Fmt == "fat")
                         return SetFatType(Fs, Value, out Error);
+                    break;
+
+                case "block-size":
+                    if (Fmt == "squashfs")
+                        return SetSquashFsBlockSize(Fs, Value, out Error);
                     break;
 
                 case "vat":
@@ -245,16 +270,25 @@ namespace NyaFs.ImageFormat.Composite
                         return SetCramFsEndian(Fs, Value, out Error);
                     break;
 
+                case "inline-data":
+                    if (Fmt == "ext4")
+                        return SetBool(Fs, Value, out var Inline, out Error) && SetExt4InlineData(Fs, Inline, out Error);
+                    break;
+
                 case "pagesize":
                 case "page-size":
                     if (Fmt == "jffs2")
                         return SetJffs2Geometry(Fs, Value, true, out Error);
+                    if ((Fmt == "jffs") || (Fmt == "jffs1"))
+                        return SetJffsGeometry(Fs, Value, true, out Error);
                     break;
 
                 case "eraseblock":
                 case "erase-block":
                     if (Fmt == "jffs2")
                         return SetJffs2Geometry(Fs, Value, false, out Error);
+                    if ((Fmt == "jffs") || (Fmt == "jffs1"))
+                        return SetJffsGeometry(Fs, Value, false, out Error);
                     break;
             }
 
@@ -283,11 +317,64 @@ namespace NyaFs.ImageFormat.Composite
                 case "gzip": Fs.SquashFsCompression = SqCompressionType.Gzip; return true;
                 case "lzma": Fs.SquashFsCompression = SqCompressionType.Lzma; return true;
                 case "lz4": Fs.SquashFsCompression = SqCompressionType.Lz4; return true;
+                case "xz": Fs.SquashFsCompression = SqCompressionType.Xz; return true;
                 case "zstd": Fs.SquashFsCompression = SqCompressionType.Zstd; return true;
             }
 
-            Error = $"Unknown squashfs compression '{Value}' (gzip, lzma, lz4, zstd)";
+            Error = $"Unknown squashfs compression '{Value}' (gzip, lzma, lz4, xz, zstd)";
             return false;
+        }
+
+        private static bool SetSquashFsBlockSize(LinuxFilesystem Fs, string Value, out string Error)
+        {
+            Error = null;
+            var Size = PlanDocument.ParseSize(Value, out var Auto);
+            if (Auto || !Size.HasValue || (Size.Value < 4096) || (Size.Value > 1048576) ||
+                ((Size.Value & (Size.Value - 1)) != 0))
+            {
+                Error = "squashfs block size must be a power of two between 4K and 1M";
+                return false;
+            }
+
+            Fs.SquashFsBlockSize = (uint)Size.Value;
+            return true;
+        }
+
+        private static bool SetSquashFsEndian(LinuxFilesystem Fs, string Value, out string Error)
+        {
+            Error = null;
+            switch ((Value ?? "").ToLowerInvariant())
+            {
+                case "big":
+                case "be":
+                    Fs.SquashFsBigEndian = true;
+                    return true;
+                case "little":
+                case "le":
+                    Fs.SquashFsBigEndian = false;
+                    return true;
+            }
+
+            Error = $"Unknown squashfs endian '{Value}' (big, little)";
+            return false;
+        }
+
+        private static bool SetSquashFsVersion(LinuxFilesystem Fs, string Value, out string Error)
+        {
+            Error = null;
+            var Text = (Value ?? "").Trim().TrimStart('v', 'V');
+            var Dot = Text.IndexOf('.');
+            if (Dot >= 0)
+                Text = Text.Substring(0, Dot);
+
+            if (!int.TryParse(Text, out var Version) || (Version < 1) || (Version > 4))
+            {
+                Error = $"Unknown squashfs version '{Value}' (1, 2, 3, 4)";
+                return false;
+            }
+
+            Fs.SquashFsVersion = Version;
+            return true;
         }
 
         private static bool SetUbifs(LinuxFilesystem Fs, string Value, out string Error)
@@ -369,6 +456,21 @@ namespace NyaFs.ImageFormat.Composite
 
             if (Page) Fs.Jffs2PageSize = (int)Size.Value;
             else Fs.Jffs2EraseBlockSize = (int)Size.Value;
+            return true;
+        }
+
+        private static bool SetJffsGeometry(LinuxFilesystem Fs, string Value, bool Page, out string Error)
+        {
+            Error = null;
+            var Size = PlanDocument.ParseSize(Value, out var Auto);
+            if (Auto || !Size.HasValue || (Size.Value <= 0) || (Size.Value > Int32.MaxValue))
+            {
+                Error = $"Invalid jffs {(Page ? "page" : "eraseblock")} size '{Value}'";
+                return false;
+            }
+
+            if (Page) Fs.JffsPageSize = (int)Size.Value;
+            else Fs.JffsEraseBlockSize = (int)Size.Value;
             return true;
         }
 
@@ -520,6 +622,13 @@ namespace NyaFs.ImageFormat.Composite
 
             if (!Fs.EroFsXattrPrefixes.Contains(Prefix))
                 Fs.EroFsXattrPrefixes.Add(Prefix);
+            return true;
+        }
+
+        private static bool SetExt4InlineData(LinuxFilesystem Fs, bool Value, out string Error)
+        {
+            Error = null;
+            Fs.SetFilesystemOption("ext4", "inline-data", Value ? "true" : "false");
             return true;
         }
 

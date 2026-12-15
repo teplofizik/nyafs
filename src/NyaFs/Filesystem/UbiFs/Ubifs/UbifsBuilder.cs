@@ -19,7 +19,7 @@ namespace NyaFs.Filesystem.UbiFs.Ubifs
     /// LEB (gc_lnum) is kept just before them, and the LPT is written as
     /// [pnodes][nnodes bottom-up..root][ltab] in the first LPT LEB.
     /// </summary>
-    public class UbifsBuilder : IFilesystemBuilder, IFilesystemStreamBuilder, IXattrBuilder
+    public class UbifsBuilder : IFilesystemBuilder, IFilesystemStreamBuilder, IXattrBuilder, IFilesystemTimeBuilder
     {
         public const int DefaultMinIoSize = 2048;
         public const uint FirstIno = 16;
@@ -83,6 +83,8 @@ namespace NyaFs.Filesystem.UbiFs.Ubifs
             public readonly List<Node> Children = new List<Node>();
             public readonly List<XAttr> Xattrs = new List<XAttr>();
             public uint Inum;
+            public DateTime Created;
+            public DateTime Modified;
         }
 
         private class XAttr
@@ -194,6 +196,24 @@ namespace NyaFs.Filesystem.UbiFs.Ubifs
             N.Xattrs.Add(new XAttr { Name = Name, Value = Value ?? Array.Empty<byte>() });
         }
 
+        public void SetItemTimes(string Path, DateTime Created, DateTime Modified)
+        {
+            var N = Find(Path);
+            if (N != null)
+            {
+                N.Created = Created;
+                N.Modified = Modified;
+            }
+        }
+
+        /// <summary>Timestamp for an inode: the supplied one, else the fixed volume time.</summary>
+        private ulong NodeTime(Node N)
+        {
+            if (NyaFs.Filesystem.Universal.Helper.FsHelper.HasTimestamp(N.Modified))
+                return (ulong)NyaFs.Filesystem.Universal.Helper.FsHelper.ToUnixSeconds(N.Modified);
+            return Time;
+        }
+
         // ---- node collection ----
 
         private class NRef
@@ -278,7 +298,7 @@ namespace NyaFs.Filesystem.UbiFs.Ubifs
                 XattrSize += (uint)(Align8(0x38 + NameLen + 1) + Align8(0xA0 + X.Value.Length + 1));
             }
 
-            var Ino = UbifsNodeWriter.Inode(N.Inum, Mode, Size, N.User, N.Group, Nlink, Sqnum++, Time, Inline, Compr,
+            var Ino = UbifsNodeWriter.Inode(N.Inum, Mode, Size, N.User, N.Group, Nlink, Sqnum++, NodeTime(N), Inline, Compr,
                 0, XattrCnt, XattrSize, XattrNames);
             Emit(Out, N.Inum, UbifsKeyType.Ino, 0, Ino);
         }
@@ -290,7 +310,7 @@ namespace NyaFs.Filesystem.UbiFs.Ubifs
                 uint Hash = UbifsNodeWriter.R5Hash(X.Name);
 
                 var Ino = UbifsNodeWriter.Inode(X.Inum, 0x8000 | 0x1FF, (ulong)X.Value.Length,
-                    N.User, N.Group, 1, Sqnum++, Time, X.Value, 0, 0x20 /* UBIFS_XATTR_FL */);
+                    N.User, N.Group, 1, Sqnum++, NodeTime(N), X.Value, 0, 0x20 /* UBIFS_XATTR_FL */);
                 Emit(Out, X.Inum, UbifsKeyType.Ino, 0, Ino);
 
                 var Xent = UbifsNodeWriter.Dent(N.Inum, X.Inum, 0 /* UBIFS_ITYPE_REG */, Hash, X.Name, Sqnum++, true);

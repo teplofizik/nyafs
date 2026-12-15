@@ -93,6 +93,9 @@ namespace NyaFs.ImageFormat.Elements.Fs
                 case Types.FsType.CramFs: return "CramFs";
                 case Types.FsType.RomFs: return "RomFs";
                 case Types.FsType.Tar: return "Tar";
+                case Types.FsType.LittleFs: return "littlefs";
+                case Types.FsType.Spiffs: return "SPIFFS";
+                case Types.FsType.Jeefs: return "JEEFS";
                 case Types.FsType.Fat: return "Fat";
                 case Types.FsType.F2fs: return "F2FS";
                 case Types.FsType.Iso9660: return "ISO9660";
@@ -101,6 +104,20 @@ namespace NyaFs.ImageFormat.Elements.Fs
                 case Types.FsType.Udf: return "UDF";
                 case Types.FsType.Yaffs2: return "YAFFS2";
                 case Types.FsType.Jffs2: return "JFFS2";
+                case Types.FsType.Jffs: return "JFFS";
+                case Types.FsType.Yaffs: return "YAFFS";
+                case Types.FsType.Xfs: return "XFS";
+                case Types.FsType.Jfs: return "JFS";
+                case Types.FsType.Minix: return "Minix";
+                case Types.FsType.Ntfs: return "NTFS";
+                case Types.FsType.Hfs: return "HFS";
+                case Types.FsType.HfsPlus: return "HFS+";
+                case Types.FsType.Ocfs2: return "OCFS2";
+                case Types.FsType.Gfs2: return "GFS2";
+                case Types.FsType.Ufs: return "UFS1";
+                case Types.FsType.Ufs2: return "UFS2";
+                case Types.FsType.Reiserfs: return "ReiserFS";
+                case Types.FsType.Apfs: return "APFS";
                 default: return "Unknown";
             }
         }

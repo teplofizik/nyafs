@@ -17,14 +17,14 @@ namespace NyaFs.Filesystem.SquashFs.Builder
         }
 
         public ulong Value => (MetadataOffset << 16) | (UnpackedOffset & 0xFFFF);
-        public byte[] BytesValue
+        public byte[] BytesValue(bool BigEndian)
         {
-            get
-            {
-                var Res = new byte[8];
+            var Res = new byte[8];
+            if (BigEndian)
+                Res.WriteUInt64BE(0, Value);
+            else
                 Res.WriteUInt64(0, Value);
-                return Res;
-            }
+            return Res;
         }
 
         public Types.SqMetadataRef SqRef => new Types.SqMetadataRef(Convert.ToInt64(Value));

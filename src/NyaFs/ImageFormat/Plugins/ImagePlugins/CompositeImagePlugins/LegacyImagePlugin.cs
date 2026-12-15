@@ -18,6 +18,14 @@ namespace NyaFs.ImageFormat.Plugins.ImagePlugins.CompositeImagePlugins
 
         public override bool PreserveUnknownChildren => true;
 
+        public override bool CanDropChildren(ImageData Image)
+        {
+            if ((Image.Length < 0x40) || (Image.ReadUInt32BE(0) != 0x27051956u))
+                return false;
+
+            return (ImageType)Image.ReadByte(0x1E) == ImageType.IH_TYPE_MULTI;
+        }
+
         public override bool DetectImage(ImageData Image)
         {
             if ((Image.Length < 0x40) || (Image.ReadUInt32BE(0) != 0x27051956u))
@@ -168,6 +176,9 @@ namespace NyaFs.ImageFormat.Plugins.ImagePlugins.CompositeImagePlugins
                     var Payloads = new List<byte[]>();
                     foreach (var Child in Root.Children)
                     {
+                        if (Child.Removed)
+                            continue;
+
                         var Payload = GetChildData(Child, CompressionType.IH_COMP_NONE);
                         if (Payload != null)
                             Payloads.Add(Payload);
@@ -182,9 +193,21 @@ namespace NyaFs.ImageFormat.Plugins.ImagePlugins.CompositeImagePlugins
                     return Composite.LegacyMultiImageWriter.BuildMulti(Payloads, Source.Info, Source.Name);
                 }
 
-                var Leaf = (Root.Children.Count > 0) ? Root.Children[0] : null;
+                ImageBuildNode Leaf = null;
+                foreach (var Child in Root.Children)
+                {
+                    if (Child.Removed)
+                        continue;
+
+                    Leaf = Child;
+                    break;
+                }
+
                 if (Leaf == null)
-                    return Root.Raw;
+                {
+                    Error = "Legacy image payload was dropped";
+                    return null;
+                }
 
                 var Data = GetChildData(Leaf, Source.Compression, out var Compression);
                 if (Data == null)

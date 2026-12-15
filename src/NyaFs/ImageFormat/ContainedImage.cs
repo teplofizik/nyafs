@@ -1,3 +1,4 @@
+using System.Collections.Generic;
 using NyaFs.ImageFormat.Types;
 
 namespace NyaFs.ImageFormat
@@ -34,7 +35,10 @@ namespace NyaFs.ImageFormat
         /// <summary>Primary element of its kind (e.g. the main filesystem) for default editing.</summary>
         public readonly bool Primary;
 
-        public ContainedImage(string Name, ImageKind Kind, string Format, long Offset, long Size, byte[] Content, CompressionType Compression = CompressionType.IH_COMP_NONE, ImageInfo Info = null, string Description = null, ImageHash[] Hashes = null, bool External = false, bool Primary = false, ImageData ContentData = null, long AltOffset = -1)
+        /// <summary>Element metadata options (for example partition type/table fields).</summary>
+        public readonly Dictionary<string, string> Options;
+
+        public ContainedImage(string Name, ImageKind Kind, string Format, long Offset, long Size, byte[] Content, CompressionType Compression = CompressionType.IH_COMP_NONE, ImageInfo Info = null, string Description = null, ImageHash[] Hashes = null, bool External = false, bool Primary = false, ImageData ContentData = null, long AltOffset = -1, Dictionary<string, string> Options = null)
         {
             this.Name = Name;
             this.Kind = Kind;
@@ -50,6 +54,7 @@ namespace NyaFs.ImageFormat
             this.Hashes = Hashes;
             this.External = External;
             this.Primary = Primary;
+            this.Options = Options ?? new Dictionary<string, string>();
         }
 
         /// <summary>Range view of the payload, materializing a legacy byte[] payload if needed.</summary>

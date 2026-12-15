@@ -142,11 +142,14 @@ namespace NyaFs.ImageFormat.Composite
                     continue;
 
                 string Name = ReadAscii(Entry, 16, 32);
+                string TypeName = ReadAscii(Entry, 48, 32);
                 Name = UniquePartitionName(Parts, Name, "partition" + Num);
                 Parts.Add(new DiskPartition
                 {
                     Index = (int)(Num - 1),
                     Name = Name,
+                    TypeName = TypeName,
+                    IsMetadata = TypeName.Equals("Apple_partition_map", StringComparison.OrdinalIgnoreCase),
                     StartLba = Start,
                     SectorCount = Count,
                     DeclaredSectorCount = Count,
@@ -156,6 +159,7 @@ namespace NyaFs.ImageFormat.Composite
 
             if (Parts.Count == 0)
                 return false;
+            this.BlockSize = BlockSize;
             Partitions.AddRange(Parts);
             return true;
         }
@@ -212,6 +216,7 @@ namespace NyaFs.ImageFormat.Composite
                     {
                         Index = I,
                         Name = "partition" + (I + 1),
+                        TypeCode = FsType,
                         StartLba = Start,
                         SectorCount = Size,
                         DeclaredSectorCount = Size,
@@ -275,6 +280,7 @@ namespace NyaFs.ImageFormat.Composite
                 {
                     Index = I,
                     Name = "partition" + (I + 1),
+                    TypeCode = Id,
                     StartLba = Start,
                     SectorCount = NumSectors,
                     DeclaredSectorCount = NumSectors,
@@ -319,6 +325,7 @@ namespace NyaFs.ImageFormat.Composite
                 {
                     Index = I,
                     Name = "partition" + (I + 1),
+                    TypeCode = (uint)Type,
                     StartLba = First,
                     SectorCount = NBlocks,
                     DeclaredSectorCount = NBlocks,
@@ -539,6 +546,7 @@ namespace NyaFs.ImageFormat.Composite
                         continue;
                     }
                     AddDiskSlice(Parts, "partition" + (Parts.Count + 1), Start, Size, 512);
+                    Parts[Parts.Count - 1].TypeName = Id;
                 }
 
                 var Visited = new HashSet<long>();
@@ -556,8 +564,11 @@ namespace NyaFs.ImageFormat.Composite
                     {
                         long ActualStart = ArsLba + RelStart;
                         if ((ActualStart >= 0) && (ActualStart < DiskSectors) && (Size > 0))
+                        {
                             AddDiskSlice(Parts, "partition" + (Parts.Count + 1),
                                 ActualStart, Size, 512);
+                            Parts[Parts.Count - 1].TypeName = Id;
+                        }
                     }
                     if (!AtariUsed(Ars, 12))
                         break;
@@ -579,6 +590,7 @@ namespace NyaFs.ImageFormat.Composite
                         continue;
                     AtariReadEntry(Root, Offset, out long Start, out long Size, out string Id);
                     AddDiskSlice(Parts, "partition" + (Parts.Count + 1), Start, Size, 512);
+                    Parts[Parts.Count - 1].TypeName = Id;
                 }
 
                 const int IcdOffset = 0x156;
@@ -597,6 +609,7 @@ namespace NyaFs.ImageFormat.Composite
                             !AtariKnownIcdId(Id) || !AtariInDisk(Start, Size, HdSize))
                             return false;
                         AddDiskSlice(Parts, "partition" + (Parts.Count + 1), Start, Size, 512);
+                        Parts[Parts.Count - 1].TypeName = Id;
                     }
                 }
             }
@@ -724,6 +737,7 @@ namespace NyaFs.ImageFormat.Composite
                 {
                     Index = I,
                     Name = Name,
+                    TypeCode = ((uint)Table[Base] << 8) | Table[Base + 1],
                     StartLba = Start,
                     SectorCount = Count,
                     DeclaredSectorCount = Count,

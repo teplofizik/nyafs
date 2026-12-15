@@ -46,6 +46,55 @@ namespace NyaFs.ImageFormat.Plugins.ImagePlugins.CompositeImagePlugins
             return DiskImage.TryParse(Image, out _);
         }
 
+        private static Dictionary<string, string> PartitionOptions(string TableType, DiskPartition Partition)
+        {
+            var Options = new Dictionary<string, string>();
+            switch (TableType)
+            {
+                case "mbr":
+                    Options["mbr-type"] = "0x" + Partition.MbrType.ToString("X2");
+                    break;
+                case "gpt":
+                    Options["type-guid"] = Partition.TypeGuid;
+                    Options["partition-guid"] = Partition.PartitionGuid;
+                    break;
+                case "mac":
+                    if (!string.IsNullOrEmpty(Partition.TypeName))
+                        Options["mac-type"] = Partition.TypeName;
+                    break;
+                case "bsd":
+                    Options["bsd-type"] = Partition.TypeCode.ToString();
+                    break;
+                case "sun":
+                    Options["sun-type"] = "0x" + Partition.TypeCode.ToString("X2");
+                    break;
+                case "dvh":
+                    Options["dvh-type"] = Partition.TypeCode.ToString();
+                    break;
+                case "atari":
+                    if (!string.IsNullOrEmpty(Partition.TypeName))
+                        Options["atari-id"] = Partition.TypeName;
+                    break;
+                case "pc98":
+                    Options["pc98-type"] = "0x" + Partition.TypeCode.ToString("X4");
+                    break;
+            }
+            return Options;
+        }
+
+        public override IEnumerable<KeyValuePair<string, string>> ReadOptions(ImageData Image)
+        {
+            if (!DiskImage.TryParse(Image, out var Disk))
+                yield break;
+
+            yield return new KeyValuePair<string, string>("table", Disk.TableType);
+            yield return new KeyValuePair<string, string>("total", Image.Length.ToString());
+            if (Disk.SectorBytes != DiskImage.SectorSize)
+                yield return new KeyValuePair<string, string>("sector-size", Disk.SectorBytes.ToString());
+            if ((Disk.TableType == "mac") && (Disk.BlockSize != DiskImage.SectorSize))
+                yield return new KeyValuePair<string, string>("block-size", Disk.BlockSize.ToString());
+        }
+
         public override ContainedImage[] GetImages(ImageData Image)
         {
             if (!DiskImage.TryParse(Image, out var Disk))
@@ -58,12 +107,16 @@ namespace NyaFs.ImageFormat.Plugins.ImagePlugins.CompositeImagePlugins
             var Result = new List<ContainedImage>();
             foreach (var Partition in Disk.Partitions)
             {
+                if (Partition.IsMetadata)
+                    continue;
+
                 // Truncated SD images may end before the declared partition slot.
                 // Keep the slot visible but do not feed partial filesystem data.
                 var Truncated = (Partition.Offset + Partition.Size) > Image.Length;
                 var Alt = ((Partition.ChsStartLba > 0) && (Partition.ChsStartLba != Partition.StartLba))
                     ? Partition.ChsStartLba * Partition.BlockSize
                     : -1;
+                var Options = PartitionOptions(Disk.TableType, Partition);
 
                 if (Raw != null)
                 {
@@ -74,7 +127,7 @@ namespace NyaFs.ImageFormat.Plugins.ImagePlugins.CompositeImagePlugins
                     Result.Add(new ContainedImage(Partition.Name, ImageKind.Unknown,
                         Truncated ? "truncated" : null,
                         Partition.Offset, Partition.Size, Truncated ? null : Content,
-                        AltOffset: Alt));
+                        AltOffset: Alt, Options: Options));
                 }
                 else
                 {
@@ -85,7 +138,7 @@ namespace NyaFs.ImageFormat.Plugins.ImagePlugins.CompositeImagePlugins
                     Result.Add(new ContainedImage(Partition.Name, ImageKind.Unknown,
                         Truncated ? "truncated" : null,
                         Partition.Offset, Partition.Size, null,
-                        ContentData: Truncated ? null : View, AltOffset: Alt));
+                        ContentData: Truncated ? null : View, AltOffset: Alt, Options: Options));
                 }
             }
             return Result.ToArray();

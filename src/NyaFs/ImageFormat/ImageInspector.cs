@@ -227,6 +227,8 @@ namespace NyaFs.ImageFormat
                         Size = (CI.Size >= 0) ? CI.Size : 0
                     };
                     Child.Path = (Node.Path.Length == 0) ? Child.Name : Node.Path + "/" + Child.Name;
+                    foreach (var Option in CI.Options)
+                        Child.Options[Option.Key] = Option.Value;
                     Child.Hashes.AddRange(CI.Hashes ?? new ImageHash[0]);
 
                     var ChildSize = (CI.Size >= 0) ? CI.Size : (ChildData?.Length ?? 0);

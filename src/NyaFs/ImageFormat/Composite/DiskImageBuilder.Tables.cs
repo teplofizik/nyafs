@@ -95,7 +95,7 @@ namespace NyaFs.ImageFormat.Composite
         }
 
         private static bool BuildTableHeader(string Table, List<Part> Parts, long Total,
-            ImageBuildNode Root, out byte[] Header, out long FinalTotal, out string Error)
+            ImageBuildNode Root, int SectorBytes, out byte[] Header, out long FinalTotal, out string Error)
         {
             Header = null;
             FinalTotal = Total;
@@ -104,8 +104,8 @@ namespace NyaFs.ImageFormat.Composite
             switch (Table)
             {
                 case "mbr":
-                    Header = new byte[Sector];
-                    WriteMbr(Header, Parts);
+                    Header = new byte[SectorBytes];
+                    WriteMbr(Header, Parts, SectorBytes);
                     return true;
                 case "mac":
                     return BuildApmHeader(Parts, Total, Root, out Header, out FinalTotal, out Error);
@@ -217,7 +217,6 @@ namespace NyaFs.ImageFormat.Composite
                 GapStarts.Clear();
                 GapCounts.Clear();
                 long Cursor = 1 + MapBlocks;
-                bool Overlap = false;
                 foreach (var Index in Order)
                 {
                     if (Starts[Index] < Cursor)

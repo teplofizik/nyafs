@@ -16,9 +16,19 @@ namespace NyaFs.ImageFormat.Composite
         public long StartLba;
         public long SectorCount;
 
-        /// <summary>Size of one LBA unit in bytes (512 for MBR/GPT/BSD/Sun/SGI/Amiga,
-        /// the DDM block size for Apple Partition Map).</summary>
+        /// <summary>Size of one LBA unit in bytes (512 or 4096 for MBR/GPT, the
+        /// DDM block size for Apple Partition Map, 512 for the other tables).</summary>
         public int BlockSize = DiskImage.SectorSize;
+
+        /// <summary>Metadata pseudo-partition (e.g. the APM partition map) that should
+        /// not be exposed as a user filesystem/partition child.</summary>
+        public bool IsMetadata;
+
+        /// <summary>Raw format-specific partition type code (BSD/Sun/SGI/PC98).</summary>
+        public uint TypeCode;
+
+        /// <summary>Text format-specific partition type (APM type, Atari id).</summary>
+        public string TypeName = "";
 
         /// <summary>LBA decoded from the MBR start-CHS field (255 heads/63 sectors), -1 if unknown.
         /// Some images have a stale/corrupt LBA field while this one still points at the data.</summary>
@@ -72,8 +82,14 @@ namespace NyaFs.ImageFormat.Composite
         public bool Correct;
         public bool IsGpt;
 
-        /// <summary>Detected partition table type: mbr, gpt, mac, bsd, sun, dvh or amiga.</summary>
+        /// <summary>Detected partition table type: mbr, gpt, mac, bsd, sun, dvh, amiga, atari, pc98 or aix.</summary>
         public string TableType = "mbr";
+
+        /// <summary>Logical sector size of the disk (512 for classic MBR/GPT, 4096 for 4Kn GPT).</summary>
+        public int SectorBytes = SectorSize;
+
+        /// <summary>Block size used by the table itself (DDM block size for APM, otherwise 512).</summary>
+        public int BlockSize = SectorSize;
 
         public readonly List<DiskPartition> Partitions = new List<DiskPartition>();
 
@@ -81,10 +97,15 @@ namespace NyaFs.ImageFormat.Composite
         private ReadRange Reader;
         private long DiskLength;
 
-        public static bool TryParse(byte[] Raw, out DiskImage Image)
+        public static bool TryParse(byte[] Raw, out DiskImage Image) =>
+            TryParse(Raw, 0, out Image);
+
+        /// <summary>Parse a disk image with an explicit logical sector size (0 = auto-detect).</summary>
+        public static bool TryParse(byte[] Raw, int SectorByteSize, out DiskImage Image)
         {
             Image = new DiskImage { Raw = Raw };
-            if ((Raw == null) || (Raw.Length < SectorSize))
+            if ((Raw == null) || (Raw.Length < SectorSize) ||
+                ((SectorByteSize != 0) && !IsValidSectorSize(SectorByteSize)))
                 return false;
 
             Image.Reader = (Offset, Count) =>
@@ -97,14 +118,19 @@ namespace NyaFs.ImageFormat.Composite
             };
             Image.DiskLength = Raw.Length;
 
-            return Image.Parse();
+            return Image.Parse(SectorByteSize);
         }
 
         /// <summary>Parse a disk image from a (possibly very large) range view.</summary>
-        public static bool TryParse(ImageData Data, out DiskImage Image)
+        public static bool TryParse(ImageData Data, out DiskImage Image) =>
+            TryParse(Data, 0, out Image);
+
+        /// <summary>Parse a disk image from a range view with an explicit logical sector size (0 = auto).</summary>
+        public static bool TryParse(ImageData Data, int SectorByteSize, out DiskImage Image)
         {
             Image = new DiskImage();
-            if ((Data == null) || (Data.Length < SectorSize))
+            if ((Data == null) || (Data.Length < SectorSize) ||
+                ((SectorByteSize != 0) && !IsValidSectorSize(SectorByteSize)))
                 return false;
 
             Image.Reader = (Offset, Count) =>
@@ -115,12 +141,62 @@ namespace NyaFs.ImageFormat.Composite
             };
             Image.DiskLength = Data.Length;
 
-            return Image.Parse();
+            return Image.Parse(SectorByteSize);
         }
 
-        private bool Parse()
+        private static bool IsValidSectorSize(int Value) =>
+            (Value == 512) || (Value == 1024) || (Value == 2048) || (Value == 4096);
+
+        private bool TryDetectGptSectorSize(out int Detected)
         {
-            if (TryParsePc98())
+            Detected = 0;
+            var Boot = Reader(0, SectorSize);
+            if ((Boot == null) || (Boot[510] != 0x55) || (Boot[511] != 0xAA) ||
+                (Boot[446 + 4] != 0xEE))
+                return false;
+
+            int[] Candidates = { 512, 1024, 2048, 4096 };
+            foreach (var Size in Candidates)
+            {
+                if (DiskLength < (long)Size + SectorSize)
+                    continue;
+                var Header = Reader(Size, SectorSize);
+                if (Header == null)
+                    continue;
+                if ((Header[0] != (byte)'E') || (Header[1] != (byte)'F') ||
+                    (Header[2] != (byte)'I') || (Header[3] != (byte)' '))
+                    continue;
+                uint HeaderSize = ReadU32(Header, 12);
+                if ((HeaderSize < 92) || (HeaderSize > 512))
+                    continue;
+                Detected = Size;
+                return true;
+            }
+            return false;
+        }
+
+        private bool Parse(int RequestedSectorSize)
+        {
+            bool ExplicitSector = RequestedSectorSize != 0;
+            if (ExplicitSector)
+                SectorBytes = RequestedSectorSize;
+
+            if (!ExplicitSector && TryDetectGptSectorSize(out int DetectedSector))
+            {
+                SectorBytes = DetectedSector;
+                Partitions.Clear();
+                if (TryParseGpt(Reader(0, SectorSize), SectorBytes))
+                {
+                    IsGpt = true;
+                    TableType = "gpt";
+                    Correct = true;
+                    return true;
+                }
+                Partitions.Clear();
+                SectorBytes = SectorSize;
+            }
+
+            if (!ExplicitSector && TryParsePc98())
             {
                 IsGpt = false;
                 TableType = "pc98";
@@ -132,9 +208,9 @@ namespace NyaFs.ImageFormat.Composite
             if (Boot != null && Boot[510] == 0x55 && Boot[511] == 0xAA)
             {
                 var Type0 = Boot[446 + 4];
-                if (Type0 == 0xEE)
+                if ((Type0 == 0xEE) || ExplicitSector || (SectorBytes > SectorSize))
                 {
-                    if (TryParseGpt(Boot))
+                    if (TryParseGpt(Boot, SectorBytes))
                     {
                         IsGpt = true;
                         TableType = "gpt";
@@ -143,7 +219,7 @@ namespace NyaFs.ImageFormat.Composite
                     }
                 }
 
-                if (TryParseMbr())
+                if (TryParseMbr(SectorBytes))
                 {
                     IsGpt = false;
                     TableType = "mbr";
@@ -151,6 +227,9 @@ namespace NyaFs.ImageFormat.Composite
                     return true;
                 }
             }
+
+            if (ExplicitSector)
+                return false;
 
             if (TryParseApm())
             {
@@ -211,13 +290,13 @@ namespace NyaFs.ImageFormat.Composite
             return false;
         }
 
-        private bool TryParseMbr()
+        private bool TryParseMbr(int LogicalSectorBytes)
         {
             var Boot = Reader(0, SectorSize);
             if (Boot == null)
                 return false;
 
-            var DiskSectors = DiskLength / SectorSize;
+            var DiskSectors = DiskLength / LogicalSectorBytes;
             var LogicalIndex = 0;
             for (var I = 0; I < 4; I++)
             {
@@ -232,7 +311,7 @@ namespace NyaFs.ImageFormat.Composite
 
                 if (IsExtendedType(Type))
                 {
-                    ParseExtended(Start, Count, ref LogicalIndex);
+                    ParseExtended(Start, Count, LogicalSectorBytes, ref LogicalIndex);
                     continue;
                 }
 
@@ -244,6 +323,7 @@ namespace NyaFs.ImageFormat.Composite
                     StartLba = Start,
                     SectorCount = Count,
                     DeclaredSectorCount = Count,
+                    BlockSize = LogicalSectorBytes,
                     ChsStartLba = ReadChsLba(Boot, Offset)
                 });
             }
@@ -268,9 +348,9 @@ namespace NyaFs.ImageFormat.Composite
             return (Cyl * 255L + Head) * 63L + (Sect - 1);
         }
 
-        private void ParseExtended(long ExtendedStart, long ExtendedCount, ref int LogicalIndex)
+        private void ParseExtended(long ExtendedStart, long ExtendedCount, int LogicalSectorBytes, ref int LogicalIndex)
         {
-            var DiskSectors = DiskLength / SectorSize;
+            var DiskSectors = DiskLength / LogicalSectorBytes;
             var ExtendedEnd = ExtendedStart + ExtendedCount;
             var Visited = new HashSet<long>();
             var EbrLba = ExtendedStart;
@@ -278,7 +358,7 @@ namespace NyaFs.ImageFormat.Composite
             while ((EbrLba >= ExtendedStart) && (EbrLba < ExtendedEnd) &&
                 (EbrLba + 1 < DiskSectors) && Visited.Add(EbrLba) && (LogicalIndex < 128))
             {
-                var Sector = Reader(EbrLba * SectorSize, SectorSize);
+                var Sector = Reader(EbrLba * LogicalSectorBytes, SectorSize);
                 if ((Sector == null) || (Sector[510] != 0x55) || (Sector[511] != 0xAA))
                     break;
 
@@ -300,6 +380,7 @@ namespace NyaFs.ImageFormat.Composite
                         StartLba = LogicalStart,
                         SectorCount = Count,
                         DeclaredSectorCount = Count,
+                        BlockSize = LogicalSectorBytes,
                         ChsStartLba = ReadChsLba(Sector, Entry)
                     });
                     LogicalIndex++;
@@ -315,9 +396,11 @@ namespace NyaFs.ImageFormat.Composite
             }
         }
 
-        private bool TryParseGpt(byte[] Boot)
+        private bool TryParseGpt(byte[] Boot, int LogicalSectorBytes)
         {
-            var Header = Reader(512, 512);
+            if ((LogicalSectorBytes <= 0) || DiskLength < (long)LogicalSectorBytes + 8)
+                return false;
+            var Header = Reader(LogicalSectorBytes, 512);
             if (Header == null)
                 return false;
             if (Header[0] != (byte)'E' || Header[1] != (byte)'F' ||
@@ -334,16 +417,19 @@ namespace NyaFs.ImageFormat.Composite
             if ((Count == 0) || (Count > 4096) || (EntrySize < 128) || (EntrySize > 4096))
                 return false;
 
-            var EntriesOffset = (long)EntriesLba * SectorSize;
+            if (EntriesLba > (ulong)(DiskLength / LogicalSectorBytes))
+                return false;
+            var EntriesOffset = (long)EntriesLba * LogicalSectorBytes;
             var EntriesLength = (long)Count * EntrySize;
-            if ((EntriesOffset < 0) || (EntriesOffset + EntriesLength > DiskLength))
+            if ((EntriesOffset < 0) || (EntriesLength <= 0) ||
+                (EntriesOffset + EntriesLength > DiskLength))
                 return false;
 
             var Entries = Reader(EntriesOffset, (int)EntriesLength);
             if (Entries == null)
                 return false;
 
-            var DiskSectors = DiskLength / SectorSize;
+            var DiskSectors = DiskLength / LogicalSectorBytes;
             for (var I = 0; I < Count; I++)
             {
                 var Base = (int)((long)I * EntrySize);
@@ -369,7 +455,8 @@ namespace NyaFs.ImageFormat.Composite
                     PartitionGuid = ReadGuid(Entries, Base + 16).ToString(),
                     StartLba = (long)First,
                     SectorCount = (long)(Last - First + 1),
-                    DeclaredSectorCount = (long)(Last - First + 1)
+                    DeclaredSectorCount = (long)(Last - First + 1),
+                    BlockSize = LogicalSectorBytes
                 });
             }
 

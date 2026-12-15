@@ -97,6 +97,19 @@ namespace NyaFs.ImageFormat.Composite
                 return false;
             }
 
+            long SectorOption = Option(Root, "sector-size", Sector) ?? Sector;
+            if ((SectorOption < 512) || (SectorOption > 4096) || !IsPowerOfTwo(SectorOption))
+            {
+                Error = "disk sector-size must be 512, 1024, 2048 or 4096";
+                return false;
+            }
+            if ((SectorOption != Sector) && (Table != "mbr") && (Table != "gpt"))
+            {
+                Error = "disk sector-size is only supported for mbr and gpt tables";
+                return false;
+            }
+            int SectorBytes = (int)SectorOption;
+
             Root.Options.TryGetValue("plan.base", out var BaseDir);
             Root.Options.TryGetValue("plan.blobs", out var BlobDir);
 
@@ -157,7 +170,7 @@ namespace NyaFs.ImageFormat.Composite
 
                 long Size;
                 if (Child.SizeAuto || !Child.Size.HasValue)
-                    Size = RoundUp(DataLength, Sector);
+                    Size = RoundUp(DataLength, SectorBytes);
                 else
                     Size = Child.Size.Value;
 
@@ -167,10 +180,10 @@ namespace NyaFs.ImageFormat.Composite
                     return false;
                 }
 
-                Size = RoundUp(Size, Sector);
+                Size = RoundUp(Size, SectorBytes);
 
                 var Offset = Child.Offset ?? RoundUp(Cursor, Align);
-                if ((Offset % Sector) != 0)
+                if ((Offset % SectorBytes) != 0)
                 {
                     Error = $"Partition '{Child.Name}' offset 0x{Offset:x} is not sector aligned";
                     return false;
@@ -184,7 +197,7 @@ namespace NyaFs.ImageFormat.Composite
                         return false;
                     }
 
-                    if ((Offset / Sector) > 0xFFFFFFFF || (Size / Sector) > 0xFFFFFFFF)
+                    if ((Offset / SectorBytes) > 0xFFFFFFFF || (Size / SectorBytes) > 0xFFFFFFFF)
                     {
                         Error = $"Partition '{Child.Name}' does not fit into MBR addressing";
                         return false;
@@ -258,7 +271,7 @@ namespace NyaFs.ImageFormat.Composite
             }
 
             long Total = TotalOption ?? RoundUp(Cursor + Align, Align);
-            Total = RoundUp(Total, Sector);
+            Total = RoundUp(Total, SectorBytes);
 
             var Sorted = new List<Part>(Parts);
             Sorted.Sort((A, B) => A.Offset.CompareTo(B.Offset));
@@ -271,12 +284,17 @@ namespace NyaFs.ImageFormat.Composite
                     return false;
                 }
 
-                long TotalSectors = Total / Sector;
-                if (TotalSectors < 2 + GptEntriesSectors + GptEntriesSectors + 2)
+                long TotalSectors = Total / SectorBytes;
+                long GptEntrySectors = ((long)GptEntryCount * GptEntrySize + SectorBytes - 1) / SectorBytes;
+                if (TotalSectors < 2 + GptEntrySectors + GptEntrySectors + 2)
                 {
                     Error = "Disk is too small for a GPT";
                     return false;
                 }
+
+                long BackupEntriesLba = TotalSectors - 1 - GptEntrySectors;
+                long FirstUsable = 2 + GptEntrySectors;
+                long LastUsable = BackupEntriesLba - 1;
 
                 var Entries = new byte[GptEntryCount * GptEntrySize];
                 for (int I = 0; I < Parts.Count; I++)
@@ -284,7 +302,7 @@ namespace NyaFs.ImageFormat.Composite
                     var Part = Parts[I];
                     var Base = I * GptEntrySize;
 
-                    if (((Part.Offset / Sector) < 34) || ((Part.Offset + Part.Size) > Total))
+                    if (((Part.Offset / SectorBytes) < FirstUsable) || ((Part.Offset + Part.Size) > Total))
                     {
                         Error = $"Partition '{Part.Name}' is outside the GPT usable area";
                         return false;
@@ -292,18 +310,15 @@ namespace NyaFs.ImageFormat.Composite
 
                     WriteGuid(Entries, Base, Part.TypeGuid);
                     WriteGuid(Entries, Base + 16, Part.UniqueGuid);
-                    WriteU64(Entries, Base + 32, (ulong)(Part.Offset / Sector));
-                    WriteU64(Entries, Base + 40, (ulong)((Part.Offset + Part.Size) / Sector - 1));
+                    WriteU64(Entries, Base + 32, (ulong)(Part.Offset / SectorBytes));
+                    WriteU64(Entries, Base + 40, (ulong)((Part.Offset + Part.Size) / SectorBytes - 1));
                     WriteName(Entries, Base + 56, Part.Name);
                 }
 
                 var EntriesCrc = Crc32(Entries);
                 var DiskGuid = GuidFromName(Seed, "disk");
-                long BackupEntriesLba = TotalSectors - 1 - GptEntriesSectors;
-                long FirstUsable = 2 + GptEntriesSectors;
-                long LastUsable = BackupEntriesLba - 1;
 
-                var Protective = new byte[Sector];
+                var Protective = new byte[SectorBytes];
                 var Entry = 446;
                 Protective[Entry + 4] = 0xEE;
                 DiskImage.WriteU32(Protective, Entry + 8, 1);
@@ -313,7 +328,7 @@ namespace NyaFs.ImageFormat.Composite
                 Output.Write(Protective, 0, Protective.Length);
                 long Pos = Protective.Length;
 
-                var PrimaryHeader = new byte[Sector];
+                var PrimaryHeader = new byte[SectorBytes];
                 WriteGptHeader(PrimaryHeader, 0, 1, TotalSectors - 1, FirstUsable, LastUsable,
                     DiskGuid, 2, EntriesCrc);
                 Output.Write(PrimaryHeader, 0, PrimaryHeader.Length);
@@ -322,8 +337,8 @@ namespace NyaFs.ImageFormat.Composite
                 Output.Write(Entries, 0, Entries.Length);
                 Pos += Entries.Length;
 
-                WriteZeros(Output, FirstUsable * Sector - Pos);
-                Pos = FirstUsable * Sector;
+                WriteZeros(Output, FirstUsable * SectorBytes - Pos);
+                Pos = FirstUsable * SectorBytes;
 
                 foreach (var Part in Sorted)
                 {
@@ -343,15 +358,15 @@ namespace NyaFs.ImageFormat.Composite
                     Pos = Part.Offset + Part.Size;
                 }
 
-                WriteZeros(Output, BackupEntriesLba * Sector - Pos);
-                Pos = BackupEntriesLba * Sector;
+                WriteZeros(Output, BackupEntriesLba * SectorBytes - Pos);
+                Pos = BackupEntriesLba * SectorBytes;
                 Output.Write(Entries, 0, Entries.Length);
                 Pos += Entries.Length;
 
-                var BackupHeader = new byte[Sector];
+                var BackupHeader = new byte[SectorBytes];
                 WriteGptHeader(BackupHeader, 0, TotalSectors - 1, 1, FirstUsable, LastUsable,
                     DiskGuid, BackupEntriesLba, EntriesCrc);
-                WriteZeros(Output, (TotalSectors - 1) * Sector - Pos);
+                WriteZeros(Output, (TotalSectors - 1) * SectorBytes - Pos);
                 Output.Write(BackupHeader, 0, BackupHeader.Length);
                 return true;
             }
@@ -359,7 +374,7 @@ namespace NyaFs.ImageFormat.Composite
             byte[] Header;
             long FinalTotal;
             string HeaderError;
-            if (!BuildTableHeader(Table, Parts, Total, Root, out Header, out FinalTotal, out HeaderError))
+            if (!BuildTableHeader(Table, Parts, Total, Root, SectorBytes, out Header, out FinalTotal, out HeaderError))
             {
                 Error = HeaderError;
                 return false;
@@ -521,7 +536,7 @@ namespace NyaFs.ImageFormat.Composite
                 Count -= Chunk;
             }
         }
-        private static void WriteMbr(byte[] Disk, List<Part> Parts)
+        private static void WriteMbr(byte[] Disk, List<Part> Parts, int LogicalSectorBytes = Sector)
         {
             for (int I = 0; I < Parts.Count; I++)
             {
@@ -532,8 +547,8 @@ namespace NyaFs.ImageFormat.Composite
                 Disk[Entry + 2] = 0x00;
                 Disk[Entry + 3] = 0x00;
                 Disk[Entry + 4] = Part.MbrType;
-                DiskImage.WriteU32(Disk, Entry + 8, (uint)(Part.Offset / Sector));
-                DiskImage.WriteU32(Disk, Entry + 12, (uint)(Part.Size / Sector));
+                DiskImage.WriteU32(Disk, Entry + 8, (uint)(Part.Offset / LogicalSectorBytes));
+                DiskImage.WriteU32(Disk, Entry + 12, (uint)(Part.Size / LogicalSectorBytes));
             }
 
             Disk[510] = 0x55;

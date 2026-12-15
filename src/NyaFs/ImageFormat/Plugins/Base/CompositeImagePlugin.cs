@@ -131,6 +131,13 @@ namespace NyaFs.ImageFormat.Plugins.Base
             return null;
         }
 
+        /// <summary>Validate a layout plan (dry run) without writing the output image.</summary>
+        public virtual bool ValidateLayout(ImageBuildNode Root, PluginRegistry Plugins, out string Error)
+        {
+            Error = null;
+            return true;
+        }
+
         /// <summary>Keep opaque children in the loaded plan even when no nested reader accepts them.</summary>
         public virtual bool PreserveUnknownChildren => false;
 

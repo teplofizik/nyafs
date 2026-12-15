@@ -29,11 +29,17 @@ namespace NyaFs.Processor.Scripting.Commands
             var Entropy = false;
             var Strings = false;
             var Magic = false;
+            int SectorSize = 0;
             string Error = null;
 
             foreach (var Arg in Args.RawArgs)
             {
-                if (Arg == "--hash")
+                if (Arg.StartsWith("--sector-size="))
+                {
+                    if (!Int32.TryParse(Arg.Substring("--sector-size=".Length), out SectorSize) || SectorSize <= 0)
+                        Error = $"Invalid sector size: {Arg.Substring("--sector-size=".Length)}";
+                }
+                else if (Arg == "--hash")
                 {
                     Hash = HashKind.Sha256;
                 }
@@ -62,7 +68,7 @@ namespace NyaFs.Processor.Scripting.Commands
                     Path = Arg;
             }
 
-            return new InspectScriptStep(Path, Hash, Error, Analyze, Entropy, Strings, Magic);
+            return new InspectScriptStep(Path, Hash, Error, Analyze, Entropy, Strings, Magic, SectorSize);
         }
 
         public class InspectScriptStep : ScriptStep
@@ -74,9 +80,11 @@ namespace NyaFs.Processor.Scripting.Commands
             private bool Entropy;
             private bool Strings;
             private bool Magic;
+            private int SectorSize;
 
             public InspectScriptStep(string Path, HashKind? Hash = null, string Error = null,
-                bool Analyze = false, bool Entropy = false, bool Strings = false, bool Magic = false) : base("inspect")
+                bool Analyze = false, bool Entropy = false, bool Strings = false, bool Magic = false,
+                int SectorSize = 0) : base("inspect")
             {
                 this.Path = Path;
                 this.Hash = Hash;
@@ -85,6 +93,7 @@ namespace NyaFs.Processor.Scripting.Commands
                 this.Entropy = Entropy;
                 this.Strings = Strings;
                 this.Magic = Magic;
+                this.SectorSize = SectorSize;
             }
 
             public override ScriptStepResult Exec(ImageProcessor Processor)
@@ -100,6 +109,8 @@ namespace NyaFs.Processor.Scripting.Commands
                     return new ScriptStepResult(ScriptStepStatus.Error, $"{Path} not found!");
 
                 var Data = ImageData.OpenFile(Filename);
+                if (SectorSize > 0)
+                    Data.SectorSizeHint = SectorSize;
                 var Inspector = new ImageInspector(Processor.Plugins);
                 var Root = Inspector.Inspect(System.IO.Path.GetFileName(Filename), Data, Filename);
 

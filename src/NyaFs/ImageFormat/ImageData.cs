@@ -28,6 +28,9 @@ namespace NyaFs.ImageFormat
         public readonly long Length;
         public readonly string SourceName;
 
+        /// <summary>Optional logical sector size hint for container readers (e.g. 4096 for MBR 4Kn).</summary>
+        public int SectorSizeHint = 0;
+
         /// <summary>Backing array when the view is memory-backed (legacy) or already materialized.</summary>
         public byte[] Raw
         {

@@ -65,6 +65,10 @@ namespace NyaFs.Processor.Scripting.Commands
                     return new ScriptStepResult(ScriptStepStatus.Error, $"{Path} not found!");
 
                 var Data = ImageData.OpenFile(Path);
+                var SectorHint = Processor.GetBlob().GetContainerOption("disk", "sector-size", null);
+                if (!String.IsNullOrEmpty(SectorHint) && Int32.TryParse(SectorHint, out int SectorBytes) && SectorBytes > 0)
+                    Data.SectorSizeHint = SectorBytes;
+
                 if (Type == "detect")
                     Processor.Reset();
 

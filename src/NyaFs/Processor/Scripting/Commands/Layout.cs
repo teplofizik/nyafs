@@ -7,6 +7,7 @@ using NyaFs.ImageFormat;
 using NyaFs.ImageFormat.Composite;
 using NyaFs.ImageFormat.Elements.Fs;
 using NyaFs.ImageFormat.Plugins;
+using NyaFs.Processor.Scripting.Configs;
 using NyaFs.Processor.Scripting.Helper;
 
 namespace NyaFs.Processor.Scripting.Commands
@@ -30,6 +31,7 @@ namespace NyaFs.Processor.Scripting.Commands
                 new Params.EnumScriptArgsParam("action", new[] { "validate" }),
                 new Params.LocalPathScriptArgsParam()
             }));
+            AddConfig(new AnyConfig(2));
         }
 
         public override ScriptStep Get(ScriptArgs Args)
@@ -37,7 +39,44 @@ namespace NyaFs.Processor.Scripting.Commands
             if (Args.ArgConfig == 0)
                 return new LayoutStep("export", Args.RawArgs[1], Args.RawArgs[2]);
 
-            return new LayoutStep("validate", Args.RawArgs[1], null);
+            if (Args.ArgConfig == 1)
+                return new LayoutStep("validate", Args.RawArgs[1], null);
+
+            var A = Args.RawArgs;
+            if (A.Length < 2)
+                return new LayoutStep("error", null, null, false, 0, "layout requires an action");
+
+            if (A[0].Equals("validate", StringComparison.OrdinalIgnoreCase))
+            {
+                if (A.Length != 2)
+                    return new LayoutStep("error", null, null, false, 0, "layout validate expects one file");
+                return new LayoutStep("validate", A[1], null);
+            }
+
+            if (!A[0].Equals("export", StringComparison.OrdinalIgnoreCase))
+                return new LayoutStep("error", null, null, false, 0, $"Unknown layout action '{A[0]}'");
+
+            if (A.Length < 3)
+                return new LayoutStep("error", null, null, false, 0, "layout export expects <image> <schema.yaml>");
+
+            bool RawExport = false;
+            int SectorSize = 0;
+            for (int I = 3; I < A.Length; I++)
+            {
+                if (A[I].Equals("--raw", StringComparison.OrdinalIgnoreCase))
+                    RawExport = true;
+                else if (A[I].StartsWith("--sector-size=", StringComparison.OrdinalIgnoreCase))
+                {
+                    var Text = A[I].Substring("--sector-size=".Length);
+                    if (!Int32.TryParse(Text, out SectorSize) ||
+                        ((SectorSize != 512) && (SectorSize != 1024) && (SectorSize != 2048) && (SectorSize != 4096)))
+                        return new LayoutStep("error", null, null, false, 0, $"Invalid sector size '{Text}'");
+                }
+                else
+                    return new LayoutStep("error", null, null, false, 0, $"Unknown layout option '{A[I]}'");
+            }
+
+            return new LayoutStep("export", A[1], A[2], RawExport, SectorSize, null);
         }
 
         public class LayoutStep : ScriptStep
@@ -45,16 +84,26 @@ namespace NyaFs.Processor.Scripting.Commands
             private readonly string Action;
             private readonly string Input;
             private readonly string Output;
+            private readonly bool RawExport;
+            private readonly int SectorSize;
+            private readonly string ArgError;
 
-            public LayoutStep(string Action, string Input, string Output) : base("layout")
+            public LayoutStep(string Action, string Input, string Output, bool RawExport = false,
+                int SectorSize = 0, string ArgError = null) : base("layout")
             {
                 this.Action = Action;
                 this.Input = Input;
                 this.Output = Output;
+                this.RawExport = RawExport;
+                this.SectorSize = SectorSize;
+                this.ArgError = ArgError;
             }
 
             public override ScriptStepResult Exec(ImageProcessor Processor)
             {
+                if (ArgError != null)
+                    return new ScriptStepResult(ScriptStepStatus.Error, ArgError);
+
                 return (Action == "export") ? Export(Processor) : Validate(Processor);
             }
 
@@ -64,14 +113,19 @@ namespace NyaFs.Processor.Scripting.Commands
                 if (Filename == null)
                     return new ScriptStepResult(ScriptStepStatus.Error, $"{Input} not found!");
 
-                var Data = System.IO.File.ReadAllBytes(Filename);
-                var Tree = new ImageInspector(Processor.Plugins).Inspect(System.IO.Path.GetFileName(Filename), Data, Filename);
+                ImageNode Tree;
+                using (var Data = ImageData.OpenFile(Filename))
+                {
+                    if (SectorSize > 0)
+                        Data.SectorSizeHint = SectorSize;
+                    Tree = new ImageInspector(Processor.Plugins).Inspect(System.IO.Path.GetFileName(Filename), Data, Filename);
+                }
 
                 var OutPath = System.IO.Path.GetFullPath(Output);
                 var BlobDir = System.IO.Path.Combine(System.IO.Path.GetDirectoryName(OutPath) ?? ".",
                     System.IO.Path.GetFileName(OutPath) + ".blobs");
                 var FilesDir = OutPath + ".files";
-                var Document = FromTree(Tree, BlobDir, FilesDir, Processor.Plugins);
+                var Document = FromTree(Tree, BlobDir, FilesDir, Processor.Plugins, RawExport);
 
                 System.IO.File.WriteAllText(OutPath, Document.ToYaml());
                 return new ScriptStepResult(ScriptStepStatus.Ok,
@@ -116,12 +170,16 @@ namespace NyaFs.Processor.Scripting.Commands
                 if (Root == null)
                     return new ScriptStepResult(ScriptStepStatus.Error, $"Invalid layout: {Error}");
 
+                if (!Plugin.ValidateLayout(Root, Processor.Plugins, out Error))
+                    return new ScriptStepResult(ScriptStepStatus.Error, $"Invalid layout: {Error}");
+
                 return new ScriptStepResult(ScriptStepStatus.Ok,
                     $"Layout is valid: {Root.Format}, {Root.Children.Count} slot(s).");
             }
         }
 
-        private static PlanDocument FromTree(ImageNode Root, string BlobDir, string FilesDir, PluginRegistry Plugins)
+        private static PlanDocument FromTree(ImageNode Root, string BlobDir, string FilesDir,
+            PluginRegistry Plugins, bool RawExport = false)
         {
             var Doc = new PlanDocument
             {
@@ -140,12 +198,13 @@ namespace NyaFs.Processor.Scripting.Commands
             }
 
             foreach (var Child in Root.Children)
-                Doc.Children.Add(FromNode(Child, BlobDir, FilesDir, Plugins));
+                Doc.Children.Add(FromNode(Child, BlobDir, FilesDir, Plugins, RawExport));
 
             return Doc;
         }
 
-        private static PlanElement FromNode(ImageNode Node, string BlobDir, string FilesDir, PluginRegistry Plugins)
+        private static PlanElement FromNode(ImageNode Node, string BlobDir, string FilesDir,
+            PluginRegistry Plugins, bool RawExport = false)
         {
             var E = new PlanElement
             {
@@ -159,24 +218,33 @@ namespace NyaFs.Processor.Scripting.Commands
             foreach (var Option in Node.Options)
                 E.Options[Option.Key] = Option.Value;
 
-            if (TryExportFilesystem(Node, FilesDir, Plugins, Node.Path, out var ContentDir, out var Compression))
+            if (!RawExport && TryExportFilesystem(Node, FilesDir, Plugins, Node.Path, out var ContentDir, out var Compression))
             {
                 E.Content = new PlanContent { Dir = ContentDir, Compression = Compression };
             }
-            else if (Node.Raw != null)
+            else
             {
-                var Sha = Sha256Hex(Node.Raw);
-                System.IO.Directory.CreateDirectory(BlobDir);
-                var BlobPath = System.IO.Path.Combine(BlobDir, Sha);
-                if (!System.IO.File.Exists(BlobPath))
-                    System.IO.File.WriteAllBytes(BlobPath, Node.Raw);
+                var Raw = Node.Raw;
+                if ((Raw == null) && (Node.Source != null) && Node.Source.CanMaterialize)
+                {
+                    try { Raw = Node.Source.Materialize(); } catch { Raw = null; }
+                }
 
-                E.Immutable = true;
-                E.Content = new PlanContent { File = System.IO.Path.GetFullPath(BlobPath) };
+                if (Raw != null)
+                {
+                    var Sha = Sha256Hex(Raw);
+                    System.IO.Directory.CreateDirectory(BlobDir);
+                    var BlobPath = System.IO.Path.Combine(BlobDir, Sha);
+                    if (!System.IO.File.Exists(BlobPath))
+                        System.IO.File.WriteAllBytes(BlobPath, Raw);
+
+                    E.Immutable = true;
+                    E.Content = new PlanContent { File = System.IO.Path.GetFullPath(BlobPath) };
+                }
             }
 
             foreach (var Child in Node.Children)
-                E.Children.Add(FromNode(Child, BlobDir, FilesDir, Plugins));
+                E.Children.Add(FromNode(Child, BlobDir, FilesDir, Plugins, RawExport));
 
             return E;
         }

@@ -39,11 +39,21 @@ namespace NyaFs.ImageFormat.Plugins.ImagePlugins.CompositeImagePlugins
         // A dropped partition keeps its table entry but is blanked (0x00).
         public override bool SupportChildDrop => true;
 
+        public override FilesystemOption[] Options => new[]
+        {
+            new FilesystemOption("sector-size", FilesystemOptionType.Enum, "auto",
+                "Logical sector size override (MBR 4Kn)",
+                new[] { "auto", "512", "1024", "2048", "4096" })
+        };
+
+        private static bool ParseDisk(ImageData Image, out DiskImage Disk) =>
+            DiskImage.TryParse(Image, Image?.SectorSizeHint ?? 0, out Disk);
+
         public override bool DetectImage(ImageData Image)
         {
             if (Image.Length < DiskImage.SectorSize)
                 return false;
-            return DiskImage.TryParse(Image, out _);
+            return ParseDisk(Image, out _);
         }
 
         private static Dictionary<string, string> PartitionOptions(string TableType, DiskPartition Partition)
@@ -84,7 +94,7 @@ namespace NyaFs.ImageFormat.Plugins.ImagePlugins.CompositeImagePlugins
 
         public override IEnumerable<KeyValuePair<string, string>> ReadOptions(ImageData Image)
         {
-            if (!DiskImage.TryParse(Image, out var Disk))
+            if (!ParseDisk(Image, out var Disk))
                 yield break;
 
             yield return new KeyValuePair<string, string>("table", Disk.TableType);
@@ -97,7 +107,7 @@ namespace NyaFs.ImageFormat.Plugins.ImagePlugins.CompositeImagePlugins
 
         public override ContainedImage[] GetImages(ImageData Image)
         {
-            if (!DiskImage.TryParse(Image, out var Disk))
+            if (!ParseDisk(Image, out var Disk))
                 return new ContainedImage[0];
 
             // Small/memory-backed images keep returning a plain byte[] payload (legacy
@@ -145,9 +155,12 @@ namespace NyaFs.ImageFormat.Plugins.ImagePlugins.CompositeImagePlugins
         }
 
         public override string ReadDescription(ImageData Image) =>
-            DiskImage.TryParse(Image, out var Disk)
+            ParseDisk(Image, out var Disk)
                 ? TableDescription(Disk.TableType) + " disk image"
                 : null;
+
+        public override bool ValidateLayout(ImageBuildNode Root, PluginRegistry Plugins, out string Error) =>
+            DiskImageBuilder.ValidateLayout(Root, Plugins, out Error);
 
         public override bool SupportLayout => true;
 

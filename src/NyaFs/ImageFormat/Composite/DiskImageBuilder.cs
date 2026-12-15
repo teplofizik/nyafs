@@ -75,6 +75,10 @@ namespace NyaFs.ImageFormat.Composite
             }
         }
 
+        /// <summary>Validate a disk layout without producing output bytes.</summary>
+        public static bool ValidateLayout(ImageBuildNode Root, PluginRegistry Plugins, out string Error) =>
+            BuildToInternal(null, Root, Plugins, true, out Error);
+
         /// <summary>
         /// Stream a disk image to the output without allocating the whole disk.
         /// The stream must be writable; seeking is not required.
@@ -89,6 +93,14 @@ namespace NyaFs.ImageFormat.Composite
                 Error = "Disk output stream is not writable";
                 return false;
             }
+
+            return BuildToInternal(Output, Root, Plugins, false, out Error);
+        }
+
+        private static bool BuildToInternal(System.IO.Stream Output, ImageBuildNode Root,
+            PluginRegistry Plugins, bool ValidateOnly, out string Error)
+        {
+            Error = null;
 
             var Table = NormalizeTable(Get(Root, "table", "gpt"));
             if (Table == null)
@@ -318,6 +330,26 @@ namespace NyaFs.ImageFormat.Composite
                 var EntriesCrc = Crc32(Entries);
                 var DiskGuid = GuidFromName(Seed, "disk");
 
+                if (ValidateOnly)
+                {
+                    long CheckPos = FirstUsable * SectorBytes;
+                    foreach (var Part in Sorted)
+                    {
+                        if (Part.Offset < CheckPos)
+                        {
+                            Error = $"Partition '{Part.Name}' overlaps the partition table metadata or previous data";
+                            return false;
+                        }
+                        if ((Part.Offset + Part.Size) > Total)
+                        {
+                            Error = $"Partition '{Part.Name}' extends beyond the end of the disk";
+                            return false;
+                        }
+                        CheckPos = Part.Offset + Part.Size;
+                    }
+                    return true;
+                }
+
                 var Protective = new byte[SectorBytes];
                 var Entry = 446;
                 Protective[Entry + 4] = 0xEE;
@@ -387,34 +419,56 @@ namespace NyaFs.ImageFormat.Composite
                 return false;
             }
 
-            Output.Write(Header, 0, Header.Length);
-            long WritePos = Header.Length;
-
-            foreach (var Part in Sorted)
+            if (!ValidateOnly)
             {
-                if (Part.Offset < WritePos)
+                Output.Write(Header, 0, Header.Length);
+                long WritePos = Header.Length;
+
+                foreach (var Part in Sorted)
                 {
-                    Error = $"Partition '{Part.Name}' overlaps the partition table metadata or previous data";
-                    return false;
+                    if (Part.Offset < WritePos)
+                    {
+                        Error = $"Partition '{Part.Name}' overlaps the partition table metadata or previous data";
+                        return false;
+                    }
+                    if ((Part.Offset + Part.Size) > Total)
+                    {
+                        Error = $"Partition '{Part.Name}' extends beyond the end of the disk";
+                        return false;
+                    }
+
+                    WriteZeros(Output, Part.Offset - WritePos);
+                    if (!WritePart(Output, Part, out Error))
+                        return false;
+
+                    WritePos = Part.Offset + Part.DataLength;
+
+                    WriteZeros(Output, Part.Offset + Part.Size - WritePos);
+                    WritePos = Part.Offset + Part.Size;
                 }
-                if ((Part.Offset + Part.Size) > Total)
-                {
-                    Error = $"Partition '{Part.Name}' extends beyond the end of the disk";
-                    return false;
-                }
 
-                WriteZeros(Output, Part.Offset - WritePos);
-                if (!WritePart(Output, Part, out Error))
-                    return false;
-
-                WritePos = Part.Offset + Part.DataLength;
-
-                WriteZeros(Output, Part.Offset + Part.Size - WritePos);
-                WritePos = Part.Offset + Part.Size;
+                WriteZeros(Output, Total - WritePos);
+                return true;
             }
-
-            WriteZeros(Output, Total - WritePos);
-            return true;
+            else
+            {
+                long CheckPos = Header.Length;
+                foreach (var Part in Sorted)
+                {
+                    if (Part.Offset < CheckPos)
+                    {
+                        Error = $"Partition '{Part.Name}' overlaps the partition table metadata or previous data";
+                        return false;
+                    }
+                    if ((Part.Offset + Part.Size) > Total)
+                    {
+                        Error = $"Partition '{Part.Name}' extends beyond the end of the disk";
+                        return false;
+                    }
+                    CheckPos = Part.Offset + Part.Size;
+                }
+                return true;
+            }
         }
 
         private static bool WritePart(System.IO.Stream Output, Part Part, out string Error)

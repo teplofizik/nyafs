@@ -44,11 +44,11 @@
 	</ItemGroup>
 
 	<ItemGroup>
-		<EmbeddedResource Include="Filesystem\Ntfs\Resources\attrdef.bin.gz" LogicalName="NyaFs.Filesystem.Ntfs.attrdef.bin.gz" />
-		<EmbeddedResource Include="Filesystem\Ntfs\Resources\upcase.bin.gz" LogicalName="NyaFs.Filesystem.Ntfs.upcase.bin.gz" />
-		<EmbeddedResource Include="Filesystem\Ntfs\Resources\secure_sds.bin.gz" LogicalName="NyaFs.Filesystem.Ntfs.secure_sds.bin.gz" />
-		<EmbeddedResource Include="Filesystem\Ntfs\Resources\secure_sii_indexroot.bin.gz" LogicalName="NyaFs.Filesystem.Ntfs.secure_sii_indexroot.bin.gz" />
-		<EmbeddedResource Include="Filesystem\Ntfs\Resources\secure_sdh_indexroot.bin.gz" LogicalName="NyaFs.Filesystem.Ntfs.secure_sdh_indexroot.bin.gz" />
+		<EmbeddedResource Include="Filesystem/Ntfs/Resources/attrdef.bin.gz" LogicalName="NyaFs.Filesystem.Ntfs.attrdef.bin.gz" />
+		<EmbeddedResource Include="Filesystem/Ntfs/Resources/upcase.bin.gz" LogicalName="NyaFs.Filesystem.Ntfs.upcase.bin.gz" />
+		<EmbeddedResource Include="Filesystem/Ntfs/Resources/secure_sds.bin.gz" LogicalName="NyaFs.Filesystem.Ntfs.secure_sds.bin.gz" />
+		<EmbeddedResource Include="Filesystem/Ntfs/Resources/secure_sii_indexroot.bin.gz" LogicalName="NyaFs.Filesystem.Ntfs.secure_sii_indexroot.bin.gz" />
+		<EmbeddedResource Include="Filesystem/Ntfs/Resources/secure_sdh_indexroot.bin.gz" LogicalName="NyaFs.Filesystem.Ntfs.secure_sdh_indexroot.bin.gz" />
 	</ItemGroup>
 
 	<ItemGroup>

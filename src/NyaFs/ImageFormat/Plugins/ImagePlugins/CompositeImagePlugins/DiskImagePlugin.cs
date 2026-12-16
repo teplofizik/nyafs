@@ -1,4 +1,6 @@
+using System;
 using System.Collections.Generic;
+using System.Text;
 using NyaFs.ImageFormat.Composite;
 using NyaFs.ImageFormat.Plugins;
 using NyaFs.ImageFormat.Plugins.Base;
@@ -63,10 +65,16 @@ namespace NyaFs.ImageFormat.Plugins.ImagePlugins.CompositeImagePlugins
             {
                 case "mbr":
                     Options["mbr-type"] = "0x" + Partition.MbrType.ToString("X2");
+                    if (Partition.Bootable)
+                        Options["mbr-bootable"] = "true";
+                    if (Partition.IsLogical)
+                        Options["mbr-logical"] = "true";
                     break;
                 case "gpt":
                     Options["type-guid"] = Partition.TypeGuid;
                     Options["partition-guid"] = Partition.PartitionGuid;
+                    if (Partition.Attributes != 0)
+                        Options["partition-attributes"] = "0x" + Partition.Attributes.ToString("X");
                     break;
                 case "mac":
                     if (!string.IsNullOrEmpty(Partition.TypeName))
@@ -103,6 +111,8 @@ namespace NyaFs.ImageFormat.Plugins.ImagePlugins.CompositeImagePlugins
                 yield return new KeyValuePair<string, string>("sector-size", Disk.SectorBytes.ToString());
             if ((Disk.TableType == "mac") && (Disk.BlockSize != DiskImage.SectorSize))
                 yield return new KeyValuePair<string, string>("block-size", Disk.BlockSize.ToString());
+            if ((Disk.TableType == "gpt") && !String.IsNullOrEmpty(Disk.DiskGuid))
+                yield return new KeyValuePair<string, string>("disk-guid", Disk.DiskGuid);
         }
 
         public override ContainedImage[] GetImages(ImageData Image)
@@ -154,9 +164,101 @@ namespace NyaFs.ImageFormat.Plugins.ImagePlugins.CompositeImagePlugins
             return Result.ToArray();
         }
 
+        private struct DiskRange
+        {
+            public long Offset;
+            public long Size;
+        }
+
+        private static string DescribeLayout(DiskImage Disk, long DiskLength)
+        {
+            var Sb = new StringBuilder();
+            Sb.Append(TableDescription(Disk.TableType)).Append(" disk image (sector-size=")
+                .Append(Disk.SectorBytes);
+
+            var UserParts = new List<DiskPartition>();
+            foreach (var P in Disk.Partitions)
+                if (!P.IsMetadata)
+                    UserParts.Add(P);
+
+            Sb.Append(", partitions=").Append(UserParts.Count);
+            if ((Disk.TableType == "gpt") && !String.IsNullOrEmpty(Disk.DiskGuid))
+                Sb.Append(", disk-guid=").Append(Disk.DiskGuid);
+            Sb.Append(')');
+
+            foreach (var P in UserParts)
+            {
+                Sb.Append("\n  ").Append(String.IsNullOrEmpty(P.Name) ? ("partition" + (P.Index + 1)) : P.Name)
+                    .Append(": offset=0x").Append(P.Offset.ToString("x"))
+                    .Append(" size=0x").Append(P.Size.ToString("x"));
+                if (Disk.TableType == "mbr")
+                {
+                    Sb.Append(" type=0x").Append(P.MbrType.ToString("X2"));
+                    if (P.Bootable)
+                        Sb.Append(" bootable");
+                    if (P.IsLogical)
+                        Sb.Append(" logical");
+                }
+                else if (Disk.TableType == "gpt")
+                {
+                    if (!String.IsNullOrEmpty(P.TypeGuid))
+                        Sb.Append(" type=").Append(P.TypeGuid);
+                    if (P.Attributes != 0)
+                        Sb.Append(" attributes=0x").Append(P.Attributes.ToString("X"));
+                }
+            }
+
+            // Free ranges inside the usable area (exact GPT bounds, approximate
+            // table-metadata reserve for the other tables).
+            long Start = Disk.SectorBytes;
+            long End = DiskLength;
+            if (Disk.TableType == "gpt")
+            {
+                if (Disk.FirstUsableLba > 0)
+                    Start = Disk.FirstUsableLba * Disk.SectorBytes;
+                if (Disk.LastUsableLba >= Disk.FirstUsableLba)
+                    End = Math.Min(End, (Disk.LastUsableLba + 1) * Disk.SectorBytes);
+            }
+            else if (Disk.TableType == "mac")
+            {
+                foreach (var P in Disk.Partitions)
+                    if (P.IsMetadata)
+                        Start = Math.Max(Start, P.Offset + P.Size);
+            }
+            else if (Disk.TableType == "aix")
+                Start = 114 * 512;
+            else if (Disk.TableType == "amiga")
+                Start = 16 * 512;
+
+            Start = Math.Min(Start, End);
+            var Occupied = new List<DiskPartition>(UserParts);
+            Occupied.Sort((A, B) => A.Offset.CompareTo(B.Offset));
+            var Free = new List<DiskRange>();
+            long Pos = Start;
+            foreach (var P in Occupied)
+            {
+                long PStart = Math.Max(P.Offset, Start);
+                long PEnd = Math.Min(P.Offset + P.Size, End);
+                if (PEnd <= PStart)
+                    continue;
+                if (PStart > Pos)
+                    Free.Add(new DiskRange { Offset = Pos, Size = PStart - Pos });
+                if (PEnd > Pos)
+                    Pos = PEnd;
+            }
+            if (Pos < End)
+                Free.Add(new DiskRange { Offset = Pos, Size = End - Pos });
+
+            Sb.Append("\n  free-ranges=").Append(Free.Count);
+            foreach (var R in Free)
+                Sb.Append("\n  free: offset=0x").Append(R.Offset.ToString("x"))
+                    .Append(" size=0x").Append(R.Size.ToString("x"));
+            return Sb.ToString();
+        }
+
         public override string ReadDescription(ImageData Image) =>
             ParseDisk(Image, out var Disk)
-                ? TableDescription(Disk.TableType) + " disk image"
+                ? DescribeLayout(Disk, Image.Length)
                 : null;
 
         public override bool ValidateLayout(ImageBuildNode Root, PluginRegistry Plugins, out string Error) =>
@@ -187,10 +289,38 @@ namespace NyaFs.ImageFormat.Plugins.ImagePlugins.CompositeImagePlugins
                 Table = "gpt";
             }
 
-            if ((Table == "mbr") && (Document.Children.Count > 4))
+            if (Table == "mbr")
             {
-                Error = "MBR supports at most 4 partitions; use 'table: gpt'";
-                return null;
+                int PrimaryCount = 0;
+                int LogicalCount = 0;
+                foreach (var Child in Document.Children)
+                {
+                    string LogicalText = null;
+                    if (!Child.Options.TryGetValue("mbr-logical", out LogicalText))
+                        Child.Options.TryGetValue("logical", out LogicalText);
+                    var Value = (LogicalText ?? "").Trim().ToLowerInvariant();
+                    bool IsLogical = (Value == "1") || (Value == "true") || (Value == "yes") || (Value == "on");
+                    if (IsLogical)
+                        LogicalCount++;
+                    else
+                        PrimaryCount++;
+                }
+
+                if (PrimaryCount > 4)
+                {
+                    Error = "MBR supports at most 4 primary partitions; use 'table: gpt'";
+                    return null;
+                }
+                if ((LogicalCount > 0) && (PrimaryCount > 3))
+                {
+                    Error = "MBR supports at most 3 primary partitions plus an extended partition; use 'table: gpt'";
+                    return null;
+                }
+                if (LogicalCount > 128)
+                {
+                    Error = "MBR supports at most 128 logical partitions";
+                    return null;
+                }
             }
 
             var Root = new ImageBuildNode

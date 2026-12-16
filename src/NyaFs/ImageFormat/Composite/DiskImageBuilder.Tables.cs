@@ -95,18 +95,18 @@ namespace NyaFs.ImageFormat.Composite
         }
 
         private static bool BuildTableHeader(string Table, List<Part> Parts, long Total,
-            ImageBuildNode Root, int SectorBytes, out byte[] Header, out long FinalTotal, out string Error)
+            ImageBuildNode Root, int SectorBytes, out byte[] Header,
+            out List<TableExtraWrite> ExtraWrites, out long FinalTotal, out string Error)
         {
             Header = null;
+            ExtraWrites = new List<TableExtraWrite>();
             FinalTotal = Total;
             Error = null;
 
             switch (Table)
             {
                 case "mbr":
-                    Header = new byte[SectorBytes];
-                    WriteMbr(Header, Parts, SectorBytes);
-                    return true;
+                    return BuildMbrHeader(Parts, SectorBytes, out Header, out ExtraWrites, out Error);
                 case "mac":
                     return BuildApmHeader(Parts, Total, Root, out Header, out FinalTotal, out Error);
                 case "bsd":

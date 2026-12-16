@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
 using NyaFs.ImageFormat.Plugins;
@@ -54,8 +55,11 @@ namespace NyaFs.ImageFormat.Composite
             public long DataLength;
             public Func<System.IO.Stream, string> WriteData;
             public byte MbrType;
+            public bool Bootable;
+            public bool IsLogical;
             public Guid TypeGuid;
             public Guid UniqueGuid;
+            public ulong PartitionAttributes;
             public string MacType;
             public byte BsdType;
             public byte SunType;
@@ -135,6 +139,8 @@ namespace NyaFs.ImageFormat.Composite
 
             var Parts = new List<Part>();
             long Cursor = 1024 * 1024;
+            int MbrPrimaryCount = 0;
+            int MbrLogicalCount = 0;
 
             foreach (var Child in Root.Children)
             {
@@ -205,17 +211,43 @@ namespace NyaFs.ImageFormat.Composite
                     return false;
                 }
 
+                bool IsLogical = false;
                 if (Table == "mbr")
                 {
-                    if (Parts.Count >= 4)
+                    IsLogical = IsTrueOption(Get(Child, "mbr-logical", Get(Child, "logical", "false")));
+                    if (IsLogical)
                     {
-                        Error = "MBR supports at most 4 partitions; use 'table: gpt'";
-                        return false;
+                        if (MbrLogicalCount >= 128)
+                        {
+                            Error = "MBR supports at most 128 logical partitions";
+                            return false;
+                        }
+                        if (MbrPrimaryCount >= 4)
+                        {
+                            Error = "MBR logical partitions need a primary slot for the extended partition; use at most 3 primary partitions";
+                            return false;
+                        }
+                    }
+                    else
+                    {
+                        int MaxPrimary = (MbrLogicalCount > 0) ? 3 : 4;
+                        if (MbrPrimaryCount >= MaxPrimary)
+                        {
+                            Error = (MbrLogicalCount > 0)
+                                ? "MBR supports at most 3 primary partitions when logical partitions are present; use 'table: gpt'"
+                                : "MBR supports at most 4 primary partitions; use logical partitions (mbr-logical: true) or 'table: gpt'";
+                            return false;
+                        }
                     }
 
                     if ((Offset / SectorBytes) > 0xFFFFFFFF || (Size / SectorBytes) > 0xFFFFFFFF)
                     {
                         Error = $"Partition '{Child.Name}' does not fit into MBR addressing";
+                        return false;
+                    }
+                    if (IsLogical && ((Offset / SectorBytes) < 2))
+                    {
+                        Error = $"Logical partition '{Child.Name}' needs room for its EBR sector";
                         return false;
                     }
                 }
@@ -263,6 +295,15 @@ namespace NyaFs.ImageFormat.Composite
                 var AtariId = Get(Child, "atari-id", "LNX");
                 AtariId = (AtariId ?? "LNX").Trim().ToUpperInvariant();
 
+                ulong PartitionAttributes = 0;
+                var AttributesText = Get(Child, "partition-attributes", Get(Child, "gpt-attributes", null));
+                if (!String.IsNullOrWhiteSpace(AttributesText) &&
+                    !ParseUInt64Option(AttributesText, out PartitionAttributes))
+                {
+                    Error = $"Partition '{Child.Name}' has invalid partition-attributes";
+                    return false;
+                }
+
                 Parts.Add(new Part
                 {
                     Name = Child.Name,
@@ -273,8 +314,11 @@ namespace NyaFs.ImageFormat.Composite
                     DataLength = DataLength,
                     WriteData = WriteData,
                     MbrType = (byte)(Option(Child, "mbr-type", 0x83) & 0xFF),
+                    Bootable = IsTrueOption(Get(Child, "mbr-bootable", "false")),
+                    IsLogical = IsLogical,
                     TypeGuid = TypeGuid,
                     UniqueGuid = UniqueGuid,
+                    PartitionAttributes = PartitionAttributes,
                     MacType = Get(Child, "mac-type", "Apple_UNIX_SVR2"),
                     BsdType = (byte)BsdType,
                     SunType = (byte)SunType,
@@ -282,6 +326,14 @@ namespace NyaFs.ImageFormat.Composite
                     AtariId = AtariId,
                     Pc98Type = (ushort)Pc98Type
                 });
+
+                if (Table == "mbr")
+                {
+                    if (IsLogical)
+                        MbrLogicalCount++;
+                    else
+                        MbrPrimaryCount++;
+                }
 
                 Cursor = Math.Max(Cursor, Offset + Size);
             }
@@ -328,11 +380,13 @@ namespace NyaFs.ImageFormat.Composite
                     WriteGuid(Entries, Base + 16, Part.UniqueGuid);
                     WriteU64(Entries, Base + 32, (ulong)(Part.Offset / SectorBytes));
                     WriteU64(Entries, Base + 40, (ulong)((Part.Offset + Part.Size) / SectorBytes - 1));
+                    WriteU64(Entries, Base + 48, Part.PartitionAttributes);
                     WriteName(Entries, Base + 56, Part.Name);
                 }
 
                 var EntriesCrc = Crc32(Entries);
-                var DiskGuid = GuidFromName(Seed, "disk");
+                if (!ResolveDiskGuid(Root, Seed, null, out var DiskGuid, out Error))
+                    return false;
 
                 if (ValidateOnly)
                 {
@@ -410,7 +464,9 @@ namespace NyaFs.ImageFormat.Composite
             byte[] Header;
             long FinalTotal;
             string HeaderError;
-            if (!BuildTableHeader(Table, Parts, Total, Root, SectorBytes, out Header, out FinalTotal, out HeaderError))
+            List<TableExtraWrite> ExtraWrites;
+            if (!BuildTableHeader(Table, Parts, Total, Root, SectorBytes, out Header,
+                out ExtraWrites, out FinalTotal, out HeaderError))
             {
                 Error = HeaderError;
                 return false;
@@ -423,10 +479,17 @@ namespace NyaFs.ImageFormat.Composite
                 return false;
             }
 
+            if (!ValidateTableExtras(ExtraWrites, Sorted, Header.Length, Total, out HeaderError))
+            {
+                Error = HeaderError;
+                return false;
+            }
+
             if (!ValidateOnly)
             {
                 Output.Write(Header, 0, Header.Length);
                 long WritePos = Header.Length;
+                int ExtraIndex = 0;
 
                 foreach (var Part in Sorted)
                 {
@@ -441,7 +504,7 @@ namespace NyaFs.ImageFormat.Composite
                         return false;
                     }
 
-                    WriteZeros(Output, Part.Offset - WritePos);
+                    WriteGapWithExtras(Output, WritePos, Part.Offset - WritePos, ExtraWrites, ref ExtraIndex);
                     if (!WritePart(Output, Part, out Error))
                         return false;
 
@@ -451,7 +514,7 @@ namespace NyaFs.ImageFormat.Composite
                     WritePos = Part.Offset + Part.Size;
                 }
 
-                WriteZeros(Output, Total - WritePos);
+                WriteGapWithExtras(Output, WritePos, Total - WritePos, ExtraWrites, ref ExtraIndex);
                 return true;
             }
             else
@@ -473,6 +536,62 @@ namespace NyaFs.ImageFormat.Composite
                 }
                 return true;
             }
+        }
+
+        private class TableExtraWrite
+        {
+            public long Offset;
+            public byte[] Data;
+        }
+
+        private static void WriteGapWithExtras(System.IO.Stream Output, long Start, long Length,
+            List<TableExtraWrite> Extras, ref int ExtraIndex)
+        {
+            long End = Start + Length;
+            long Pos = Start;
+            while ((ExtraIndex < Extras.Count) && (Extras[ExtraIndex].Offset < End))
+            {
+                var E = Extras[ExtraIndex];
+                if (E.Offset < Pos)
+                {
+                    ExtraIndex++;
+                    continue;
+                }
+                WriteZeros(Output, E.Offset - Pos);
+                Output.Write(E.Data, 0, E.Data.Length);
+                Pos = E.Offset + E.Data.Length;
+                ExtraIndex++;
+            }
+            WriteZeros(Output, End - Pos);
+        }
+
+        private static bool ValidateTableExtras(List<TableExtraWrite> Extras, List<Part> Sorted,
+            long HeaderLength, long Total, out string Error)
+        {
+            Error = null;
+            if ((Extras == null) || (Extras.Count == 0))
+                return true;
+
+            Extras.Sort((A, B) => A.Offset.CompareTo(B.Offset));
+            long PrevEnd = HeaderLength;
+            foreach (var E in Extras)
+            {
+                if ((E.Offset < PrevEnd) || (E.Offset + E.Data.Length > Total))
+                {
+                    Error = "Partition table metadata overlaps data or extends beyond the disk";
+                    return false;
+                }
+                foreach (var P in Sorted)
+                {
+                    if ((E.Offset < P.Offset + P.Size) && (E.Offset + E.Data.Length > P.Offset))
+                    {
+                        Error = $"Partition '{P.Name}' overlaps partition table metadata (an EBR sector)";
+                        return false;
+                    }
+                }
+                PrevEnd = E.Offset + E.Data.Length;
+            }
+            return true;
         }
 
         private static bool WritePart(System.IO.Stream Output, Part Part, out string Error)
@@ -594,23 +713,159 @@ namespace NyaFs.ImageFormat.Composite
                 Count -= Chunk;
             }
         }
-        private static void WriteMbr(byte[] Disk, List<Part> Parts, int LogicalSectorBytes = Sector)
+        private static void WriteMbrEntry(byte[] Sector, int Index, byte Type, bool Bootable,
+            long StartLba, long CountSectors)
         {
-            for (int I = 0; I < Parts.Count; I++)
+            var Entry = 446 + Index * 16;
+            Sector[Entry + 0] = (byte)(Bootable ? 0x80 : 0x00);
+            Sector[Entry + 1] = 0x00;
+            Sector[Entry + 2] = 0x00;
+            Sector[Entry + 3] = 0x00;
+            Sector[Entry + 4] = Type;
+            DiskImage.WriteU32(Sector, Entry + 8, (uint)StartLba);
+            DiskImage.WriteU32(Sector, Entry + 12, (uint)CountSectors);
+        }
+
+        private static bool BuildMbrHeader(List<Part> Parts, int SectorBytes,
+            out byte[] Header, out List<TableExtraWrite> ExtraWrites, out string Error)
+        {
+            Header = new byte[SectorBytes];
+            ExtraWrites = new List<TableExtraWrite>();
+            Error = null;
+
+            var Primaries = new List<Part>();
+            var Logical = new List<Part>();
+            foreach (var P in Parts)
             {
-                var Part = Parts[I];
-                var Entry = 446 + I * 16;
-                Disk[Entry + 0] = 0x00;
-                Disk[Entry + 1] = 0x00;
-                Disk[Entry + 2] = 0x00;
-                Disk[Entry + 3] = 0x00;
-                Disk[Entry + 4] = Part.MbrType;
-                DiskImage.WriteU32(Disk, Entry + 8, (uint)(Part.Offset / LogicalSectorBytes));
-                DiskImage.WriteU32(Disk, Entry + 12, (uint)(Part.Size / LogicalSectorBytes));
+                if ((P.Size <= 0) || (P.Size % SectorBytes != 0) || (P.Offset % SectorBytes != 0))
+                {
+                    Error = $"Partition '{P.Name}' is not sector aligned";
+                    return false;
+                }
+                if (P.IsLogical)
+                    Logical.Add(P);
+                else
+                    Primaries.Add(P);
+            }
+            Logical.Sort((A, B) => A.Offset.CompareTo(B.Offset));
+
+            if (Primaries.Count > 4)
+            {
+                Error = "MBR supports at most 4 primary partitions; use 'table: gpt'";
+                return false;
+            }
+            if ((Logical.Count > 0) && (Primaries.Count > 3))
+            {
+                Error = "MBR supports at most 3 primary partitions plus an extended partition";
+                return false;
+            }
+            if (Logical.Count > 128)
+            {
+                Error = "MBR supports at most 128 logical partitions";
+                return false;
             }
 
-            Disk[510] = 0x55;
-            Disk[511] = 0xAA;
+            int Slot = 0;
+            foreach (var P in Primaries)
+            {
+                long Start = P.Offset / SectorBytes;
+                long Count = P.Size / SectorBytes;
+                if ((Start > 0xFFFFFFFFL) || (Count > 0xFFFFFFFFL))
+                {
+                    Error = $"Partition '{P.Name}' does not fit into MBR addressing";
+                    return false;
+                }
+                WriteMbrEntry(Header, Slot++, P.MbrType, P.Bootable, Start, Count);
+            }
+
+            if (Logical.Count > 0)
+            {
+                var EbrLbas = new List<long>();
+                long ExtStart = -1;
+                long ExtEnd = 0;
+                foreach (var P in Logical)
+                {
+                    long Start = P.Offset / SectorBytes;
+                    long Count = P.Size / SectorBytes;
+                    if ((Start > 0xFFFFFFFFL) || (Count > 0xFFFFFFFFL))
+                    {
+                        Error = $"Logical partition '{P.Name}' does not fit into MBR addressing";
+                        return false;
+                    }
+                    long Ebr = Start - 1;
+                    if (Ebr < 1)
+                    {
+                        Error = $"Logical partition '{P.Name}' needs room for its EBR sector";
+                        return false;
+                    }
+                    foreach (var Q in Parts)
+                    {
+                        long QStart = Q.Offset / SectorBytes;
+                        long QCount = Q.Size / SectorBytes;
+                        if ((Ebr >= QStart) && (Ebr < QStart + QCount))
+                        {
+                            Error = $"Logical partition '{P.Name}' EBR sector overlaps partition '{Q.Name}'";
+                            return false;
+                        }
+                    }
+                    if (EbrLbas.Contains(Ebr))
+                    {
+                        Error = $"Logical partitions '{P.Name}' and another partition get the same EBR sector";
+                        return false;
+                    }
+                    EbrLbas.Add(Ebr);
+                    if (ExtStart < 0)
+                        ExtStart = Ebr;
+                    long End = Start + Count;
+                    if (End > ExtEnd)
+                        ExtEnd = End;
+                }
+
+                if ((ExtStart > 0xFFFFFFFFL) || ((ExtEnd - ExtStart) > 0xFFFFFFFFL))
+                {
+                    Error = "Extended MBR partition does not fit into MBR addressing";
+                    return false;
+                }
+
+                foreach (var P in Primaries)
+                {
+                    long PStart = P.Offset / SectorBytes;
+                    long PEnd = PStart + P.Size / SectorBytes;
+                    if ((PStart < ExtEnd) && (PEnd > ExtStart))
+                    {
+                        Error = $"Primary partition '{P.Name}' overlaps the extended partition";
+                        return false;
+                    }
+                }
+
+                WriteMbrEntry(Header, Slot++, 0x05, false, ExtStart, ExtEnd - ExtStart);
+
+                for (int I = 0; I < Logical.Count; I++)
+                {
+                    var P = Logical[I];
+                    long Start = P.Offset / SectorBytes;
+                    long Count = P.Size / SectorBytes;
+                    long Ebr = EbrLbas[I];
+                    var SectorData = new byte[SectorBytes];
+                    WriteMbrEntry(SectorData, 0, P.MbrType, P.Bootable, Start - Ebr, Count);
+                    if (I + 1 < Logical.Count)
+                    {
+                        long NextEbr = EbrLbas[I + 1];
+                        WriteMbrEntry(SectorData, 1, 0x05, false, NextEbr - ExtStart, ExtEnd - NextEbr);
+                    }
+                    SectorData[510] = 0x55;
+                    SectorData[511] = 0xAA;
+                    ExtraWrites.Add(new TableExtraWrite
+                    {
+                        Offset = Ebr * SectorBytes,
+                        Data = SectorData
+                    });
+                }
+            }
+
+            Header[510] = 0x55;
+            Header[511] = 0xAA;
+            return true;
         }
 
         private static bool WriteGpt(byte[] Disk, List<Part> Parts, string Seed, out string Error)
@@ -739,6 +994,34 @@ namespace NyaFs.ImageFormat.Composite
 
             var Value = PlanDocument.ParseSize(Text, out var Auto);
             return (Auto || !Value.HasValue) ? Default : Value;
+        }
+
+        private static bool ParseUInt64Option(string Text, out ulong Value)
+        {
+            Value = 0;
+            if (String.IsNullOrWhiteSpace(Text))
+                return false;
+            var S = Text.Trim();
+            if (S.StartsWith("0x", StringComparison.OrdinalIgnoreCase))
+                return UInt64.TryParse(S.Substring(2), NumberStyles.HexNumber,
+                    CultureInfo.InvariantCulture, out Value);
+            return UInt64.TryParse(S, NumberStyles.Integer, CultureInfo.InvariantCulture, out Value);
+        }
+
+        private static bool ResolveDiskGuid(ImageBuildNode Root, string Seed, Guid? Inherited,
+            out Guid DiskGuid, out string Error)
+        {
+            Error = null;
+            DiskGuid = Inherited ?? GuidFromName(Seed, "disk");
+            if (Root.Options.TryGetValue("disk-guid", out var Text) && !String.IsNullOrWhiteSpace(Text))
+            {
+                if (!Guid.TryParse(Text.Trim(), out DiskGuid))
+                {
+                    Error = $"Invalid disk-guid '{Text}'";
+                    return false;
+                }
+            }
+            return true;
         }
 
         private static long RoundUp(long Value, long Align)

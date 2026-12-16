@@ -63,8 +63,11 @@ namespace NyaFs.ImageFormat.Composite
                 DataLength = CopyLength,
                 WriteData = TemplateCopyDelegate(TemplateData, Partition.Offset, CopyLength),
                 MbrType = Partition.MbrType,
+                Bootable = Partition.Bootable,
+                IsLogical = Partition.IsLogical,
                 TypeGuid = TypeGuid,
                 UniqueGuid = UniqueGuid,
+                PartitionAttributes = Partition.Attributes,
                 MacType = String.IsNullOrEmpty(Partition.TypeName) ? "Apple_UNIX_SVR2" : Partition.TypeName,
                 BsdType = ((Partition.TypeCode >= 1) && (Partition.TypeCode <= 255)) ? (byte)Partition.TypeCode : (byte)7,
                 SunType = ((Partition.TypeCode >= 1) && (Partition.TypeCode <= 255)) ? (byte)Partition.TypeCode : (byte)0x83,
@@ -79,6 +82,9 @@ namespace NyaFs.ImageFormat.Composite
             Part.Name = Name;
             Part.TypeGuid = Guid.Parse(LinuxDataGuid);
             Part.UniqueGuid = GuidFromName(Seed, Name);
+            Part.PartitionAttributes = 0;
+            Part.Bootable = false;
+            Part.IsLogical = false;
             Part.MbrType = 0x83;
             Part.MacType = "Apple_UNIX_SVR2";
             Part.BsdType = 7;
@@ -146,6 +152,21 @@ namespace NyaFs.ImageFormat.Composite
             }
             if (Child.Options.ContainsKey("atari-id"))
                 Part.AtariId = Get(Child, "atari-id", "LNX").Trim().ToUpperInvariant();
+            if (Child.Options.ContainsKey("mbr-bootable"))
+                Part.Bootable = IsTrueOption(Get(Child, "mbr-bootable", "false"));
+            if (Child.Options.ContainsKey("mbr-logical") || Child.Options.ContainsKey("logical"))
+                Part.IsLogical = IsTrueOption(Get(Child, "mbr-logical", Get(Child, "logical", "false")));
+            if (Child.Options.ContainsKey("partition-attributes") ||
+                Child.Options.ContainsKey("gpt-attributes"))
+            {
+                var AttributesText = Get(Child, "partition-attributes", Get(Child, "gpt-attributes", null));
+                if (!ParseUInt64Option(AttributesText, out var Attributes))
+                {
+                    Error = $"Partition '{Part.Name}' has invalid partition-attributes";
+                    return false;
+                }
+                Part.PartitionAttributes = Attributes;
+            }
             if (Child.Options.ContainsKey("type-guid"))
             {
                 var Text = Get(Child, "type-guid", "");
@@ -484,13 +505,20 @@ namespace NyaFs.ImageFormat.Composite
                         Parts.Add(Slots[I]);
                 Parts.AddRange(NewParts);
 
-                return WriteTemplatePartsTo(Output, Root, Table, SectorBytes, Total, Seed,
+                Guid? InheritedGuid = null;
+                if ((Table == "gpt") && !String.IsNullOrEmpty(TemplateDisk.DiskGuid) &&
+                    Guid.TryParse(TemplateDisk.DiskGuid, out var ParsedGuid))
+                    InheritedGuid = ParsedGuid;
+                if (!ResolveDiskGuid(Root, Seed, InheritedGuid, out var ResolvedDiskGuid, out Error))
+                    return false;
+
+                return WriteTemplatePartsTo(Output, Root, Table, SectorBytes, Total, ResolvedDiskGuid,
                     Parts, ValidateOnly, TemplateData, out Error);
             }
         }
 
         private static bool WriteTemplatePartsTo(Stream Output, ImageBuildNode Root, string Table,
-            int SectorBytes, long Total, string Seed, List<Part> Parts, bool ValidateOnly,
+            int SectorBytes, long Total, Guid DiskGuid, List<Part> Parts, bool ValidateOnly,
             ImageData TemplateData, out string Error)
         {
             Error = null;
@@ -535,11 +563,11 @@ namespace NyaFs.ImageFormat.Composite
                     WriteGuid(Entries, Base + 16, Part.UniqueGuid);
                     WriteU64(Entries, Base + 32, (ulong)(Part.Offset / SectorBytes));
                     WriteU64(Entries, Base + 40, (ulong)((Part.Offset + Part.Size) / SectorBytes - 1));
+                    WriteU64(Entries, Base + 48, Part.PartitionAttributes);
                     WriteName(Entries, Base + 56, Part.Name);
                 }
 
                 var EntriesCrc = Crc32(Entries);
-                var DiskGuid = GuidFromName(Seed, "disk");
 
                 if (ValidateOnly)
                 {
@@ -620,7 +648,9 @@ namespace NyaFs.ImageFormat.Composite
             byte[] Header;
             long FinalTotal;
             string HeaderError;
-            if (!BuildTableHeader(Table, Parts, Total, Root, SectorBytes, out Header, out FinalTotal, out HeaderError))
+            List<TableExtraWrite> ExtraWrites;
+            if (!BuildTableHeader(Table, Parts, Total, Root, SectorBytes, out Header,
+                out ExtraWrites, out FinalTotal, out HeaderError))
             {
                 Error = HeaderError;
                 return false;
@@ -635,16 +665,24 @@ namespace NyaFs.ImageFormat.Composite
 
             if ((Table == "mbr") && (TemplateData != null) && (TemplateData.Length >= 512))
             {
-                var OldBoot = TemplateData.ReadArray(0, 512);
+                int BootBytes = (int)Math.Min(SectorBytes,
+                    Math.Min(TemplateData.Length, Header.Length));
+                var OldBoot = TemplateData.ReadArray(0, BootBytes);
                 if (OldBoot != null)
                 {
                     var Entries = new byte[64];
                     Buffer.BlockCopy(Header, 446, Entries, 0, 64);
-                    Buffer.BlockCopy(OldBoot, 0, Header, 0, 512);
+                    Buffer.BlockCopy(OldBoot, 0, Header, 0, BootBytes);
                     Buffer.BlockCopy(Entries, 0, Header, 446, 64);
                     Header[510] = 0x55;
                     Header[511] = 0xAA;
                 }
+            }
+
+            if (!ValidateTableExtras(ExtraWrites, Sorted, Header.Length, Total, out HeaderError))
+            {
+                Error = HeaderError;
+                return false;
             }
 
             if (ValidateOnly)
@@ -669,6 +707,7 @@ namespace NyaFs.ImageFormat.Composite
 
             Output.Write(Header, 0, Header.Length);
             long WritePos = Header.Length;
+            int ExtraIndex = 0;
             foreach (var Part in Sorted)
             {
                 if (Part.Offset < WritePos)
@@ -681,7 +720,8 @@ namespace NyaFs.ImageFormat.Composite
                     Error = $"Partition '{Part.Name}' extends beyond the end of the disk";
                     return false;
                 }
-                WriteGap(Output, TemplateData, WritePos, Part.Offset - WritePos);
+                WriteTemplateGapWithExtras(Output, TemplateData, WritePos, Part.Offset - WritePos,
+                    ExtraWrites, ref ExtraIndex);
                 if (!WritePart(Output, Part, out Error))
                     return false;
                 WritePos = Part.Offset + Part.DataLength;
@@ -689,8 +729,30 @@ namespace NyaFs.ImageFormat.Composite
                 WritePos = Part.Offset + Part.Size;
             }
 
-            WriteGap(Output, TemplateData, WritePos, Total - WritePos);
+            WriteTemplateGapWithExtras(Output, TemplateData, WritePos, Total - WritePos,
+                ExtraWrites, ref ExtraIndex);
             return true;
+        }
+
+        private static void WriteTemplateGapWithExtras(Stream Output, ImageData TemplateData,
+            long Start, long Length, List<TableExtraWrite> Extras, ref int ExtraIndex)
+        {
+            long End = Start + Length;
+            long Pos = Start;
+            while ((ExtraIndex < Extras.Count) && (Extras[ExtraIndex].Offset < End))
+            {
+                var E = Extras[ExtraIndex];
+                if (E.Offset < Pos)
+                {
+                    ExtraIndex++;
+                    continue;
+                }
+                WriteGap(Output, TemplateData, Pos, E.Offset - Pos);
+                Output.Write(E.Data, 0, E.Data.Length);
+                Pos = E.Offset + E.Data.Length;
+                ExtraIndex++;
+            }
+            WriteGap(Output, TemplateData, Pos, End - Pos);
         }
     }
 }

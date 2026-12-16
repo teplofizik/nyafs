@@ -37,6 +37,15 @@ namespace NyaFs.ImageFormat.Composite
         /// <summary>Sector count declared by the MBR entry.</summary>
         public long DeclaredSectorCount;
 
+        /// <summary>MBR active/bootable flag for this entry.</summary>
+        public bool Bootable;
+
+        /// <summary>MBR logical partition living inside the extended/EBR chain.</summary>
+        public bool IsLogical;
+
+        /// <summary>GPT partition attributes (bits 0..63 of the attribute field).</summary>
+        public ulong Attributes;
+
         public long Offset => StartLba * BlockSize;
         public long Size => SectorCount * BlockSize;
 
@@ -90,6 +99,15 @@ namespace NyaFs.ImageFormat.Composite
 
         /// <summary>Block size used by the table itself (DDM block size for APM, otherwise 512).</summary>
         public int BlockSize = SectorSize;
+
+        /// <summary>GPT disk GUID (empty for non-GPT tables).</summary>
+        public string DiskGuid = "";
+
+        /// <summary>First usable LBA from the GPT header (0 for non-GPT tables).</summary>
+        public long FirstUsableLba;
+
+        /// <summary>Last usable LBA from the GPT header (-1 for non-GPT tables).</summary>
+        public long LastUsableLba = -1;
 
         public readonly List<DiskPartition> Partitions = new List<DiskPartition>();
 
@@ -315,11 +333,16 @@ namespace NyaFs.ImageFormat.Composite
                     continue;
                 }
 
+                // Protective MBR entries are part of GPT, not real MBR partitions.
+                if (Type == 0xEE)
+                    continue;
+
                 Image_Add(new DiskPartition
                 {
                     Index = I,
                     Name = "partition" + (I + 1),
                     MbrType = Type,
+                    Bootable = (Boot[Offset] & 0x80) != 0,
                     StartLba = Start,
                     SectorCount = Count,
                     DeclaredSectorCount = Count,
@@ -377,6 +400,8 @@ namespace NyaFs.ImageFormat.Composite
                         Index = 4 + LogicalIndex,
                         Name = "partition" + (5 + LogicalIndex),
                         MbrType = Type,
+                        Bootable = (Sector[Entry] & 0x80) != 0,
+                        IsLogical = true,
                         StartLba = LogicalStart,
                         SectorCount = Count,
                         DeclaredSectorCount = Count,
@@ -400,15 +425,74 @@ namespace NyaFs.ImageFormat.Composite
         {
             if ((LogicalSectorBytes <= 0) || DiskLength < (long)LogicalSectorBytes + 8)
                 return false;
-            var Header = Reader(LogicalSectorBytes, 512);
+
+            var DiskSectors = DiskLength / LogicalSectorBytes;
+            if (DiskSectors < 2)
+                return false;
+
+            // Primary header at LBA 1. When its CRC (or the entries CRC) is
+            // broken, fall back to the backup header at the last LBA.
+            if (!TryParseGptHeader(LogicalSectorBytes, 1, DiskSectors,
+                out var Parts, out var ParsedGuid, out var FirstUsable, out var LastUsable))
+            {
+                long BackupLba = DiskSectors - 1;
+                if (!TryParseGptHeader(LogicalSectorBytes, BackupLba, DiskSectors,
+                    out Parts, out ParsedGuid, out FirstUsable, out LastUsable))
+                    return false;
+            }
+
+            if (Parts.Count == 0)
+                return false;
+
+            Partitions.AddRange(Parts);
+            DiskGuid = ParsedGuid.ToString();
+            FirstUsableLba = FirstUsable;
+            LastUsableLba = LastUsable;
+            return true;
+        }
+
+        private bool TryParseGptHeader(int LogicalSectorBytes, long HeaderLba, long DiskSectors,
+            out List<DiskPartition> Parts, out Guid DiskGuid, out long FirstUsable, out long LastUsable)
+        {
+            Parts = new List<DiskPartition>();
+            DiskGuid = Guid.Empty;
+            FirstUsable = 0;
+            LastUsable = -1;
+
+            long HeaderOffset = HeaderLba * LogicalSectorBytes;
+            if ((HeaderOffset < 0) || (HeaderOffset + 512 > DiskLength))
+                return false;
+
+            var Header = Reader(HeaderOffset, 512);
             if (Header == null)
                 return false;
-            if (Header[0] != (byte)'E' || Header[1] != (byte)'F' ||
-                Header[2] != (byte)'I' || Header[3] != (byte)' ')
+            if ((Header[0] != (byte)'E') || (Header[1] != (byte)'F') ||
+                (Header[2] != (byte)'I') || (Header[3] != (byte)' '))
                 return false;
 
             var HeaderSize = ReadU32(Header, 12);
-            if ((HeaderSize < 92) || (HeaderSize > 512))
+            if ((HeaderSize < 92) || (HeaderSize > 512) || (HeaderSize > (uint)LogicalSectorBytes))
+                return false;
+
+            var StoredHeaderCrc = ReadU32(Header, 16);
+            var HeaderCopy = new byte[HeaderSize];
+            Buffer.BlockCopy(Header, 0, HeaderCopy, 0, (int)HeaderSize);
+            HeaderCopy[16] = 0;
+            HeaderCopy[17] = 0;
+            HeaderCopy[18] = 0;
+            HeaderCopy[19] = 0;
+            if (Crc32(HeaderCopy, 0, HeaderCopy.Length) != StoredHeaderCrc)
+                return false;
+
+            if (ReadU64(Header, 24) != (ulong)HeaderLba)
+                return false;
+
+            var First = ReadU64(Header, 40);
+            var Last = ReadU64(Header, 48);
+            // LastUsable may exceed the actual file length on truncated/vendor
+            // images (e.g. B5300 claims 32767 in a 32672-sector slice), so it
+            // is not used as a hard rejection gate here.
+            if ((First > Last) || (First == 0))
                 return false;
 
             var EntriesLba = ReadU64(Header, 72);
@@ -416,12 +500,13 @@ namespace NyaFs.ImageFormat.Composite
             var EntrySize = ReadU32(Header, 84);
             if ((Count == 0) || (Count > 4096) || (EntrySize < 128) || (EntrySize > 4096))
                 return false;
-
-            if (EntriesLba > (ulong)(DiskLength / LogicalSectorBytes))
+            if (EntriesLba >= (ulong)DiskSectors)
                 return false;
+
             var EntriesOffset = (long)EntriesLba * LogicalSectorBytes;
             var EntriesLength = (long)Count * EntrySize;
             if ((EntriesOffset < 0) || (EntriesLength <= 0) ||
+                (EntriesLength > int.MaxValue) ||
                 (EntriesOffset + EntriesLength > DiskLength))
                 return false;
 
@@ -429,7 +514,13 @@ namespace NyaFs.ImageFormat.Composite
             if (Entries == null)
                 return false;
 
-            var DiskSectors = DiskLength / LogicalSectorBytes;
+            if (Crc32(Entries, 0, Entries.Length) != ReadU32(Header, 88))
+                return false;
+
+            DiskGuid = ReadGuid(Header, 56);
+            FirstUsable = (long)First;
+            LastUsable = (long)Last;
+
             for (var I = 0; I < Count; I++)
             {
                 var Base = (int)((long)I * EntrySize);
@@ -437,30 +528,31 @@ namespace NyaFs.ImageFormat.Composite
                 if (TypeGuid == Guid.Empty)
                     continue;
 
-                var First = ReadU64(Entries, Base + 32);
-                var Last = ReadU64(Entries, Base + 40);
-                if ((Last < First) || (First == 0) || (First >= (ulong)DiskSectors))
+                var PFirst = ReadU64(Entries, Base + 32);
+                var PLast = ReadU64(Entries, Base + 40);
+                if ((PLast < PFirst) || (PFirst == 0) || (PFirst >= (ulong)DiskSectors))
                     continue;
 
                 var Name = ReadUtf16(Entries, Base + 56, 72).TrimEnd('\0', ' ');
                 if (Name.Length == 0)
                     Name = "partition" + (I + 1);
 
-                Partitions.Add(new DiskPartition
+                Parts.Add(new DiskPartition
                 {
                     Index = I,
                     Name = Name,
                     IsGpt = true,
                     TypeGuid = TypeGuid.ToString(),
                     PartitionGuid = ReadGuid(Entries, Base + 16).ToString(),
-                    StartLba = (long)First,
-                    SectorCount = (long)(Last - First + 1),
-                    DeclaredSectorCount = (long)(Last - First + 1),
+                    Attributes = ReadU64(Entries, Base + 48),
+                    StartLba = (long)PFirst,
+                    SectorCount = (long)(PLast - PFirst + 1),
+                    DeclaredSectorCount = (long)(PLast - PFirst + 1),
                     BlockSize = LogicalSectorBytes
                 });
             }
 
-            return Partitions.Count > 0;
+            return true;
         }
 
         private static Guid ReadGuid(byte[] Raw, int Offset)
@@ -495,6 +587,29 @@ namespace NyaFs.ImageFormat.Composite
             Raw[Offset + 1] = (byte)(Value >> 8);
             Raw[Offset + 2] = (byte)(Value >> 16);
             Raw[Offset + 3] = (byte)(Value >> 24);
+        }
+
+        private static readonly uint[] CrcTable = CreateCrcTable();
+
+        private static uint[] CreateCrcTable()
+        {
+            var Table = new uint[256];
+            for (uint I = 0; I < 256; I++)
+            {
+                var C = I;
+                for (int K = 0; K < 8; K++)
+                    C = ((C & 1) != 0) ? (0xEDB88320u ^ (C >> 1)) : (C >> 1);
+                Table[I] = C;
+            }
+            return Table;
+        }
+
+        private static uint Crc32(byte[] Data, int Offset, int Length)
+        {
+            var Crc = 0xFFFFFFFFu;
+            for (int I = 0; I < Length; I++)
+                Crc = (Crc >> 8) ^ CrcTable[(Crc ^ Data[Offset + I]) & 0xFF];
+            return Crc ^ 0xFFFFFFFFu;
         }
     }
 }

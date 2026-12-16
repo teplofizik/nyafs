@@ -46,6 +46,9 @@ namespace NyaFs.ImageFormat.Composite
         /// <summary>GPT partition attributes (bits 0..63 of the attribute field).</summary>
         public ulong Attributes;
 
+        /// <summary>Apple Partition Map entry status flags (default 0x33 for data partitions).</summary>
+        public uint ApmStatus = 0x33;
+
         public long Offset => StartLba * BlockSize;
         public long Size => SectorCount * BlockSize;
 
@@ -108,6 +111,21 @@ namespace NyaFs.ImageFormat.Composite
 
         /// <summary>Last usable LBA from the GPT header (-1 for non-GPT tables).</summary>
         public long LastUsableLba = -1;
+
+        /// <summary>Sun VTOC physical geometry read from the label (heads/sectors per track).</summary>
+        public int SunHeads;
+        public int SunSectors;
+
+        /// <summary>Atari ST XGM extended-partition marker and number of non-XGM primary entries.</summary>
+        public bool AtariXgm;
+        public int AtariXgmPrimaryCount;
+
+        /// <summary>Atari ST Boot Sector Layout range (0/0 when unused).</summary>
+        public uint AtariBslStart;
+        public uint AtariBslCount;
+
+        /// <summary>First Apple_Free entry name in an APM (empty when none).</summary>
+        public string ApmFreeName = "";
 
         public readonly List<DiskPartition> Partitions = new List<DiskPartition>();
 

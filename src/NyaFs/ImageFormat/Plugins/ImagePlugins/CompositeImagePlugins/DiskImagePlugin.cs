@@ -79,6 +79,8 @@ namespace NyaFs.ImageFormat.Plugins.ImagePlugins.CompositeImagePlugins
                 case "mac":
                     if (!string.IsNullOrEmpty(Partition.TypeName))
                         Options["mac-type"] = Partition.TypeName;
+                    if (Partition.ApmStatus != 0x33)
+                        Options["mac-status"] = "0x" + Partition.ApmStatus.ToString("X");
                     break;
                 case "bsd":
                     Options["bsd-type"] = Partition.TypeCode.ToString();
@@ -92,6 +94,8 @@ namespace NyaFs.ImageFormat.Plugins.ImagePlugins.CompositeImagePlugins
                 case "atari":
                     if (!string.IsNullOrEmpty(Partition.TypeName))
                         Options["atari-id"] = Partition.TypeName;
+                    if (Partition.IsLogical)
+                        Options["atari-logical"] = "true";
                     break;
                 case "pc98":
                     Options["pc98-type"] = "0x" + Partition.TypeCode.ToString("X4");
@@ -113,6 +117,26 @@ namespace NyaFs.ImageFormat.Plugins.ImagePlugins.CompositeImagePlugins
                 yield return new KeyValuePair<string, string>("block-size", Disk.BlockSize.ToString());
             if ((Disk.TableType == "gpt") && !String.IsNullOrEmpty(Disk.DiskGuid))
                 yield return new KeyValuePair<string, string>("disk-guid", Disk.DiskGuid);
+            if ((Disk.TableType == "mac") && !String.IsNullOrEmpty(Disk.ApmFreeName))
+                yield return new KeyValuePair<string, string>("mac-free-name", Disk.ApmFreeName);
+            if ((Disk.TableType == "sun") && (Disk.SunHeads > 0) && (Disk.SunSectors > 0))
+            {
+                yield return new KeyValuePair<string, string>("sun-heads", Disk.SunHeads.ToString());
+                yield return new KeyValuePair<string, string>("sun-sectors", Disk.SunSectors.ToString());
+            }
+            if (Disk.TableType == "atari")
+            {
+                if (Disk.AtariXgm)
+                {
+                    yield return new KeyValuePair<string, string>("atari-xgm", "true");
+                    yield return new KeyValuePair<string, string>("atari-xgm-primary", Disk.AtariXgmPrimaryCount.ToString());
+                }
+                if ((Disk.AtariBslStart != 0) || (Disk.AtariBslCount != 0))
+                {
+                    yield return new KeyValuePair<string, string>("atari-bsl-start", Disk.AtariBslStart.ToString());
+                    yield return new KeyValuePair<string, string>("atari-bsl-count", Disk.AtariBslCount.ToString());
+                }
+            }
         }
 
         public override ContainedImage[] GetImages(ImageData Image)

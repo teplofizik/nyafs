@@ -68,6 +68,7 @@ namespace NyaFs.ImageFormat.Composite
                 TypeGuid = TypeGuid,
                 UniqueGuid = UniqueGuid,
                 PartitionAttributes = Partition.Attributes,
+                ApmStatus = Partition.ApmStatus,
                 MacType = String.IsNullOrEmpty(Partition.TypeName) ? "Apple_UNIX_SVR2" : Partition.TypeName,
                 BsdType = ((Partition.TypeCode >= 1) && (Partition.TypeCode <= 255)) ? (byte)Partition.TypeCode : (byte)7,
                 SunType = ((Partition.TypeCode >= 1) && (Partition.TypeCode <= 255)) ? (byte)Partition.TypeCode : (byte)0x83,
@@ -83,6 +84,7 @@ namespace NyaFs.ImageFormat.Composite
             Part.TypeGuid = Guid.Parse(LinuxDataGuid);
             Part.UniqueGuid = GuidFromName(Seed, Name);
             Part.PartitionAttributes = 0;
+            Part.ApmStatus = 0x33;
             Part.Bootable = false;
             Part.IsLogical = false;
             Part.MbrType = 0x83;
@@ -156,6 +158,18 @@ namespace NyaFs.ImageFormat.Composite
                 Part.Bootable = IsTrueOption(Get(Child, "mbr-bootable", "false"));
             if (Child.Options.ContainsKey("mbr-logical") || Child.Options.ContainsKey("logical"))
                 Part.IsLogical = IsTrueOption(Get(Child, "mbr-logical", Get(Child, "logical", "false")));
+            if (Child.Options.ContainsKey("atari-logical"))
+                Part.IsLogical = IsTrueOption(Get(Child, "atari-logical", "false"));
+            if (Child.Options.ContainsKey("mac-status"))
+            {
+                var StatusText = Get(Child, "mac-status", null);
+                if (!ParseUInt64Option(StatusText, out var StatusValue) || (StatusValue > UInt32.MaxValue))
+                {
+                    Error = $"Partition '{Part.Name}' has invalid mac-status";
+                    return false;
+                }
+                Part.ApmStatus = (uint)StatusValue;
+            }
             if (Child.Options.ContainsKey("partition-attributes") ||
                 Child.Options.ContainsKey("gpt-attributes"))
             {
@@ -357,6 +371,27 @@ namespace NyaFs.ImageFormat.Composite
                     (TemplateDisk.BlockSize != Sector))
                 {
                     Root.Options["block-size"] = TemplateDisk.BlockSize.ToString();
+                }
+                if ((Table == "mac") && !String.IsNullOrEmpty(TemplateDisk.ApmFreeName) &&
+                    !Root.Options.ContainsKey("mac-free-name"))
+                    Root.Options["mac-free-name"] = TemplateDisk.ApmFreeName;
+
+                if ((Table == "sun") && (TemplateDisk.SunHeads > 0) && (TemplateDisk.SunSectors > 0))
+                {
+                    if (!Root.Options.ContainsKey("sun-heads"))
+                        Root.Options["sun-heads"] = TemplateDisk.SunHeads.ToString();
+                    if (!Root.Options.ContainsKey("sun-sectors"))
+                        Root.Options["sun-sectors"] = TemplateDisk.SunSectors.ToString();
+                }
+                if ((Table == "atari") &&
+                    ((TemplateDisk.AtariBslStart != 0) || (TemplateDisk.AtariBslCount != 0)))
+                {
+                    if (!Root.Options.ContainsKey("atari-bsl-start") &&
+                        !Root.Options.ContainsKey("atari-bsl-count"))
+                    {
+                        Root.Options["atari-bsl-start"] = TemplateDisk.AtariBslStart.ToString();
+                        Root.Options["atari-bsl-count"] = TemplateDisk.AtariBslCount.ToString();
+                    }
                 }
 
                 long Total = Option(Root, "total", null) ?? TemplateData.Length;

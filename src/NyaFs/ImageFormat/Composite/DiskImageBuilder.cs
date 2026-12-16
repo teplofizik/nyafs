@@ -60,6 +60,7 @@ namespace NyaFs.ImageFormat.Composite
             public Guid TypeGuid;
             public Guid UniqueGuid;
             public ulong PartitionAttributes;
+            public uint ApmStatus = 0x33;
             public string MacType;
             public byte BsdType;
             public byte SunType;
@@ -212,6 +213,8 @@ namespace NyaFs.ImageFormat.Composite
                 }
 
                 bool IsLogical = false;
+                if (Table == "atari")
+                    IsLogical = IsTrueOption(Get(Child, "atari-logical", "false"));
                 if (Table == "mbr")
                 {
                     IsLogical = IsTrueOption(Get(Child, "mbr-logical", Get(Child, "logical", "false")));
@@ -304,6 +307,18 @@ namespace NyaFs.ImageFormat.Composite
                     return false;
                 }
 
+                uint ApmStatus = 0x33;
+                var ApmStatusText = Get(Child, "mac-status", null);
+                if (!String.IsNullOrWhiteSpace(ApmStatusText))
+                {
+                    if (!ParseUInt64Option(ApmStatusText, out var StatusValue) || (StatusValue > UInt32.MaxValue))
+                    {
+                        Error = $"Partition '{Child.Name}' has invalid mac-status";
+                        return false;
+                    }
+                    ApmStatus = (uint)StatusValue;
+                }
+
                 Parts.Add(new Part
                 {
                     Name = Child.Name,
@@ -319,6 +334,7 @@ namespace NyaFs.ImageFormat.Composite
                     TypeGuid = TypeGuid,
                     UniqueGuid = UniqueGuid,
                     PartitionAttributes = PartitionAttributes,
+                    ApmStatus = ApmStatus,
                     MacType = Get(Child, "mac-type", "Apple_UNIX_SVR2"),
                     BsdType = (byte)BsdType,
                     SunType = (byte)SunType,

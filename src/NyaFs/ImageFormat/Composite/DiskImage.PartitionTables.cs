@@ -133,7 +133,13 @@ namespace NyaFs.ImageFormat.Composite
                 var Entry = Reader(Num * (long)BlockSize, BlockSize);
                 if (Entry == null)
                     break;
-                if (!IsApmEntry(Entry) || !ApmIsActive(Entry))
+                if (!IsApmEntry(Entry))
+                    continue;
+                string EntryType = ReadAscii(Entry, 48, 32);
+                if (String.Equals(EntryType, "Apple_Free", StringComparison.OrdinalIgnoreCase) &&
+                    String.IsNullOrEmpty(ApmFreeName))
+                    ApmFreeName = ReadAscii(Entry, 16, 32);
+                if (!ApmIsActive(Entry))
                     continue;
 
                 long Start = ReadU32BE(Entry, 8);
@@ -150,6 +156,7 @@ namespace NyaFs.ImageFormat.Composite
                     Name = Name,
                     TypeName = TypeName,
                     IsMetadata = TypeName.Equals("Apple_partition_map", StringComparison.OrdinalIgnoreCase),
+                    ApmStatus = ReadU32BE(Entry, 88),
                     StartLba = Start,
                     SectorCount = Count,
                     DeclaredSectorCount = Count,
@@ -260,6 +267,8 @@ namespace NyaFs.ImageFormat.Composite
             long CylSectors = (long)NTracks * NSect;
             if (CylSectors <= 0)
                 return false;
+            SunHeads = NTracks;
+            SunSectors = NSect;
             long DiskSectors = DiskLength / 512;
 
             var Parts = new List<DiskPartition>();
@@ -506,6 +515,8 @@ namespace NyaFs.ImageFormat.Composite
                     (BslEnd <= 0) || (BslEnd > HdSize))
                     return false;
             }
+            AtariBslStart = BslStart;
+            AtariBslCount = BslCount;
 
             int ValidPrimary = 0;
             int XgmCount = 0;
@@ -533,6 +544,8 @@ namespace NyaFs.ImageFormat.Composite
 
             if (HasXgm)
             {
+                AtariXgm = true;
+                int PrimaryCount = 0;
                 long ExtStart = 0;
                 for (int I = 0; I < 4; I++)
                 {
@@ -545,9 +558,11 @@ namespace NyaFs.ImageFormat.Composite
                         ExtStart = Start;
                         continue;
                     }
+                    PrimaryCount++;
                     AddDiskSlice(Parts, "partition" + (Parts.Count + 1), Start, Size, 512);
                     Parts[Parts.Count - 1].TypeName = Id;
                 }
+                AtariXgmPrimaryCount = PrimaryCount;
 
                 var Visited = new HashSet<long>();
                 long ArsLba = ExtStart;
@@ -568,6 +583,7 @@ namespace NyaFs.ImageFormat.Composite
                             AddDiskSlice(Parts, "partition" + (Parts.Count + 1),
                                 ActualStart, Size, 512);
                             Parts[Parts.Count - 1].TypeName = Id;
+                            Parts[Parts.Count - 1].IsLogical = true;
                         }
                     }
                     if (!AtariUsed(Ars, 12))

@@ -112,13 +112,13 @@ namespace NyaFs.ImageFormat.Composite
                 case "bsd":
                     return BuildBsdHeader(Parts, Total, out Header, out FinalTotal, out Error);
                 case "sun":
-                    return BuildSunHeader(Parts, Total, out Header, out FinalTotal, out Error);
+                    return BuildSunHeader(Parts, Total, Root, out Header, out FinalTotal, out Error);
                 case "dvh":
                     return BuildDvhHeader(Parts, Total, out Header, out FinalTotal, out Error);
                 case "amiga":
                     return BuildAmigaHeader(Parts, Total, out Header, out FinalTotal, out Error);
                 case "atari":
-                    return BuildAtariHeader(Parts, Total, out Header, out FinalTotal, out Error);
+                    return BuildAtariHeader(Parts, Total, Root, out Header, out ExtraWrites, out FinalTotal, out Error);
                 case "pc98":
                     return BuildPc98Header(Parts, Total, Root, out Header, out FinalTotal, out Error);
                 case "aix":
@@ -276,13 +276,14 @@ namespace NyaFs.ImageFormat.Composite
                 string Name = CleanAsciiName(Part.Name, "partition" + (I + 1), 31);
                 string Type = CleanAsciiName(Part.MacType, "Apple_UNIX_SVR2", 31);
                 WriteApmEntry(H, EntryBlock++, (int)BlockSize, EntryCount,
-                    Starts[I], Counts[I], Name, Type, 0x33);
+                    Starts[I], Counts[I], Name, Type, Part.ApmStatus);
             }
 
+            string FreeName = CleanAsciiName(Get(Root, "mac-free-name", "Extra"), "Extra", 31);
             for (int I = 0; I < GapStarts.Count; I++)
             {
                 WriteApmEntry(H, EntryBlock++, (int)BlockSize, EntryCount,
-                    GapStarts[I], GapCounts[I], "Extra", "Apple_Free", 0);
+                    GapStarts[I], GapCounts[I], FreeName, "Apple_Free", 0);
             }
 
             Header = H;
@@ -366,7 +367,7 @@ namespace NyaFs.ImageFormat.Composite
 
         // ---- Sun VTOC ----
 
-        private static bool BuildSunHeader(List<Part> Parts, long Total,
+        private static bool BuildSunHeader(List<Part> Parts, long Total, ImageBuildNode Root,
             out byte[] Header, out long FinalTotal, out string Error)
         {
             Header = null;
@@ -384,6 +385,27 @@ namespace NyaFs.ImageFormat.Composite
                 return false;
             }
 
+            bool HasHeads = (Root != null) && Root.Options.ContainsKey("sun-heads");
+            bool HasSectors = (Root != null) && Root.Options.ContainsKey("sun-sectors");
+            if (HasHeads != HasSectors)
+            {
+                Error = "sun-heads and sun-sectors must be specified together";
+                return false;
+            }
+            long HeadsOption = 0;
+            long SectorsOption = 0;
+            if (HasHeads)
+            {
+                HeadsOption = Option(Root, "sun-heads", null) ?? -1;
+                SectorsOption = Option(Root, "sun-sectors", null) ?? -1;
+                if ((HeadsOption < 1) || (HeadsOption > 65535) ||
+                    (SectorsOption < 1) || (SectorsOption > 65535))
+                {
+                    Error = "Sun VTOC geometry must have 1..65535 heads and 1..65535 sectors";
+                    return false;
+                }
+            }
+
             long G = 0;
             for (int I = 0; I < Parts.Count; I++)
             {
@@ -398,13 +420,55 @@ namespace NyaFs.ImageFormat.Composite
             }
             if (G <= 0)
                 G = 1;
-            if (G > 65535L * 65535L)
+
+            long Spc;
+            int NTracks;
+            int NSect;
+            if (HasHeads)
             {
-                Error = "Sun VTOC partition alignment is too large";
-                return false;
+                Spc = HeadsOption * SectorsOption;
+                NTracks = (int)HeadsOption;
+                NSect = (int)SectorsOption;
+            }
+            else
+            {
+                if (G > 65535L * 65535L)
+                {
+                    Error = "Sun VTOC partition alignment is too large";
+                    return false;
+                }
+                Spc = G;
+                NTracks = 0;
+                NSect = 0;
+                int[] Prefer = { 64, 32, 16, 8, 4, 2, 1 };
+                for (int I = 0; (I < Prefer.Length) && (NTracks == 0); I++)
+                {
+                    long T = Prefer[I];
+                    if (((Spc % T) == 0) && (Spc / T >= 1) && (Spc / T <= 65535))
+                    {
+                        NTracks = (int)T;
+                        NSect = (int)(Spc / T);
+                    }
+                }
+                for (long T = 2; (T <= 65535) && (NTracks == 0); T++)
+                {
+                    if ((Spc % T) == 0)
+                    {
+                        long S = Spc / T;
+                        if ((S >= 1) && (S <= 65535))
+                        {
+                            NTracks = (int)T;
+                            NSect = (int)S;
+                        }
+                    }
+                }
+                if ((NTracks <= 0) || (NSect <= 0))
+                {
+                    Error = "Cannot factor the Sun VTOC cylinder size into tracks and sectors";
+                    return false;
+                }
             }
 
-            long Spc = G;
             FinalTotal = RoundUp(Total, Spc * Sector);
             long TotalSectors = FinalTotal / Sector;
             if ((TotalSectors > 0xFFFFFFFFL) || ((TotalSectors % Spc) != 0))
@@ -416,36 +480,6 @@ namespace NyaFs.ImageFormat.Composite
             if (Cylinders > 65535L)
             {
                 Error = "Sun VTOC supports at most 65535 cylinders; align partitions to a larger cylinder size";
-                return false;
-            }
-
-            int NTracks = 0;
-            int NSect = 0;
-            int[] Prefer = { 64, 32, 16, 8, 4, 2, 1 };
-            for (int I = 0; (I < Prefer.Length) && (NTracks == 0); I++)
-            {
-                long T = Prefer[I];
-                if (((Spc % T) == 0) && (Spc / T >= 1) && (Spc / T <= 65535))
-                {
-                    NTracks = (int)T;
-                    NSect = (int)(Spc / T);
-                }
-            }
-            for (long T = 2; (T <= 65535) && (NTracks == 0); T++)
-            {
-                if ((Spc % T) == 0)
-                {
-                    long S = Spc / T;
-                    if ((S >= 1) && (S <= 65535))
-                    {
-                        NTracks = (int)T;
-                        NSect = (int)S;
-                    }
-                }
-            }
-            if ((NTracks <= 0) || (NSect <= 0))
-            {
-                Error = "Cannot factor the Sun VTOC cylinder size into tracks and sectors";
                 return false;
             }
 
@@ -829,21 +863,17 @@ namespace NyaFs.ImageFormat.Composite
             WriteBE32(Header, Offset + 8, (uint)Size);
         }
 
-        private static bool BuildAtariHeader(List<Part> Parts, long Total,
-            out byte[] Header, out long FinalTotal, out string Error)
+        private static bool BuildAtariHeader(List<Part> Parts, long Total, ImageBuildNode Root,
+            out byte[] Header, out List<TableExtraWrite> ExtraWrites, out long FinalTotal, out string Error)
         {
             Header = null;
+            ExtraWrites = new List<TableExtraWrite>();
             Error = null;
             FinalTotal = Total;
 
             if (Parts.Count == 0)
             {
                 Error = "Atari partition table requires at least one partition";
-                return false;
-            }
-            if (Parts.Count > 12)
-            {
-                Error = "Atari AHDI/ICD table supports at most 12 partitions";
                 return false;
             }
 
@@ -854,40 +884,306 @@ namespace NyaFs.ImageFormat.Composite
                 return false;
             }
 
+            uint BslStart = 0;
+            uint BslCount = 0;
+            if (Root != null)
+            {
+                bool HasStart = Root.Options.ContainsKey("atari-bsl-start");
+                bool HasCount = Root.Options.ContainsKey("atari-bsl-count");
+                if (HasStart != HasCount)
+                {
+                    Error = "atari-bsl-start and atari-bsl-count must be specified together";
+                    return false;
+                }
+                if (HasStart)
+                {
+                    if (!ParseUInt64Option(Get(Root, "atari-bsl-start", null), out var StartValue) ||
+                        !ParseUInt64Option(Get(Root, "atari-bsl-count", null), out var CountValue) ||
+                        (StartValue > UInt32.MaxValue) || (CountValue > UInt32.MaxValue))
+                    {
+                        Error = "Invalid Atari BSL range";
+                        return false;
+                    }
+                    BslStart = (uint)StartValue;
+                    BslCount = (uint)CountValue;
+                    if ((BslStart == 0) || (BslCount == 0) ||
+                        (BslStart >= TotalSectors) || (BslCount > TotalSectors) ||
+                        ((long)BslStart + BslCount > TotalSectors))
+                    {
+                        Error = "Atari BSL range does not fit into the disk";
+                        return false;
+                    }
+                    foreach (var P in Parts)
+                    {
+                        if (((P.Offset % Sector) != 0) || ((P.Size % Sector) != 0))
+                            continue;
+                        long PS = P.Offset / Sector;
+                        long PE = PS + P.Size / Sector;
+                        if ((PS < (long)BslStart + BslCount) && (PE > BslStart))
+                        {
+                            Error = $"Partition '{P.Name}' overlaps the Atari BSL range";
+                            return false;
+                        }
+                    }
+                }
+            }
+
             var H = new byte[Sector];
             WriteBE32(H, 450, (uint)TotalSectors);
 
-            for (int I = 0; I < Parts.Count; I++)
+            bool HasExplicitLogical = false;
+            foreach (var P in Parts)
+                if (P.IsLogical)
+                {
+                    HasExplicitLogical = true;
+                    break;
+                }
+            bool UseXgm = HasExplicitLogical || (Parts.Count > 12) ||
+                ((Root != null) && IsTrueOption(Get(Root, "atari-xgm", "false")));
+
+            if (!UseXgm)
             {
-                var Part = Parts[I];
-                string Id = Part.AtariId ?? "";
-                if ((Id.Length != 3) || !AtariIsAlnum(Id[0]) ||
-                    !AtariIsAlnum(Id[1]) || !AtariIsAlnum(Id[2]))
+                if (Parts.Count > 12)
                 {
-                    Error = $"Partition '{Part.Name}' has an invalid atari-id (expected 3 alphanumeric characters)";
+                    Error = "Atari AHDI/ICD table supports at most 12 partitions";
                     return false;
                 }
-                if ((I >= 4) && !AtariKnownId(Id))
+                for (int I = 0; I < Parts.Count; I++)
                 {
-                    Error = $"ICD partition '{Part.Name}' must use BGM, GEM, LNX, SWP or RAW id";
+                    var Part = Parts[I];
+                    string Id = Part.AtariId ?? "";
+                    if ((Id.Length != 3) || !AtariIsAlnum(Id[0]) ||
+                        !AtariIsAlnum(Id[1]) || !AtariIsAlnum(Id[2]))
+                    {
+                        Error = $"Partition '{Part.Name}' has an invalid atari-id (expected 3 alphanumeric characters)";
+                        return false;
+                    }
+                    if (Id == "XGM")
+                    {
+                        Error = $"Partition '{Part.Name}' uses the reserved Atari XGM id";
+                        return false;
+                    }
+                    if ((I >= 4) && !AtariKnownId(Id))
+                    {
+                        Error = $"ICD partition '{Part.Name}' must use BGM, GEM, LNX, SWP or RAW id";
+                        return false;
+                    }
+                    if ((Part.Offset % Sector) != 0 || (Part.Size % Sector) != 0)
+                    {
+                        Error = $"Partition '{Part.Name}' has an invalid offset or size";
+                        return false;
+                    }
+                    long Start = Part.Offset / Sector;
+                    long Count = Part.Size / Sector;
+                    if ((Start <= 0) || (Count <= 0) ||
+                        ((Start + Count) > TotalSectors) ||
+                        (Start > 0xFFFFFFFFL) || (Count > 0xFFFFFFFFL))
+                    {
+                        Error = $"Partition '{Part.Name}' does not fit into the Atari partition table";
+                        return false;
+                    }
+                    int Offset = (I < 4) ? (454 + I * 12) : (0x156 + (I - 4) * 12);
+                    WriteAtariEntry(H, Offset, Id, Start, Count);
+                }
+            }
+            else
+            {
+                var Primaries = new List<Part>();
+                var Logical = new List<Part>();
+                if (HasExplicitLogical)
+                {
+                    foreach (var P in Parts)
+                        if (P.IsLogical)
+                            Logical.Add(P);
+                        else
+                            Primaries.Add(P);
+                }
+                else
+                {
+                    int PrimaryCount;
+                    if ((Root != null) && Root.Options.ContainsKey("atari-xgm-primary"))
+                    {
+                        long? OptionValue = Option(Root, "atari-xgm-primary", null);
+                        if (!OptionValue.HasValue || (OptionValue.Value < 1) || (OptionValue.Value > 3))
+                        {
+                            Error = "atari-xgm-primary must be between 1 and 3";
+                            return false;
+                        }
+                        PrimaryCount = (int)OptionValue.Value;
+                    }
+                    else
+                        PrimaryCount = Math.Min(3, Parts.Count - 1);
+                    if ((PrimaryCount < 1) || (PrimaryCount >= Parts.Count))
+                    {
+                        Error = "Atari XGM requires 1..3 primary partitions and at least one logical partition";
+                        return false;
+                    }
+                    for (int I = 0; I < Parts.Count; I++)
+                        if (I < PrimaryCount)
+                            Primaries.Add(Parts[I]);
+                        else
+                            Logical.Add(Parts[I]);
+                }
+
+                if ((Primaries.Count < 1) || (Primaries.Count > 3))
+                {
+                    Error = "Atari XGM supports 1..3 primary partitions plus logical partitions";
                     return false;
                 }
-                if ((Part.Offset % Sector) != 0 || (Part.Size % Sector) != 0)
+                if ((Logical.Count < 1) || (Logical.Count > 64))
                 {
-                    Error = $"Partition '{Part.Name}' has an invalid offset or size";
+                    Error = "Atari XGM supports 1..64 logical partitions";
                     return false;
                 }
-                long Start = Part.Offset / Sector;
-                long Count = Part.Size / Sector;
-                if ((Start <= 0) || (Count <= 0) ||
-                    ((Start + Count) > TotalSectors) ||
-                    (Start > 0xFFFFFFFFL) || (Count > 0xFFFFFFFFL))
+                Logical.Sort((A, B) => A.Offset.CompareTo(B.Offset));
+
+                var PrimaryStarts = new List<long>();
+                var PrimaryCounts = new List<long>();
+                for (int I = 0; I < Primaries.Count; I++)
                 {
-                    Error = $"Partition '{Part.Name}' does not fit into the Atari partition table";
+                    var Part = Primaries[I];
+                    string Id = Part.AtariId ?? "";
+                    if ((Id.Length != 3) || !AtariIsAlnum(Id[0]) ||
+                        !AtariIsAlnum(Id[1]) || !AtariIsAlnum(Id[2]))
+                    {
+                        Error = $"Partition '{Part.Name}' has an invalid atari-id (expected 3 alphanumeric characters)";
+                        return false;
+                    }
+                    if (Id == "XGM")
+                    {
+                        Error = $"Partition '{Part.Name}' uses the reserved Atari XGM id";
+                        return false;
+                    }
+                    if ((Part.Offset % Sector) != 0 || (Part.Size % Sector) != 0)
+                    {
+                        Error = $"Partition '{Part.Name}' has an invalid offset or size";
+                        return false;
+                    }
+                    long Start = Part.Offset / Sector;
+                    long Count = Part.Size / Sector;
+                    if ((Start <= 0) || (Count <= 0) ||
+                        ((Start + Count) > TotalSectors) ||
+                        (Start > 0xFFFFFFFFL) || (Count > 0xFFFFFFFFL))
+                    {
+                        Error = $"Partition '{Part.Name}' does not fit into the Atari partition table";
+                        return false;
+                    }
+                    PrimaryStarts.Add(Start);
+                    PrimaryCounts.Add(Count);
+                    WriteAtariEntry(H, 454 + I * 12, Id, Start, Count);
+                }
+
+                var ArsLbas = new List<long>();
+                var LogicalStarts = new List<long>();
+                var LogicalCounts = new List<long>();
+                long ExtStart = -1;
+                long ExtEnd = 0;
+                foreach (var Part in Logical)
+                {
+                    string Id = Part.AtariId ?? "";
+                    if (!AtariKnownId(Id))
+                    {
+                        Error = $"Atari XGM logical partition '{Part.Name}' must use BGM, GEM, LNX, SWP or RAW id";
+                        return false;
+                    }
+                    if ((Part.Offset % Sector) != 0 || (Part.Size % Sector) != 0)
+                    {
+                        Error = $"Partition '{Part.Name}' has an invalid offset or size";
+                        return false;
+                    }
+                    long Start = Part.Offset / Sector;
+                    long Count = Part.Size / Sector;
+                    if ((Start <= 0) || (Count <= 0) ||
+                        ((Start + Count) > TotalSectors) ||
+                        (Start > 0xFFFFFFFFL) || (Count > 0xFFFFFFFFL))
+                    {
+                        Error = $"Partition '{Part.Name}' does not fit into the Atari partition table";
+                        return false;
+                    }
+                    long Ars = Start - 1;
+                    if (Ars < 1)
+                    {
+                        Error = $"Logical partition '{Part.Name}' needs room for its Atari ARS sector";
+                        return false;
+                    }
+                    foreach (var Q in Parts)
+                    {
+                        if (((Q.Offset % Sector) != 0) || ((Q.Size % Sector) != 0))
+                            continue;
+                        long QS = Q.Offset / Sector;
+                        long QC = Q.Size / Sector;
+                        if ((Ars >= QS) && (Ars < QS + QC))
+                        {
+                            Error = $"Logical partition '{Part.Name}' ARS sector overlaps partition '{Q.Name}'";
+                            return false;
+                        }
+                    }
+                    if (ArsLbas.Contains(Ars))
+                    {
+                        Error = $"Logical partitions '{Part.Name}' and another partition get the same ARS sector";
+                        return false;
+                    }
+                    ArsLbas.Add(Ars);
+                    LogicalStarts.Add(Start);
+                    LogicalCounts.Add(Count);
+                    if ((ExtStart < 0) || (Ars < ExtStart))
+                        ExtStart = Ars;
+                    long End = Start + Count;
+                    if (End > ExtEnd)
+                        ExtEnd = End;
+                }
+
+                for (int I = 0; I < Primaries.Count; I++)
+                {
+                    long PS = PrimaryStarts[I];
+                    long PE = PS + PrimaryCounts[I];
+                    if ((PS < ExtEnd) && (PE > ExtStart))
+                    {
+                        Error = $"Primary partition '{Primaries[I].Name}' overlaps the Atari XGM extended area";
+                        return false;
+                    }
+                }
+                if ((ExtStart < 1) || (ExtStart > 0xFFFFFFFFL) ||
+                    (ExtEnd <= ExtStart) || ((ExtEnd - ExtStart) > 0xFFFFFFFFL))
+                {
+                    Error = "Atari XGM extended partition does not fit into 32-bit sector addressing";
                     return false;
                 }
-                int Offset = (I < 4) ? (454 + I * 12) : (0x156 + (I - 4) * 12);
-                WriteAtariEntry(H, Offset, Id, Start, Count);
+                WriteAtariEntry(H, 454 + Primaries.Count * 12, "XGM", ExtStart, ExtEnd - ExtStart);
+
+                for (int I = 0; I < Logical.Count; I++)
+                {
+                    var Part = Logical[I];
+                    long Start = LogicalStarts[I];
+                    long Count = LogicalCounts[I];
+                    long Ars = ArsLbas[I];
+                    var ArsData = new byte[Sector];
+                    WriteAtariEntry(ArsData, 0, Part.AtariId, Start - Ars, Count);
+                    if (I + 1 < Logical.Count)
+                    {
+                        long NextArs = ArsLbas[I + 1];
+                        long Rel = NextArs - ExtStart;
+                        long NextSize = ExtEnd - NextArs;
+                        if ((Rel <= 0) || (NextSize <= 0) ||
+                            (Rel > 0xFFFFFFFFL) || (NextSize > 0xFFFFFFFFL))
+                        {
+                            Error = "Atari XGM ARS chain is not representable";
+                            return false;
+                        }
+                        WriteAtariEntry(ArsData, 12, "XGM", Rel, NextSize);
+                    }
+                    ExtraWrites.Add(new TableExtraWrite
+                    {
+                        Offset = Ars * Sector,
+                        Data = ArsData
+                    });
+                }
+            }
+
+            if (BslStart != 0)
+            {
+                WriteBE32(H, 502, BslStart);
+                WriteBE32(H, 506, BslCount);
             }
 
             uint Sum = 0;

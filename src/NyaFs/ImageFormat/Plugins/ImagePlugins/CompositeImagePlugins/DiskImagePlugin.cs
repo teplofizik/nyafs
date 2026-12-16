@@ -168,15 +168,23 @@ namespace NyaFs.ImageFormat.Plugins.ImagePlugins.CompositeImagePlugins
         {
             Error = null;
 
-            var TableText = Document.Options.TryGetValue("table", out var TableValue) && !string.IsNullOrWhiteSpace(TableValue)
-                ? TableValue.Trim()
-                : "gpt";
-            var Table = DiskImageBuilder.NormalizeTable(TableText);
-
-            if (Table == null)
+            bool HasTemplate = Document.Options.TryGetValue("template", out var TemplateValue) &&
+                !string.IsNullOrWhiteSpace(TemplateValue);
+            var TableText = Document.Options.TryGetValue("table", out var TableValue) &&
+                !string.IsNullOrWhiteSpace(TableValue) ? TableValue.Trim() : null;
+            string Table = null;
+            if (TableText != null)
             {
-                Error = "Disk layout 'table' must be 'mbr', 'gpt', 'mac', 'bsd', 'sun', 'dvh', 'amiga', 'atari', 'pc98' or 'aix'";
-                return null;
+                Table = DiskImageBuilder.NormalizeTable(TableText);
+                if (Table == null)
+                {
+                    Error = "Disk layout 'table' must be 'mbr', 'gpt', 'mac', 'bsd', 'sun', 'dvh', 'amiga', 'atari', 'pc98' or 'aix'";
+                    return null;
+                }
+            }
+            else if (!HasTemplate)
+            {
+                Table = "gpt";
             }
 
             if ((Table == "mbr") && (Document.Children.Count > 4))
@@ -196,7 +204,8 @@ namespace NyaFs.ImageFormat.Plugins.ImagePlugins.CompositeImagePlugins
             foreach (var Option in Document.Options)
                 if (!string.IsNullOrWhiteSpace(Option.Value))
                     Root.Options[Option.Key] = Option.Value.Trim();
-            Root.Options["table"] = Table;
+            if (Table != null)
+                Root.Options["table"] = Table;
 
             foreach (var Child in Document.Children)
                 Root.Children.Add(PlanNodes.FromElement(Child, ""));

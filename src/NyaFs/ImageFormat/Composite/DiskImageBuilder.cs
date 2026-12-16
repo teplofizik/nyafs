@@ -102,6 +102,10 @@ namespace NyaFs.ImageFormat.Composite
         {
             Error = null;
 
+            if (Root.Options.TryGetValue("template", out var TemplateOption) &&
+                !String.IsNullOrWhiteSpace(TemplateOption))
+                return BuildTemplateToInternal(Output, Root, Plugins, ValidateOnly, out Error);
+
             var Table = NormalizeTable(Get(Root, "table", "gpt"));
             if (Table == null)
             {

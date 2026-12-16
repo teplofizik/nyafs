@@ -291,6 +291,21 @@ namespace NyaFs.ImageFormat.Composite
 
             using (var TemplateData = ImageData.OpenFile(TemplatePath))
             {
+                return BuildTemplateFromData(Output, Root, Plugins, TemplateData, ValidateOnly, out Error);
+            }
+        }
+
+        /// <summary>
+        /// Template-mode builder operating on already opened template bytes/range view.
+        /// Used by template layouts and by the direct `disk` edit commands.
+        /// </summary>
+        internal static bool BuildTemplateFromData(Stream Output, ImageBuildNode Root,
+            PluginRegistry Plugins, ImageData TemplateData, bool ValidateOnly, out string Error)
+        {
+            Error = null;
+            Root.Options.TryGetValue("plan.base", out var BaseDir);
+            Root.Options.TryGetValue("plan.blobs", out var BlobDir);
+            {
                 int RequestedSector = 0;
                 if (Root.Options.ContainsKey("sector-size") && !String.IsNullOrWhiteSpace(Get(Root, "sector-size", null)))
                 {

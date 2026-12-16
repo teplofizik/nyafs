@@ -58,7 +58,7 @@ namespace NyaFs.ImageFormat.Plugins.ImagePlugins.CompositeImagePlugins
             return ParseDisk(Image, out _);
         }
 
-        private static Dictionary<string, string> PartitionOptions(string TableType, DiskPartition Partition)
+        internal static Dictionary<string, string> PartitionOptions(string TableType, DiskPartition Partition)
         {
             var Options = new Dictionary<string, string>();
             switch (TableType)

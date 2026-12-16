@@ -59,6 +59,7 @@ namespace NyaFs.Processor.Scripting
         Add(new Commands.MkImage());
         Add(new Commands.Layout());
         Add(new Commands.Build());
+        Add(new Commands.Disk());
             Add(new Commands.Keys());
             Add(new Commands.Reset());
             Add(new Commands.Var());
